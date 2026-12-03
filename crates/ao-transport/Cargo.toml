@@ -1,0 +1,13 @@
+[package]
+name = "ao-transport"
+description = "aoao transport: iroh/QUIC endpoint and framed streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+iroh = "1.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time"] }

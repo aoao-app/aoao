@@ -1,0 +1,91 @@
+//! aoao protocol core.
+//!
+//! Wire format is defined by `docs/protocol-00.md`. This crate deliberately
+//! has no policy: it implements the parts every implementation must agree on
+//! byte for byte — deterministic CBOR, event signing and ids, the RFC 9162
+//! Merkle log with inclusion/consistency proofs, and checkpoint judgement.
+
+pub mod cbor;
+pub mod checkpoint;
+pub mod credentials;
+pub mod event;
+pub mod finalize;
+pub mod home;
+pub mod identity;
+pub mod invite;
+pub mod log;
+pub mod media;
+pub mod merkle;
+pub mod policy;
+pub mod profile;
+pub mod rbsr;
+pub mod receipt;
+pub mod report;
+pub mod room;
+pub mod rotation;
+pub mod session;
+pub mod token;
+pub mod treaty;
+
+pub use cbor::Value;
+pub use event::{Decoded, Event, EventRef};
+pub use log::Store;
+
+/// Errors defined by protocol-00 §13. Only the codes this crate can produce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ErrorCode {
+    BadEncoding = 0x01,
+    BadSignature = 0x02,
+    BadCert = 0x03,
+    SeqGap = 0x04,
+    SeqFork = 0x05,
+    UnknownWriter = 0x06,
+    NotMember = 0x07,
+    RoleDenied = 0x08,
+    OwnerRequired = 0x09,
+    LastOwner = 0x0a,
+    DelegateProtected = 0x0b,
+    EpochMismatch = 0x0c,
+    CommitConflict = 0x0d,
+    TokenInvalid = 0x0e,
+    TokenPending = 0x0f,
+    ApprovalRequired = 0x10,
+    QuotaExceeded = 0x11,
+    Archived = 0x12,
+    UnsupportedKind = 0x13,
+    BlobHashMismatch = 0x14,
+    Unreachable = 0x15,
+    NoPeer = 0x16,
+    NotAttached = 0x17,
+    ApBlocked = 0x18,
+}
+
+impl ErrorCode {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// quorum(k) = floor(k/2) + 1 (protocol-00 §7.2).
+pub const fn quorum(k: u64) -> u64 {
+    k / 2 + 1
+}
+
+/// Object hash for media: BLAKE3 over the plaintext (protocol-00 §4.4).
+pub fn object_hash(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorum_values_from_spec() {
+        assert_eq!(quorum(3), 2);
+        assert_eq!(quorum(5), 3);
+        assert_eq!(quorum(7), 4);
+        assert_eq!(quorum(9), 5);
+    }
+}

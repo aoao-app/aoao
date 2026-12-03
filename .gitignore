@@ -1,0 +1,51 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Tauri / Node
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+
+# Tauri 生成的运行时产物
+src-tauri/target/
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 本地环境与密钥（永不入库）
+.env
+.env.*
+*.key
+*.pem
+*.p12
+credentials/
+
+# 本地数据（日志、SQLite、媒体缓存）
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+data/
+cache/
+
+# 测试与调试产物
+coverage/
+*.profraw
+*.profdata
+test-vectors/local/
+
+# 构建缓存
+.cargo/
+

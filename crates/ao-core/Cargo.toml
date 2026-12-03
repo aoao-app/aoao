@@ -1,0 +1,15 @@
+[package]
+name = "ao-core"
+description = "aoao protocol core: deterministic CBOR, signed events, Merkle log, checkpoints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+blake3 = "1"
+bech32 = "0.9"

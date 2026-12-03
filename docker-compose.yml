@@ -1,0 +1,12 @@
+services:
+  ao-ap:
+    build: .
+    image: aoao/ap:dev
+    restart: unless-stopped
+    ports:
+      - "7000:7000"
+    volumes:
+      - ao-data:/var/lib/ao
+
+volumes:
+  ao-data:

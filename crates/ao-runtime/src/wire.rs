@@ -1,0 +1,381 @@
+//! Framed transport messages (protocol-00 §2.4 framing).
+//!
+//! The real transport is iroh (QUIC, three ALPNs). This crate keeps the
+//! message shapes and the u32-length framing identical, but runs over TCP
+//! loopback so the M1 behaviour — delivery, idempotency, 2-of-3, migration —
+//! can be exercised without the QUIC stack. Swapping the socket layer for iroh
+//! does not change any of these types.
+
+use ao_core::cbor::{self, Value};
+
+pub const HELLO: u64 = 0;
+pub const PUSH: u64 = 1;
+pub const PUSH_ACK: u64 = 2;
+pub const PULL: u64 = 3;
+pub const PULL_REPLY: u64 = 4;
+pub const ERROR: u64 = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub kind: u64,
+    /// CBOR-encoded body; opaque at the framing layer.
+    pub body: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(kind: u64, body: Value) -> Result<Self, cbor::Error> {
+        Ok(Self {
+            kind,
+            body: cbor::to_bytes(&body)?,
+        })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&Value::int_map(vec![
+            (0, Value::Uint(self.kind)),
+            (1, Value::Bytes(self.body.clone())),
+        ]))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(bytes)?;
+        Ok(Self {
+            kind: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("frame.kind"))?,
+            body: v
+                .get(1)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("frame.body"))?
+                .to_vec(),
+        })
+    }
+}
+
+/// Handshake: the device certificate, verified against the access point's
+/// clock. On QUIC the endpoint id is already authenticated by the transport;
+/// here the certificate is the whole story.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hello {
+    pub device_cert: Vec<u8>,
+}
+
+impl Hello {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            HELLO,
+            Value::int_map(vec![(0, Value::Bytes(self.device_cert.clone()))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            device_cert: v
+                .get(0)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("hello.device_cert"))?
+                .to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Push {
+    /// Identity the events are addressed to.
+    pub recipient: [u8; 32],
+    /// Raw encoded events.
+    pub events: Vec<Vec<u8>>,
+}
+
+impl Push {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PUSH,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.recipient.to_vec())),
+                (
+                    1,
+                    Value::Array(self.events.iter().cloned().map(Value::Bytes).collect()),
+                ),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            recipient: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("recipient"))?)?,
+            events: v
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or(cbor::Error::UnsupportedType("events"))?
+                .iter()
+                .map(|e| {
+                    e.as_bytes()
+                        .map(|b| b.to_vec())
+                        .ok_or(cbor::Error::UnsupportedType("event entry"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushAck {
+    /// (writer, seq) of events stored.
+    pub accepted: Vec<([u8; 32], u64)>,
+    /// Error codes for rejected events (§13).
+    pub rejected: Vec<u64>,
+    /// Migration pointer when the recipient has moved (§10.6).
+    pub redirect: Option<Vec<u8>>,
+}
+
+impl PushAck {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        let mut entries = vec![
+            (
+                0u64,
+                Value::Array(
+                    self.accepted
+                        .iter()
+                        .map(|(w, s)| Value::Array(vec![Value::Bytes(w.to_vec()), Value::Uint(*s)]))
+                        .collect(),
+                ),
+            ),
+            (
+                1,
+                Value::Array(self.rejected.iter().map(|c| Value::Uint(*c)).collect()),
+            ),
+        ];
+        if let Some(r) = &self.redirect {
+            entries.push((2, Value::Bytes(r.clone())));
+        }
+        Frame::new(PUSH_ACK, Value::int_map(entries))
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            accepted: v
+                .get(0)
+                .and_then(Value::as_array)
+                .ok_or(cbor::Error::UnsupportedType("accepted"))?
+                .iter()
+                .map(|pair| {
+                    let arr = pair
+                        .as_array()
+                        .ok_or(cbor::Error::UnsupportedType("accepted pair"))?;
+                    Ok((
+                        fixed32(&arr[0])?,
+                        arr[1]
+                            .as_uint()
+                            .ok_or(cbor::Error::UnsupportedType("accepted seq"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, cbor::Error>>()?,
+            rejected: v
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or(cbor::Error::UnsupportedType("rejected"))?
+                .iter()
+                .map(|c| {
+                    c.as_uint()
+                        .ok_or(cbor::Error::UnsupportedType("rejected code"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            redirect: match v.get(2) {
+                None => None,
+                Some(r) => Some(
+                    r.as_bytes()
+                        .ok_or(cbor::Error::UnsupportedType("redirect"))?
+                        .to_vec(),
+                ),
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pull {
+    pub recipient: [u8; 32],
+    /// (writer, next seq) the receiver already has.
+    pub cursors: Vec<([u8; 32], u64)>,
+}
+
+impl Pull {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PULL,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.recipient.to_vec())),
+                (
+                    1,
+                    Value::Array(
+                        self.cursors
+                            .iter()
+                            .map(|(w, s)| {
+                                Value::Array(vec![Value::Bytes(w.to_vec()), Value::Uint(*s)])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            recipient: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("recipient"))?)?,
+            cursors: v
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or(cbor::Error::UnsupportedType("cursors"))?
+                .iter()
+                .map(|pair| {
+                    let arr = pair
+                        .as_array()
+                        .ok_or(cbor::Error::UnsupportedType("cursor pair"))?;
+                    Ok((
+                        fixed32(&arr[0])?,
+                        arr[1]
+                            .as_uint()
+                            .ok_or(cbor::Error::UnsupportedType("cursor seq"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, cbor::Error>>()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullReply {
+    pub events: Vec<Vec<u8>>,
+}
+
+impl PullReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PULL_REPLY,
+            Value::int_map(vec![(
+                0,
+                Value::Array(self.events.iter().cloned().map(Value::Bytes).collect()),
+            )]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            events: v
+                .get(0)
+                .and_then(Value::as_array)
+                .ok_or(cbor::Error::UnsupportedType("events"))?
+                .iter()
+                .map(|e| {
+                    e.as_bytes()
+                        .map(|b| b.to_vec())
+                        .ok_or(cbor::Error::UnsupportedType("event entry"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorReply {
+    pub code: u64,
+    pub redirect: Option<Vec<u8>>,
+}
+
+impl ErrorReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        let mut entries = vec![(0u64, Value::Uint(self.code))];
+        if let Some(r) = &self.redirect {
+            entries.push((1, Value::Bytes(r.clone())));
+        }
+        Frame::new(ERROR, Value::int_map(entries))
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            code: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("code"))?,
+            redirect: match v.get(1) {
+                None => None,
+                Some(r) => Some(
+                    r.as_bytes()
+                        .ok_or(cbor::Error::UnsupportedType("redirect"))?
+                        .to_vec(),
+                ),
+            },
+        })
+    }
+}
+
+fn fixed32(v: &Value) -> Result<[u8; 32], cbor::Error> {
+    v.as_bytes()
+        .ok_or(cbor::Error::UnsupportedType("32-byte value"))?
+        .try_into()
+        .map_err(|_| cbor::Error::UnsupportedType("32-byte value"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_roundtrip() {
+        let f = Hello {
+            device_cert: vec![1, 2, 3],
+        }
+        .to_frame()
+        .unwrap();
+        let bytes = f.encode().unwrap();
+        assert_eq!(Frame::decode(&bytes).unwrap(), f);
+        assert_eq!(
+            Hello::from_frame(&Frame::decode(&bytes).unwrap()).unwrap(),
+            Hello {
+                device_cert: vec![1, 2, 3]
+            }
+        );
+    }
+
+    #[test]
+    fn push_and_ack_roundtrip() {
+        let p = Push {
+            recipient: [9; 32],
+            events: vec![vec![0xa0]],
+        };
+        let f = p.to_frame().unwrap();
+        assert_eq!(Push::from_frame(&f).unwrap(), p);
+
+        let a = PushAck {
+            accepted: vec![([1; 32], 3)],
+            rejected: vec![0x04],
+            redirect: Some(vec![7; 5]),
+        };
+        let f = a.to_frame().unwrap();
+        assert_eq!(PushAck::from_frame(&f).unwrap(), a);
+    }
+
+    #[test]
+    fn pull_roundtrip() {
+        let p = Pull {
+            recipient: [9; 32],
+            cursors: vec![([1; 32], 5)],
+        };
+        let f = p.to_frame().unwrap();
+        assert_eq!(Pull::from_frame(&f).unwrap(), p);
+        let r = PullReply {
+            events: vec![vec![0xa0]],
+        };
+        let f = r.to_frame().unwrap();
+        assert_eq!(PullReply::from_frame(&f).unwrap(), r);
+    }
+}

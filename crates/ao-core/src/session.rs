@@ -1,0 +1,360 @@
+//! Sessions (one-to-one chats) and contact cards (protocol-00 §11).
+//!
+//! A session has no owner, no treaty and no finalize: it is two peers, three
+//! access points, and the same per-writer logs. Ordering is causal only.
+
+use crate::cbor::{self, Value};
+use crate::identity::verify;
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+
+/// Three access points per session (§11.1).
+pub const AP_SET_LEN: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Encoding(cbor::Error),
+    BadField(&'static str),
+    BadSignature,
+    ApSetLen(usize),
+}
+
+impl From<cbor::Error> for Error {
+    fn from(e: cbor::Error) -> Self {
+        Error::Encoding(e)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Encoding(e) => write!(f, "bad encoding: {e}"),
+            Error::BadField(n) => write!(f, "bad or missing field: {n}"),
+            Error::BadSignature => write!(f, "bad signature"),
+            Error::ApSetLen(n) => write!(f, "ap_set has {n} entries, exactly 3 required"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// session_id = SHA-256(sorted(a, b) concatenated) (§11.1).
+pub fn session_id(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut h = Sha256::new();
+    h.update(lo);
+    h.update(hi);
+    h.finalize().into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub session_id: [u8; 32],
+    pub a: [u8; 32],
+    pub b: [u8; 32],
+    pub created_at: u64,
+    /// Exactly three endpoints, at least a reachable pair (§11.1).
+    pub ap_set: Vec<Vec<u8>>,
+}
+
+impl Session {
+    pub fn new(
+        a: [u8; 32],
+        b: [u8; 32],
+        created_at: u64,
+        ap_set: Vec<Vec<u8>>,
+    ) -> Result<Self, Error> {
+        if ap_set.len() != AP_SET_LEN {
+            return Err(Error::ApSetLen(ap_set.len()));
+        }
+        Ok(Self {
+            session_id: session_id(&a, &b),
+            a,
+            b,
+            created_at,
+            ap_set,
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.session_id.to_vec())),
+            (1, Value::Bytes(self.a.to_vec())),
+            (2, Value::Bytes(self.b.to_vec())),
+            (3, Value::Uint(self.created_at)),
+            (
+                4,
+                Value::Array(self.ap_set.iter().cloned().map(Value::Bytes).collect()),
+            ),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self, Error> {
+        let stored_id: [u8; 32] = fixed32(v.get(0).ok_or(Error::BadField("session_id"))?)?;
+        let a = fixed32(v.get(1).ok_or(Error::BadField("a"))?)?;
+        let b = fixed32(v.get(2).ok_or(Error::BadField("b"))?)?;
+        let created_at = v
+            .get(3)
+            .and_then(Value::as_uint)
+            .ok_or(Error::BadField("created_at"))?;
+        let ap_set = v
+            .get(4)
+            .and_then(Value::as_array)
+            .ok_or(Error::BadField("ap_set"))?
+            .iter()
+            .map(|e| {
+                e.as_bytes()
+                    .map(|b| b.to_vec())
+                    .ok_or(Error::BadField("ap_set entry"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if ap_set.len() != AP_SET_LEN {
+            return Err(Error::ApSetLen(ap_set.len()));
+        }
+        // The id must match the parties; otherwise a forged object could point
+        // at someone else's session.
+        if stored_id != session_id(&a, &b) {
+            return Err(Error::BadField("session_id mismatch"));
+        }
+        Ok(Self {
+            session_id: stored_id,
+            a,
+            b,
+            created_at,
+            ap_set,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(cbor::to_bytes(&self.to_value())?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_value(&cbor::decode(bytes)?)
+    }
+}
+
+/// True if at least two entries of `ap_set` are mutually reachable (§11.1).
+///
+/// `reachable(x, y)` is whatever the transport layer can establish: direct
+/// delivery or an established peer edge. Symmetry is assumed, not checked.
+pub fn has_reachable_pair<F>(ap_set: &[Vec<u8>], reachable: F) -> bool
+where
+    F: Fn(&[u8], &[u8]) -> bool,
+{
+    for i in 0..ap_set.len() {
+        for j in (i + 1)..ap_set.len() {
+            if reachable(&ap_set[i], &ap_set[j]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContactCard {
+    pub member: [u8; 32],
+    /// Home access points, anchor first. Distributed by relationship only.
+    pub home_ap_endpoints: Vec<Vec<u8>>,
+    pub push_endpoint: Option<Vec<u8>>,
+    pub version: u64,
+    pub updated_at: u64,
+    pub sig: [u8; 64],
+}
+
+impl ContactCard {
+    pub fn unsigned_value(&self) -> Value {
+        let mut entries = vec![
+            (0u64, Value::Bytes(self.member.to_vec())),
+            (
+                1,
+                Value::Array(
+                    self.home_ap_endpoints
+                        .iter()
+                        .cloned()
+                        .map(Value::Bytes)
+                        .collect(),
+                ),
+            ),
+            (3, Value::Uint(self.version)),
+            (4, Value::Uint(self.updated_at)),
+        ];
+        if let Some(p) = &self.push_endpoint {
+            entries.push((2, Value::Bytes(p.clone())));
+        }
+        Value::int_map(entries)
+    }
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(cbor::to_bytes(&self.unsigned_value())?)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        let mut entries = match self.unsigned_value() {
+            Value::Map(e) => e,
+            _ => unreachable!(),
+        };
+        entries.push((Value::Uint(5), Value::Bytes(self.sig.to_vec())));
+        Ok(cbor::to_bytes(&Value::Map(entries))?)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self, Error> {
+        Ok(Self {
+            member: fixed32(v.get(0).ok_or(Error::BadField("member"))?)?,
+            home_ap_endpoints: v
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or(Error::BadField("home_ap_endpoints"))?
+                .iter()
+                .map(|e| {
+                    e.as_bytes()
+                        .map(|b| b.to_vec())
+                        .ok_or(Error::BadField("home_ap_endpoints entry"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            push_endpoint: match v.get(2) {
+                None => None,
+                Some(x) => Some(
+                    x.as_bytes()
+                        .ok_or(Error::BadField("push_endpoint"))?
+                        .to_vec(),
+                ),
+            },
+            version: v
+                .get(3)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("version"))?,
+            updated_at: v
+                .get(4)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("updated_at"))?,
+            sig: fixed64(v.get(5).ok_or(Error::BadField("sig"))?)?,
+        })
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_value(&cbor::decode(bytes)?)
+    }
+
+    pub fn sign(&mut self, member: &SigningKey) -> Result<(), Error> {
+        self.member = member.verifying_key().to_bytes();
+        self.sig = member.sign(&self.unsigned_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        verify(&self.member, &self.unsigned_bytes()?, &self.sig).map_err(|_| Error::BadSignature)
+    }
+
+    /// A card is stale once a newer version is seen for the same member.
+    pub fn is_newer_than(&self, other: &ContactCard) -> bool {
+        self.version > other.version
+    }
+}
+
+/// Session commit conflicts are resolved by the smaller commit hash (§11.2);
+/// this is the whole ordering rule, since there is no quorum.
+pub fn session_commit_winner(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    if left <= right {
+        left
+    } else {
+        right
+    }
+}
+
+fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
+    v.as_bytes()
+        .ok_or(Error::BadField("32-byte key"))?
+        .try_into()
+        .map_err(|_| Error::BadField("32-byte key"))
+}
+
+fn fixed64(v: &Value) -> Result<[u8; 64], Error> {
+    v.as_bytes()
+        .ok_or(Error::BadField("64-byte signature"))?
+        .try_into()
+        .map_err(|_| Error::BadField("64-byte signature"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn session_id_is_symmetric() {
+        let (a, b) = ([1; 32], [2; 32]);
+        assert_eq!(session_id(&a, &b), session_id(&b, &a));
+        assert_ne!(session_id(&a, &b), session_id(&a, &[3; 32]));
+    }
+
+    #[test]
+    fn session_requires_three_aps_and_matching_id() {
+        let a = [1; 32];
+        let b = [2; 32];
+        let s = Session::new(a, b, 5, vec![vec![1], vec![2], vec![3]]).unwrap();
+        let back = Session::from_bytes(&s.to_bytes().unwrap()).unwrap();
+        assert_eq!(back, s);
+
+        assert!(matches!(
+            Session::new(a, b, 5, vec![vec![1], vec![2]]),
+            Err(Error::ApSetLen(2))
+        ));
+
+        let mut v = s.to_value();
+        if let Value::Map(entries) = &mut v {
+            for (k, val) in entries.iter_mut() {
+                if matches!(k, Value::Uint(0)) {
+                    *val = Value::Bytes(vec![0xee; 32]);
+                }
+            }
+        }
+        assert!(matches!(
+            Session::from_value(&v),
+            Err(Error::BadField("session_id mismatch"))
+        ));
+    }
+
+    #[test]
+    fn reachable_pair_logic() {
+        let set = vec![vec![1u8], vec![2], vec![3]];
+        assert!(has_reachable_pair(&set, |a, b| a == [1] && b == [2]));
+        assert!(!has_reachable_pair(&set, |_, _| false));
+        assert!(!has_reachable_pair(&[vec![1], vec![2]], |a, b| a == [1] && b == [9]));
+    }
+
+    #[test]
+    fn contact_card_signs_and_verifies() {
+        let mut card = ContactCard {
+            member: [0; 32],
+            home_ap_endpoints: vec![vec![0xaa; 32], vec![0xbb; 32]],
+            push_endpoint: None,
+            version: 1,
+            updated_at: 100,
+            sig: [0; 64],
+        };
+        card.sign(&key(1)).unwrap();
+        assert!(card.verify().is_ok());
+
+        let mut tampered = card.clone();
+        tampered.version = 2;
+        assert!(matches!(tampered.verify(), Err(Error::BadSignature)));
+
+        let round = ContactCard::from_bytes(&card.to_bytes().unwrap()).unwrap();
+        assert_eq!(round, card);
+        assert!(round.is_newer_than(&ContactCard {
+            version: 0,
+            ..round.clone()
+        }));
+    }
+
+    #[test]
+    fn session_commit_conflict_takes_smaller_hash() {
+        assert_eq!(session_commit_winner([2; 32], [1; 32]), [1; 32]);
+        assert_eq!(session_commit_winner([1; 32], [2; 32]), [1; 32]);
+    }
+}

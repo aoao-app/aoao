@@ -1,0 +1,13 @@
+[package]
+name = "ao-runtime"
+description = "aoao runtime: access point and client over a framed transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ao-core = { path = "../ao-core" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
