@@ -2,35 +2,46 @@
 //!
 //! Configuration lives in a file, not in build args or environment knobs:
 //!
-//!   listen    = "0.0.0.0:7000"
+//!   transport = "iroh"            # "tcp" (harness) or "iroh" (QUIC)
+//!   listen    = "0.0.0.0:7000"    # TCP, used when transport = "tcp"
+//!   iroh_listen = "0.0.0.0:7000"  # UDP, used when transport = "iroh"
+//!   health    = "127.0.0.1:7100"  # loopback TCP health port
+//!   relay     = ["https://relay.example"]   # optional iroh relays
 //!   data_dir  = "/var/lib/ao"
 //!   key_file  = "/var/lib/ao/ap.key"
 //!
 //! The key file is 32 bytes of hex; created with mode 0600 on first start.
-//! Losing it means losing this access point's identity; rooms that delegated it
-//! must rotate it out.
+//! It is both the access point identity (ap_id) and the iroh endpoint secret,
+//! so the transport address and the protocol identity are the same key.
 //!
-//! Transport today is TCP with the §2.4 framing. iroh/QUIC replaces the socket
-//! layer later without touching message shapes.
+//! A relay is a transport facility (§1.4): it neither signs nor sees the
+//! protocol. An operator may run a relay on the same host, or even in this
+//! process, but the endpoint id stays the access point's own key and members
+//! must never depend on a single relay for reachability.
 
 use std::fs;
 use std::io::Read;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ao_core::identity::address;
-use ao_runtime::{start_ap_with, ApHandle};
+use ao_runtime::{start_ap_with, ApHandle, IrohAp};
 use ed25519_dalek::SigningKey;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 struct Config {
+    transport: String,
     listen: SocketAddr,
+    iroh_listen: SocketAddr,
+    health: SocketAddr,
     data_dir: PathBuf,
     key_file: PathBuf,
+    relays: Vec<String>,
+    attachments_file: Option<PathBuf>,
 }
 
 fn main() {
@@ -67,33 +78,99 @@ fn main() {
     };
 
     install_signal_handlers();
+    spawn_health(config.health);
 
-    let handle = match start_ap_with(
-        identity,
-        Some(config.listen),
-        Some(config.data_dir.clone()),
-        None,
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("ao-ap: listen {}: {e}", config.listen);
-            std::process::exit(1);
+    match config.transport.as_str() {
+        "tcp" => {
+            let handle = match start_ap_with(
+                identity,
+                Some(config.listen),
+                Some(config.data_dir.clone()),
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("ao-ap: listen {}: {e}", config.listen);
+                    std::process::exit(1);
+                }
+            };
+            println!("ao-ap transport tcp listening on {}", handle.addr);
+            println!("ao-ap address {}", address(&handle.ap_id));
+            if let Some(path) = &config.attachments_file {
+                match handle.attach_file(path) {
+                    Ok(n) => println!("ao-ap imported {n} attachments"),
+                    Err(e) => eprintln!("ao-ap: attachments {}: {e}", path.display()),
+                }
+            }
+            println!("ao-ap data {}", config.data_dir.display());
+            wait_for_tcp(handle);
         }
-    };
-
-    println!("ao-ap listening on {}", handle.addr);
-    println!("ao-ap address {}", address(&handle.ap_id));
-    println!("ao-ap data {}", config.data_dir.display());
-
-    wait_for_shutdown(handle);
+        "iroh" => {
+            let handle = match IrohAp::start(
+                identity,
+                Some(config.iroh_listen),
+                &config.relays,
+                Some(config.data_dir.clone()),
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("ao-ap: iroh listen {}: {e}", config.iroh_listen);
+                    std::process::exit(1);
+                }
+            };
+            println!("ao-ap transport iroh listening on {}", config.iroh_listen);
+            println!("ao-ap endpoint_id {}", handle.endpoint_id_hex());
+            println!("ao-ap address {}", address(&handle.ap_id));
+            for a in handle.direct_addrs() {
+                println!("ao-ap direct {a}");
+            }
+            if !config.relays.is_empty() {
+                println!("ao-ap relays {}", config.relays.join(","));
+            }
+            if let Some(path) = &config.attachments_file {
+                match handle.attach_file(path) {
+                    Ok(n) => println!("ao-ap imported {n} attachments"),
+                    Err(e) => eprintln!("ao-ap: attachments {}: {e}", path.display()),
+                }
+            }
+            println!("ao-ap data {}", config.data_dir.display());
+            wait_for_iroh(handle);
+        }
+        other => {
+            eprintln!("ao-ap: unknown transport {other:?}");
+            std::process::exit(2);
+        }
+    }
 }
 
-fn wait_for_shutdown(handle: ApHandle) {
+fn wait_for_tcp(handle: ApHandle) {
     while !SHUTDOWN.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("ao-ap stopping");
     handle.stop();
+}
+
+fn wait_for_iroh(handle: IrohAp) {
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    println!("ao-ap stopping");
+    handle.stop();
+}
+
+/// Loopback TCP port that answers liveness probes for both transports.
+fn spawn_health(addr: SocketAddr) {
+    std::thread::spawn(move || {
+        let Ok(listener) = TcpListener::bind(addr) else {
+            eprintln!("ao-ap: health bind {addr} failed");
+            return;
+        };
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
 }
 
 fn install_signal_handlers() {
@@ -108,9 +185,14 @@ fn install_signal_handlers() {
 
 fn load_config(path: &Path) -> Result<Config, String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut transport: Option<String> = None;
     let mut listen: Option<SocketAddr> = None;
+    let mut iroh_listen: Option<SocketAddr> = None;
+    let mut health: Option<SocketAddr> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut key_file: Option<PathBuf> = None;
+    let mut relays: Vec<String> = Vec::new();
+    let mut attachments_file: Option<PathBuf> = None;
 
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -120,21 +202,54 @@ fn load_config(path: &Path) -> Result<Config, String> {
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| format!("expected key = value, got {line:?}"))?;
-        let v = v.trim().trim_matches('"');
+        let raw = v.trim();
+        let v = raw.trim_matches('"');
         match k.trim() {
+            "transport" => transport = Some(v.to_string()),
             "listen" => listen = Some(v.parse().map_err(|_| format!("bad listen address {v:?}"))?),
+            "iroh_listen" => {
+                iroh_listen = Some(
+                    v.parse()
+                        .map_err(|_| format!("bad iroh_listen address {v:?}"))?,
+                )
+            }
+            "health" => health = Some(v.parse().map_err(|_| format!("bad health address {v:?}"))?),
             "data_dir" => data_dir = Some(PathBuf::from(v)),
             "key_file" => key_file = Some(PathBuf::from(v)),
+            "relay" => relays = parse_array(raw)?,
+            "attachments_file" => attachments_file = Some(PathBuf::from(v)),
             other => return Err(format!("unknown key {other:?}")),
         }
     }
 
     let data_dir = data_dir.ok_or("missing data_dir")?;
     Ok(Config {
-        listen: listen.ok_or("missing listen")?,
+        transport: transport.unwrap_or_else(|| "tcp".to_string()),
+        listen: listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 7000))),
+        iroh_listen: iroh_listen.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 7000))),
+        health: health.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7100))),
         key_file: key_file.unwrap_or_else(|| data_dir.join("ap.key")),
         data_dir,
+        relays,
+        attachments_file,
     })
+}
+
+/// Minimal single-line array: `[]` or `["a", "b"]`.
+fn parse_array(raw: &str) -> Result<Vec<String>, String> {
+    let raw = raw.trim();
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("relay must be an array, got {raw:?}"))?;
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let item = part.trim().trim_matches('"');
+        if !item.is_empty() {
+            out.push(item.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn load_or_create_key(path: &Path) -> Result<SigningKey, String> {

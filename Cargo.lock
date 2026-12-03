@@ -66,6 +66,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ao-check"
+version = "0.0.0"
+dependencies = [
+ "ao-core",
+ "ao-runtime",
+ "ao-transport",
+ "ed25519-dalek 2.2.0",
+ "iroh",
+]
+
+[[package]]
 name = "ao-core"
 version = "0.0.0"
 dependencies = [
@@ -89,7 +100,10 @@ name = "ao-runtime"
 version = "0.0.0"
 dependencies = [
  "ao-core",
+ "ao-transport",
  "ed25519-dalek 2.2.0",
+ "iroh",
+ "tokio",
 ]
 
 [[package]]

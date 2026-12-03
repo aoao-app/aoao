@@ -10,4 +10,10 @@ publish.workspace = true
 
 [dependencies]
 ao-core = { path = "../ao-core" }
+ao-transport = { path = "../ao-transport" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+iroh = "1.6"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "test-util"] }

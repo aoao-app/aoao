@@ -1,0 +1,16 @@
+[package]
+name = "ao-check"
+description = "aoao cluster check: M1 delivery against three real access points"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ao-core = { path = "../ao-core" }
+ao-runtime = { path = "../ao-runtime" }
+ao-transport = { path = "../ao-transport" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+iroh = "1.6"

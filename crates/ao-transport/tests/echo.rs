@@ -3,11 +3,15 @@
 //! Uses `presets::Minimal`: no relay, no discovery, connect by EndpointAddr
 //! with direct addresses. That is what the cluster pods will use.
 
-use ao_transport::{bind_client, bind_server, connect, read_frame, write_frame, ALPN_SESSION};
+use ao_transport::{
+    bind_client, bind_server, connect, read_frame, secret_key, write_frame, ALPN_SESSION,
+};
 
 #[tokio::test]
 async fn two_endpoints_exchange_a_frame() {
-    let server = bind_server(ALPN_SESSION).await.unwrap();
+    let server = bind_server(secret_key(&[7; 32]), &[ALPN_SESSION], None, &[])
+        .await
+        .unwrap();
     let addr = server.addr();
     assert!(!addr.ip_addrs().collect::<Vec<_>>().is_empty());
 
@@ -22,7 +26,7 @@ async fn two_endpoints_exchange_a_frame() {
         server.close().await;
     });
 
-    let client = bind_client().await.unwrap();
+    let client = bind_client(secret_key(&[8; 32]), &[]).await.unwrap();
     let conn = connect(&client, addr, ALPN_SESSION).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(&mut send, b"ping").await.unwrap();

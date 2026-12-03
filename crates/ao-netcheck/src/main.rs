@@ -8,7 +8,9 @@
 
 use std::net::SocketAddr;
 
-use ao_transport::{bind_client, bind_server, connect, read_frame, write_frame, ALPN_SESSION};
+use ao_transport::{
+    bind_client, bind_server, connect, read_frame, secret_key, write_frame, ALPN_SESSION,
+};
 use iroh::{EndpointAddr, PublicKey, TransportAddr};
 
 #[tokio::main]
@@ -29,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ep = bind_server(ALPN_SESSION).await?;
+    let ep = bind_server(secret_key(&[7; 32]), &[ALPN_SESSION], None, &[]).await?;
     let id = ep.id();
     println!("endpoint_id={}", hex(id.as_bytes()));
     for addr in ep.addr().ip_addrs() {
@@ -56,7 +58,7 @@ async fn client(
     id: [u8; 32],
     addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ep = bind_client().await?;
+    let ep = bind_client(secret_key(&[8; 32]), &[]).await?;
     let peer = PublicKey::from_bytes(&id)?;
     let target = EndpointAddr::from_parts(peer, [TransportAddr::Ip(addr)]);
     let conn = connect(&ep, target, ALPN_SESSION).await?;

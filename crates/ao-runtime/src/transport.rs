@@ -1,0 +1,146 @@
+//! Wire abstraction: everything a client needs from a transport is "send one
+//! hello+push and read the reply" and "send one hello+pull and read the reply".
+//!
+//! Two implementations: [`TcpWire`] (the loopback harness) and
+//! [`crate::iroh::IrohWire`] (QUIC with three ALPNs).
+
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use ao_core::identity::DeviceCert;
+
+use crate::net::{read_frame, write_frame};
+use crate::wire::{self, Frame, Hello, Pull, Push};
+
+/// Synchronous transport surface. It carries already-built frames, so the
+/// protocol logic in [`crate::Client`] is identical on both transports.
+pub trait Wire: Send + Sync {
+    /// `(delivered, redirect)` exactly as the client counts it.
+    fn push(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        push: &Push,
+    ) -> io::Result<(bool, Option<Vec<u8>>)>;
+
+    /// Events returned for the caller's cursors.
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>>;
+}
+
+/// TCP endpoint bytes are the `ip:port` text form used by the harness.
+pub fn endpoint_bytes(addr: SocketAddr) -> Vec<u8> {
+    addr.to_string().into_bytes()
+}
+
+pub fn parse_endpoint(bytes: &[u8]) -> Option<SocketAddr> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+pub struct TcpWire;
+
+impl TcpWire {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for TcpWire {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Wire for TcpWire {
+    fn push(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        push: &Push,
+    ) -> io::Result<(bool, Option<Vec<u8>>)> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = push
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "push"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_push_reply(&reply)
+    }
+
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = pull
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pull_reply(&reply)
+    }
+}
+
+/// One hello frame over an already-established stream.
+pub fn hello_bytes(cert: &DeviceCert) -> io::Result<Vec<u8>> {
+    Hello {
+        device_cert: cert
+            .to_bytes()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cert"))?,
+    }
+    .to_frame()
+    .and_then(|f| f.encode())
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "hello"))
+}
+
+/// Reply semantics shared by both transports.
+pub fn parse_push_reply(reply: &Frame) -> io::Result<(bool, Option<Vec<u8>>)> {
+    match reply.kind {
+        wire::PUSH_ACK => {
+            let ack = wire::PushAck::from_frame(reply)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ack"))?;
+            // An ACK with nothing accepted and nothing rejected means the
+            // access point already had this exact event: idempotent success.
+            Ok((
+                !ack.accepted.is_empty() || ack.rejected.is_empty(),
+                ack.redirect,
+            ))
+        }
+        wire::ERROR => {
+            let err = wire::ErrorReply::from_frame(reply)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "error reply"))?;
+            if err.code == ao_core::ErrorCode::NotAttached.as_u8() as u64 {
+                Ok((false, err.redirect))
+            } else {
+                Err(io::Error::other("rejected"))
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        )),
+    }
+}
+
+pub fn parse_pull_reply(reply: &Frame) -> io::Result<Vec<Vec<u8>>> {
+    if reply.kind != wire::PULL_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    wire::PullReply::from_frame(reply)
+        .map(|r| r.events)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull reply"))
+}
+
+fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {
+    let addr = parse_endpoint(ep)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad endpoint"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write_frame(&mut stream, &hello_bytes(cert)?)?;
+    Ok(stream)
+}

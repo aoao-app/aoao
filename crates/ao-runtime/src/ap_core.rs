@@ -9,10 +9,11 @@ use ao_core::{
     credentials::{Attachment, Redirect},
     event,
     home::{AttachmentError, AttachmentTable, RedirectBook},
+    identity::DeviceCert,
 };
 
 use crate::persistence::{self, Journal};
-use crate::wire::{ErrorReply, Frame, Pull, PullReply, Push, PushAck};
+use crate::wire::{self, ErrorReply, Frame, Hello, Pull, PullReply, Push, PushAck};
 
 #[derive(Default)]
 struct Inbox {
@@ -224,6 +225,57 @@ pub fn error_frame(code: u8, redirect: Option<Vec<u8>>) -> Result<Vec<u8>, ao_co
     }
     .to_frame()?
     .encode()
+}
+
+/// Result of one request after the handshake.
+pub enum RequestReply {
+    /// Encoded reply frame bytes.
+    Frame(Vec<u8>),
+    /// Error code (§13); the caller sends an error frame and closes.
+    Error(u8),
+}
+
+/// Verify a hello frame against the access point clock (§3.2) and return the
+/// device public key, which is the writer for everything on this connection.
+pub fn verify_hello(now: u64, bytes: &[u8]) -> Result<[u8; 32], u8> {
+    let frame = Frame::decode(bytes).map_err(|_| ao_core::ErrorCode::BadEncoding.as_u8())?;
+    if frame.kind != wire::HELLO {
+        return Err(ao_core::ErrorCode::BadEncoding.as_u8());
+    }
+    let hello = Hello::from_frame(&frame).map_err(|_| ao_core::ErrorCode::BadEncoding.as_u8())?;
+    let cert = DeviceCert::from_bytes(&hello.device_cert)
+        .map_err(|_| ao_core::ErrorCode::BadCert.as_u8())?;
+    cert.verify(&cert.device_pub, now)
+        .map_err(|_| ao_core::ErrorCode::BadCert.as_u8())?;
+    Ok(cert.device_pub)
+}
+
+impl ApCore {
+    /// Handle one post-handshake request. Transport-independent: both the TCP
+    /// harness and the iroh server call this.
+    pub fn handle_request(&mut self, writer: &[u8; 32], bytes: &[u8]) -> RequestReply {
+        let frame = match Frame::decode(bytes) {
+            Ok(f) => f,
+            Err(_) => return RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+        };
+        match frame.kind {
+            wire::PUSH => match Push::from_frame(&frame) {
+                Ok(p) => match self.push(writer, &p) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::PULL => match Pull::from_frame(&frame) {
+                Ok(p) => match self.pull(&p) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            _ => RequestReply::Error(ao_core::ErrorCode::UnsupportedKind.as_u8()),
+        }
+    }
 }
 
 /// Decode a frame's kind, for dispatch.

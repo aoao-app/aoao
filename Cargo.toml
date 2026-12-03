@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ao-core", "crates/ao-vectors", "crates/ao-runtime", "crates/ao-ap", "crates/ao-transport", "crates/ao-netcheck"]
+members = ["crates/ao-core", "crates/ao-vectors", "crates/ao-runtime", "crates/ao-ap", "crates/ao-transport", "crates/ao-netcheck", "crates/ao-check"]
 
 [workspace.package]
 version = "0.0.0"

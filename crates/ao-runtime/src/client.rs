@@ -3,11 +3,12 @@
 //! What the client does is exactly §11.3: send to every home AP of the peer
 //! concurrently, count success on the first ACK, follow a redirect when the
 //! peer moved, and pull from every home AP with cursors, merging what arrives.
+//!
+//! The socket layer is behind [`Wire`]; `Client::new` uses the TCP harness,
+//! `Client::with_wire` swaps in iroh/QUIC without touching this logic.
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::Arc;
 
 use ao_core::credentials::{Attachment, Redirect};
 use ao_core::event::{self, Event};
@@ -16,16 +17,10 @@ use ao_core::log::Store;
 use ao_core::session::ContactCard;
 use ed25519_dalek::SigningKey;
 
-use crate::net::{read_frame, write_frame};
-use crate::wire::{self, Frame, Hello, Pull, PullReply, Push, PushAck};
+use crate::transport::Wire;
+use crate::wire::{Pull, Push};
 
-pub fn endpoint_bytes(addr: SocketAddr) -> Vec<u8> {
-    addr.to_string().into_bytes()
-}
-
-fn parse_endpoint(bytes: &[u8]) -> Option<SocketAddr> {
-    std::str::from_utf8(bytes).ok()?.parse().ok()
-}
+pub use crate::transport::endpoint_bytes;
 
 #[derive(Clone, Debug, Default)]
 pub struct SendReport {
@@ -61,10 +56,20 @@ pub struct Client {
     device: SigningKey,
     pub member: [u8; 32],
     pub store: Store,
+    wire: Arc<dyn Wire>,
 }
 
 impl Client {
     pub fn new(identity_seed: u8, device_seed: u8, _now: u64) -> Self {
+        Self::with_wire(
+            identity_seed,
+            device_seed,
+            _now,
+            Arc::new(crate::transport::TcpWire::new()),
+        )
+    }
+
+    pub fn with_wire(identity_seed: u8, device_seed: u8, _now: u64, wire: Arc<dyn Wire>) -> Self {
         let identity = SigningKey::from_bytes(&[identity_seed; 32]);
         let device = SigningKey::from_bytes(&[device_seed; 32]);
         Self {
@@ -72,7 +77,13 @@ impl Client {
             identity,
             device,
             store: Store::new(),
+            wire,
         }
+    }
+
+    /// The device secret, so a transport endpoint can reuse it (§3.2).
+    pub fn device_key(&self) -> &SigningKey {
+        &self.device
     }
 
     pub fn writer(&self) -> [u8; 32] {
@@ -177,7 +188,11 @@ impl Client {
 
         for ep in endpoints {
             let label = String::from_utf8_lossy(ep).into_owned();
-            match push_once(ep, &to, &raw, &cert) {
+            let push = Push {
+                recipient: to,
+                events: vec![raw.clone()],
+            };
+            match self.wire.push(ep, &cert, &push) {
                 Ok((accepted, redirect)) => {
                     report.per_endpoint.push((label, accepted));
                     if accepted {
@@ -204,7 +219,11 @@ impl Client {
                 }
             }
             for ep in followed.keys() {
-                if let Ok((accepted, _)) = push_once(ep, &to, &raw, &cert) {
+                let push = Push {
+                    recipient: to,
+                    events: vec![raw.clone()],
+                };
+                if let Ok((accepted, _)) = self.wire.push(ep, &cert, &push) {
                     if accepted {
                         report.accepted += 1;
                         report.delivered = true;
@@ -234,7 +253,11 @@ impl Client {
         let cert = self.device_cert(now)?;
         for ep in endpoints {
             let label = String::from_utf8_lossy(ep).into_owned();
-            match push_once(ep, &to, raw, &cert) {
+            let push = Push {
+                recipient: to,
+                events: vec![raw.to_vec()],
+            };
+            match self.wire.push(ep, &cert, &push) {
                 Ok((accepted, redirect)) => {
                     report.per_endpoint.push((label, accepted));
                     if accepted {
@@ -267,7 +290,11 @@ impl Client {
             .collect();
         let mut report = PullReport::default();
         for ep in endpoints {
-            if let Ok(frames) = pull_once(ep, &to, &cursors, &cert) {
+            let pull = Pull {
+                recipient: to,
+                cursors: cursors.clone(),
+            };
+            if let Ok(frames) = self.wire.pull(ep, &cert, &pull) {
                 report.sources += 1;
                 for raw in frames {
                     if let Ok(d) = event::decode_and_verify(&raw) {
@@ -282,98 +309,4 @@ impl Client {
         }
         Ok(report)
     }
-}
-
-fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {
-    let addr = parse_endpoint(ep)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad endpoint"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let hello = Hello {
-        device_cert: cert
-            .to_bytes()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cert"))?,
-    };
-    let bytes = hello
-        .to_frame()
-        .and_then(|f| f.encode())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "hello"))?;
-    write_frame(&mut stream, &bytes)?;
-    Ok(stream)
-}
-
-fn push_once(
-    ep: &[u8],
-    to: &[u8; 32],
-    raw: &[u8],
-    cert: &DeviceCert,
-) -> io::Result<(bool, Option<Vec<u8>>)> {
-    let mut stream = connect(ep, cert)?;
-    let push = Push {
-        recipient: *to,
-        events: vec![raw.to_vec()],
-    };
-    let bytes = push
-        .to_frame()
-        .and_then(|f| f.encode())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "push"))?;
-    write_frame(&mut stream, &bytes)?;
-
-    let reply = Frame::decode(&read_frame(&mut stream)?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
-    match reply.kind {
-        wire::PUSH_ACK => {
-            let ack = PushAck::from_frame(&reply)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ack"))?;
-            // An ACK with nothing accepted and nothing rejected means the
-            // access point already had this exact event: idempotent success.
-            Ok((
-                !ack.accepted.is_empty() || ack.rejected.is_empty(),
-                ack.redirect,
-            ))
-        }
-        wire::ERROR => {
-            let err = crate::wire::ErrorReply::from_frame(&reply)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "error reply"))?;
-            if err.code == ao_core::ErrorCode::NotAttached.as_u8() as u64 {
-                Ok((false, err.redirect))
-            } else {
-                Err(io::Error::other("rejected"))
-            }
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected reply",
-        )),
-    }
-}
-
-fn pull_once(
-    ep: &[u8],
-    to: &[u8; 32],
-    cursors: &[([u8; 32], u64)],
-    cert: &DeviceCert,
-) -> io::Result<Vec<Vec<u8>>> {
-    let mut stream = connect(ep, cert)?;
-    let pull = Pull {
-        recipient: *to,
-        cursors: cursors.to_vec(),
-    };
-    let bytes = pull
-        .to_frame()
-        .and_then(|f| f.encode())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull"))?;
-    write_frame(&mut stream, &bytes)?;
-    let reply = Frame::decode(&read_frame(&mut stream)?)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
-    if reply.kind != wire::PULL_REPLY {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected reply",
-        ));
-    }
-    let r = PullReply::from_frame(&reply)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull reply"))?;
-    Ok(r.events)
 }

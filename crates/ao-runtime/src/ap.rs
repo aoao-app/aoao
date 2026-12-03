@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -58,6 +58,46 @@ impl ApHandle {
             let _ = j.join();
         }
     }
+
+    /// Import pre-placed ownership credentials (deployment convenience).
+    ///
+    /// Entries addressed to another access point are skipped, so one bundle can
+    /// be mounted by every access point in the deployment.
+    pub fn attach_file(&self, path: &Path) -> io::Result<usize> {
+        let list = load_attachments(path)?;
+        let mut imported = 0;
+        for att in &list {
+            if att.ap_id != self.ap_id {
+                continue;
+            }
+            let mut c = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            c.attach(att, &self.ap_id)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            imported += 1;
+        }
+        Ok(imported)
+    }
+}
+
+/// Read a CBOR array of encoded [`Attachment`] values.
+pub fn load_attachments(path: &Path) -> io::Result<Vec<Attachment>> {
+    let bytes = std::fs::read(path)?;
+    let value = ao_core::cbor::decode(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let list = value.as_array().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "attachment file: not an array")
+    })?;
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let raw = entry
+            .as_bytes()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "attachment file: entry"))?;
+        out.push(
+            Attachment::from_bytes(raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
+        );
+    }
+    Ok(out)
 }
 
 /// Start an access point for tests: loopback, ephemeral port, pinned clock.
