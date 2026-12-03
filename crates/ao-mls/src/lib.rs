@@ -1,0 +1,289 @@
+//! MLS for aoao rooms and sessions.
+//!
+//! One ciphersuite only: §6.6 fixes MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+//! the RFC 9420 mandatory-to-implement suite. Its signature scheme is Ed25519,
+//! which is also the identity and device-certificate algorithm, so the MLS leaf
+//! signing key is the device key and the credential identity is the member key.
+//!
+//! Key packages, welcomes and commits are returned as raw TLS-serialized bytes:
+//! they travel inside ordinary events (kind 0/1/2), so this crate never touches
+//! the wire format of aoao itself.
+
+use openmls::prelude::tls_codec::*;
+use openmls::prelude::*;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+
+/// The only ciphersuite aoao accepts (§6.6).
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
+#[derive(Debug)]
+pub struct Error(String);
+
+impl Error {
+    fn new(what: impl std::fmt::Display) -> Self {
+        Self(what.to_string())
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// OpenMLS provider (rust crypto + in-memory storage).
+///
+/// Persisting group state across restarts is the next step; the API here takes
+/// the provider explicitly so swapping in a storage-backed provider does not
+/// change call sites.
+pub struct Provider(OpenMlsRustCrypto);
+
+impl Provider {
+    pub fn new() -> Self {
+        Self(OpenMlsRustCrypto::default())
+    }
+
+    fn inner(&self) -> &OpenMlsRustCrypto {
+        &self.0
+    }
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Who signs MLS traffic: the device, on behalf of the member.
+pub struct Identity {
+    pub member: [u8; 32],
+    pub device: [u8; 32],
+    credential: CredentialWithKey,
+    signer: SignatureKeyPair,
+}
+
+impl Identity {
+    /// Derive the device public key from its 32-byte Ed25519 seed.
+    pub fn from_seed(member: [u8; 32], device_seed: [u8; 32]) -> Result<Self> {
+        let device = ed25519_dalek::SigningKey::from_bytes(&device_seed)
+            .verifying_key()
+            .to_bytes();
+        Self::new(member, device, device_seed)
+    }
+
+    /// `device_seed` is the 32-byte Ed25519 seed whose public half is `device`.
+    pub fn new(member: [u8; 32], device: [u8; 32], device_seed: [u8; 32]) -> Result<Self> {
+        let signer = SignatureKeyPair::from_raw(
+            CIPHERSUITE.signature_algorithm(),
+            device_seed.to_vec(),
+            device.to_vec(),
+        );
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(member.to_vec()).into(),
+            signature_key: device.to_vec().into(),
+        };
+        Ok(Self {
+            member,
+            device,
+            credential,
+            signer,
+        })
+    }
+
+    fn register(&self, provider: &Provider) -> Result<()> {
+        self.signer
+            .store(provider.inner().storage())
+            .map_err(Error::new)
+    }
+}
+
+/// A KeyPackage for adding this device to a group (§8.3, out of band).
+pub fn key_package(provider: &Provider, identity: &Identity) -> Result<Vec<u8>> {
+    identity.register(provider)?;
+    let bundle = KeyPackage::builder()
+        .build(
+            CIPHERSUITE,
+            provider.inner(),
+            &identity.signer,
+            identity.credential.clone(),
+        )
+        .map_err(Error::new)?;
+    bundle
+        .key_package()
+        .tls_serialize_detached()
+        .map_err(Error::new)
+}
+
+/// Result of an add or remove: the commit that members must apply, plus the
+/// welcome for newly added devices (empty on remove).
+pub struct Commit {
+    pub commit: Vec<u8>,
+    pub welcome: Vec<u8>,
+}
+
+pub struct Group {
+    inner: MlsGroup,
+}
+
+fn create_config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .use_ratchet_tree_extension(true)
+        .build()
+}
+
+impl Group {
+    /// Start a group; the creator is its only member at epoch 0.
+    pub fn create(provider: &Provider, identity: &Identity, group_id: &[u8]) -> Result<Self> {
+        identity.register(provider)?;
+        let config = create_config();
+        let inner = MlsGroup::new_with_group_id(
+            provider.inner(),
+            &identity.signer,
+            &config,
+            GroupId::from_slice(group_id),
+            identity.credential.clone(),
+        )
+        .map_err(Error::new)?;
+        Ok(Self { inner })
+    }
+
+    /// Join from a welcome (§8.3). The ratchet tree travels in the welcome's
+    /// extension because the group is created with `use_ratchet_tree_extension`.
+    pub fn join(provider: &Provider, identity: &Identity, welcome: &[u8]) -> Result<Self> {
+        identity.register(provider)?;
+        let mut cursor = welcome;
+        let message = MlsMessageIn::tls_deserialize(&mut cursor).map_err(Error::new)?;
+        let welcome = match message.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err(Error::new("not a welcome")),
+        };
+        let staged = StagedWelcome::new_from_welcome(
+            provider.inner(),
+            &MlsGroupJoinConfig::default(),
+            welcome,
+            None,
+        )
+        .map_err(Error::new)?;
+        let inner = staged.into_group(provider.inner()).map_err(Error::new)?;
+        Ok(Self { inner })
+    }
+
+    pub fn add(
+        &mut self,
+        provider: &Provider,
+        identity: &Identity,
+        key_package: &[u8],
+    ) -> Result<Commit> {
+        let mut cursor = key_package;
+        let key_package = KeyPackageIn::tls_deserialize(&mut cursor).map_err(Error::new)?;
+        let key_package = key_package
+            .validate(provider.inner().crypto(), ProtocolVersion::Mls10)
+            .map_err(Error::new)?;
+        let (commit, welcome, _group_info) = self
+            .inner
+            .add_members(provider.inner(), &identity.signer, &[key_package])
+            .map_err(Error::new)?;
+        self.inner
+            .merge_pending_commit(provider.inner())
+            .map_err(Error::new)?;
+        Ok(Commit {
+            commit: commit.tls_serialize_detached().map_err(Error::new)?,
+            welcome: welcome.tls_serialize_detached().map_err(Error::new)?,
+        })
+    }
+
+    /// Remove every leaf whose credential identity is `member`.
+    pub fn remove(
+        &mut self,
+        provider: &Provider,
+        identity: &Identity,
+        member: &[u8; 32],
+    ) -> Result<Commit> {
+        let leaves: Vec<LeafNodeIndex> = self
+            .inner
+            .members()
+            .filter(|m| m.credential.serialized_content() == member)
+            .map(|m| m.index)
+            .collect();
+        if leaves.is_empty() {
+            return Err(Error::new("not a member"));
+        }
+        let (commit, _welcome, _group_info) = self
+            .inner
+            .remove_members(provider.inner(), &identity.signer, &leaves)
+            .map_err(Error::new)?;
+        self.inner
+            .merge_pending_commit(provider.inner())
+            .map_err(Error::new)?;
+        let commit = commit.tls_serialize_detached().map_err(Error::new)?;
+        Ok(Commit {
+            commit,
+            welcome: Vec::new(),
+        })
+    }
+
+    /// Encrypt one application message; the output is a PrivateMessage.
+    pub fn encrypt(
+        &mut self,
+        provider: &Provider,
+        identity: &Identity,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        let out = self
+            .inner
+            .create_message(provider.inner(), &identity.signer, plaintext)
+            .map_err(Error::new)?;
+        out.tls_serialize_detached().map_err(Error::new)
+    }
+
+    /// Decrypt one application message and return the sender's identity.
+    pub fn decrypt(
+        &mut self,
+        provider: &Provider,
+        ciphertext: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 32])> {
+        let mut cursor = ciphertext;
+        let incoming = MlsMessageIn::tls_deserialize(&mut cursor).map_err(Error::new)?;
+        let protocol = match incoming.extract() {
+            MlsMessageBodyIn::PrivateMessage(m) => ProtocolMessage::from(m),
+            MlsMessageBodyIn::PublicMessage(m) => ProtocolMessage::from(m),
+            _ => return Err(Error::new("not a protocol message")),
+        };
+        let processed = self
+            .inner
+            .process_message(provider.inner(), protocol)
+            .map_err(Error::new)?;
+        let sender =
+            identity_of(processed.credential()).ok_or_else(|| Error::new("sender identity"))?;
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(m) => Ok((m.into_bytes(), sender)),
+            _ => Err(Error::new("not an application message")),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch().as_u64()
+    }
+
+    /// Member identities currently in the group.
+    pub fn members(&self) -> Vec<[u8; 32]> {
+        self.inner
+            .members()
+            .filter_map(|m| identity_of(&m.credential))
+            .collect()
+    }
+
+    pub fn group_id(&self) -> Vec<u8> {
+        self.inner.group_id().as_slice().to_vec()
+    }
+}
+
+fn identity_of(credential: &Credential) -> Option<[u8; 32]> {
+    credential.serialized_content().try_into().ok()
+}

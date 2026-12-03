@@ -18,7 +18,7 @@ use ao_core::session::ContactCard;
 use ed25519_dalek::SigningKey;
 
 use crate::transport::Wire;
-use crate::wire::{Pull, Push};
+use crate::wire::{PeerQuery, Pull, Push, RoomPull, RoomPush};
 
 pub use crate::transport::endpoint_bytes;
 
@@ -31,6 +31,8 @@ pub struct SendReport {
     pub redirects: Vec<Vec<u8>>,
     /// Per-endpoint outcome, for tests and client logs.
     pub per_endpoint: Vec<(String, bool)>,
+    /// Transport errors, in the same order as `per_endpoint` failures.
+    pub errors: Vec<String>,
     /// The encoded event, for retrying after an outage.
     pub raw: Vec<u8>,
 }
@@ -39,6 +41,29 @@ pub struct SendReport {
 pub struct PullReport {
     pub applied: usize,
     pub sources: usize,
+}
+
+/// Outcome of pushing one room event to the ap_set.
+#[derive(Clone, Debug, Default)]
+pub struct RoomReport {
+    pub delivered: bool,
+    pub accepted: usize,
+    pub attempted: usize,
+    pub per_endpoint: Vec<(String, bool)>,
+    /// Error codes returned by access points that refused the event.
+    pub rejected: Vec<u64>,
+    /// Id and raw bytes of the event this call produced (empty on create).
+    pub id: Option<[u8; 32]>,
+    pub raw: Vec<u8>,
+}
+
+/// Outcome of pulling a room: how many events were applied locally and the
+/// finalize stamps collected per event id, keyed by event.
+#[derive(Clone, Debug, Default)]
+pub struct RoomPullReport {
+    pub applied: usize,
+    pub sources: usize,
+    pub finalized: Vec<([u8; 32], Vec<[u8; 32]>)>,
 }
 
 /// Failures before an event reaches the network.
@@ -203,7 +228,10 @@ impl Client {
                         report.redirects.push(r);
                     }
                 }
-                Err(_) => report.per_endpoint.push((label, false)),
+                Err(e) => {
+                    report.per_endpoint.push((label, false));
+                    report.errors.push(e.to_string());
+                }
             }
         }
 
@@ -308,5 +336,145 @@ impl Client {
             }
         }
         Ok(report)
+    }
+
+    /// Register a room on every access point of its ap_set by pushing the
+    /// treaty (empty event list). Fails per endpoint, not globally.
+    pub fn create_room(
+        &mut self,
+        endpoints: &[Vec<u8>],
+        room_id: [u8; 32],
+        treaty: &[u8],
+        now: u64,
+    ) -> Result<RoomReport, Error> {
+        let cert = self.device_cert(now)?;
+        let mut report = RoomReport {
+            attempted: endpoints.len(),
+            ..Default::default()
+        };
+        for ep in endpoints {
+            let label = String::from_utf8_lossy(ep).into_owned();
+            let push = RoomPush {
+                room_id,
+                treaty: Some(treaty.to_vec()),
+                events: Vec::new(),
+            };
+            match self.wire.room_push(ep, &cert, &push) {
+                Ok((_, rejected)) if rejected.is_empty() => {
+                    report.per_endpoint.push((label, true));
+                    report.accepted += 1;
+                    report.delivered = true;
+                }
+                Ok((_, rejected)) => {
+                    report.per_endpoint.push((label, false));
+                    report.rejected.extend(rejected);
+                }
+                Err(_) => report.per_endpoint.push((label, false)),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Send one room event to every access point of the ap_set (§11.3 for
+    /// rooms). The local store records it first, so the sender's own seq keeps
+    /// moving even when no access point accepts.
+    pub fn room_send(
+        &mut self,
+        endpoints: &[Vec<u8>],
+        room_id: [u8; 32],
+        kind: u64,
+        payload: Vec<u8>,
+        now: u64,
+        client_time: u64,
+    ) -> Result<RoomReport, Error> {
+        let event = self.make_event(kind, payload, client_time)?;
+        let raw = event.to_bytes().map_err(Error::Event)?;
+        let decoded = event::decode_and_verify(&raw).map_err(Error::Event)?;
+        let _ = self.store.accept(&decoded);
+        let cert = self.device_cert(now)?;
+        let mut report = RoomReport {
+            attempted: endpoints.len(),
+            id: Some(decoded.id),
+            raw: raw.clone(),
+            ..Default::default()
+        };
+        for ep in endpoints {
+            let label = String::from_utf8_lossy(ep).into_owned();
+            let push = RoomPush {
+                room_id,
+                treaty: None,
+                events: vec![raw.clone()],
+            };
+            match self.wire.room_push(ep, &cert, &push) {
+                Ok((_, rejected)) if rejected.is_empty() => {
+                    report.per_endpoint.push((label, true));
+                    report.accepted += 1;
+                    report.delivered = true;
+                }
+                Ok((_, rejected)) => {
+                    report.per_endpoint.push((label, false));
+                    report.rejected.extend(rejected);
+                }
+                Err(_) => report.per_endpoint.push((label, false)),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Pull room events from every access point, merge by (writer, seq), and
+    /// collect the finalize stamps per event id.
+    pub fn room_pull(
+        &mut self,
+        endpoints: &[Vec<u8>],
+        room_id: [u8; 32],
+        now: u64,
+    ) -> Result<RoomPullReport, Error> {
+        let cert = self.device_cert(now)?;
+        let cursors: Vec<([u8; 32], u64)> = self
+            .store
+            .writers()
+            .map(|w| (*w, self.store.head(w)))
+            .collect();
+        let mut report = RoomPullReport::default();
+        let mut stamps: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+        for ep in endpoints {
+            let pull = RoomPull {
+                room_id,
+                cursors: cursors.clone(),
+            };
+            if let Ok(frames) = self.wire.room_pull(ep, &cert, &pull) {
+                report.sources += 1;
+                for raw in frames {
+                    if let Ok(d) = event::decode_and_verify(&raw) {
+                        if d.event.kind == 11 {
+                            if let Ok(p) =
+                                ao_core::finalize::FinalizePayload::from_bytes(&d.event.payload)
+                            {
+                                let list = stamps.entry(p.event_id).or_default();
+                                if !list.contains(&p.ap_id) {
+                                    list.push(p.ap_id);
+                                }
+                            }
+                            continue;
+                        }
+                        match self.store.accept(&d) {
+                            Ok(ao_core::log::Outcome::Applied) => report.applied += 1,
+                            Ok(_) => {}
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        report.finalized = stamps.into_iter().collect();
+        Ok(report)
+    }
+
+    /// Ask one access point whether it is a peer of `ap_id` (§10.7).
+    pub fn is_peer(&self, endpoint: &[u8], ap_id: [u8; 32], now: u64) -> Result<bool, Error> {
+        let cert = self.device_cert(now)?;
+        self.wire
+            .peer_query(endpoint, &cert, &PeerQuery { ap_id })
+            .map_err(|_| Error::LocalReject)
     }
 }

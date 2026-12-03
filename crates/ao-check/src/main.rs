@@ -18,7 +18,7 @@ use ao_core::credentials::Attachment;
 use ao_runtime::{Client, IrohWire};
 use ao_transport::encode_addr;
 use ed25519_dalek::SigningKey;
-use iroh::{EndpointAddr, EndpointId, TransportAddr};
+use iroh::{EndpointAddr, EndpointId};
 
 const MEMBER_B: u8 = 2;
 const DEVICE_B: u8 = 22;
@@ -27,7 +27,10 @@ const DEVICE_A: u8 = 11;
 
 struct ApSpec {
     id: [u8; 32],
-    addr: SocketAddr,
+    /// Direct address, when the caller knows one.
+    addr: Option<SocketAddr>,
+    /// Relay to use when there is no direct path (`id@relay=https://…`).
+    relay: Option<String>,
 }
 
 fn main() -> Result<(), String> {
@@ -55,13 +58,22 @@ fn main() -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut b = client(MEMBER_B, DEVICE_B);
-    let mut a = client(MEMBER_A, DEVICE_A);
+    let relays = relays();
+    let mut b = client(MEMBER_B, DEVICE_B, &relays);
+    let mut a = client(MEMBER_A, DEVICE_A, &relays);
     let endpoints: Vec<Vec<u8>> = aps
         .iter()
         .map(|s| {
             let id = EndpointId::from_bytes(&s.id).expect("endpoint id");
-            encode_addr(&EndpointAddr::from_parts(id, [TransportAddr::Ip(s.addr)]))
+            let mut addr = EndpointAddr::from(id);
+            if let Some(direct) = s.addr {
+                addr = addr.with_ip_addr(direct);
+            }
+            if let Some(relay) = &s.relay {
+                let url: iroh::RelayUrl = relay.parse().expect("relay url");
+                addr = addr.with_relay_url(url);
+            }
+            encode_addr(&addr)
         })
         .collect();
 
@@ -73,8 +85,8 @@ fn main() -> Result<(), String> {
             .send(&endpoints, to, 0, vec![n, 0xaa], now, now)
             .map_err(debug)?;
         println!(
-            "push n={n} delivered={} accepted={} per_endpoint={:?}",
-            report.delivered, report.accepted, report.per_endpoint
+            "push n={n} delivered={} accepted={} per_endpoint={:?} errors={:?}",
+            report.delivered, report.accepted, report.per_endpoint, report.errors
         );
         if !report.delivered || report.accepted != expected {
             return Err(format!(
@@ -104,10 +116,22 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-fn client(identity_seed: u8, device_seed: u8) -> Client {
+fn client(identity_seed: u8, device_seed: u8, relays: &[String]) -> Client {
     let device = SigningKey::from_bytes(&[device_seed; 32]);
-    let wire = IrohWire::new(&device, &[]).expect("client endpoint");
+    let wire = IrohWire::new(&device, relays).expect("client endpoint");
     Client::with_wire(identity_seed, device_seed, 0, Arc::new(wire))
+}
+
+/// Relays come from `AO_RELAY` (comma-separated URLs); empty means direct only.
+fn relays() -> Vec<String> {
+    std::env::var("AO_RELAY")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Deployment fixtures: three access point keys plus B's ownership credentials.
@@ -161,16 +185,25 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 fn parse_aps(list: &str) -> Result<Vec<ApSpec>, String> {
     let mut out = Vec::new();
     for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (id_hex, host) = item
-            .split_once('@')
-            .ok_or_else(|| format!("access point must be <id-hex>@<host:port>, got {item:?}"))?;
+        let (id_hex, rest) = match item.split_once('@') {
+            Some((id, rest)) => (id, Some(rest)),
+            None => (item, None),
+        };
         let id = hex32(id_hex)?;
-        let addr = host
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve {host}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("resolve {host}: no address"))?;
-        out.push(ApSpec { id, addr });
+        let (addr, relay) = match rest {
+            None => (None, None),
+            Some(rest) if rest.starts_with("relay=") => (None, Some(rest[6..].to_string())),
+            Some(host) => (
+                Some(
+                    host.to_socket_addrs()
+                        .map_err(|e| format!("resolve {host}: {e}"))?
+                        .next()
+                        .ok_or_else(|| format!("resolve {host}: no address"))?,
+                ),
+                None,
+            ),
+        };
+        out.push(ApSpec { id, addr, relay });
     }
     Ok(out)
 }

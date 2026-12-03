@@ -14,6 +14,15 @@ pub const PUSH_ACK: u64 = 2;
 pub const PULL: u64 = 3;
 pub const PULL_REPLY: u64 = 4;
 pub const ERROR: u64 = 5;
+/// Push events into a room log (group chat). Body: [`RoomPush`].
+pub const ROOM_PUSH: u64 = 6;
+/// Pull room events after the given cursors. Body: [`RoomPull`]; reply uses
+/// [`PULL_REPLY`].
+pub const ROOM_PULL: u64 = 7;
+/// Ask whether an access point is a peer of another. Body: [`PeerQuery`];
+/// reply body: [`PeerReply`].
+pub const PEER_QUERY: u64 = 8;
+pub const PEER_REPLY: u64 = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -316,6 +325,157 @@ impl ErrorReply {
             },
         })
     }
+}
+
+/// Push events into one room. The optional treaty carries the genesis (or a
+/// revision) so an access point can join a room it has never seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomPush {
+    pub room_id: [u8; 32],
+    pub treaty: Option<Vec<u8>>,
+    pub events: Vec<Vec<u8>>,
+}
+
+impl RoomPush {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        let mut entries = vec![
+            (0u64, Value::Bytes(self.room_id.to_vec())),
+            (
+                1,
+                Value::Array(self.events.iter().cloned().map(Value::Bytes).collect()),
+            ),
+        ];
+        if let Some(t) = &self.treaty {
+            entries.push((2, Value::Bytes(t.clone())));
+        }
+        Frame::new(ROOM_PUSH, Value::int_map(entries))
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
+            events: bytes_array(v.get(1), "room events")?,
+            treaty: match v.get(2) {
+                None => None,
+                Some(t) => Some(
+                    t.as_bytes()
+                        .ok_or(cbor::Error::UnsupportedType("treaty"))?
+                        .to_vec(),
+                ),
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomPull {
+    pub room_id: [u8; 32],
+    /// (writer, next seq) the receiver already has.
+    pub cursors: Vec<([u8; 32], u64)>,
+}
+
+impl RoomPull {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            ROOM_PULL,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.room_id.to_vec())),
+                (1, cursors_value(&self.cursors)),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
+            cursors: cursors_from(v.get(1))?,
+        })
+    }
+}
+
+/// Is this access point a peer of `ap_id`? Answered only to peers (§10.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerQuery {
+    pub ap_id: [u8; 32],
+}
+
+impl PeerQuery {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PEER_QUERY,
+            Value::int_map(vec![(0, Value::Bytes(self.ap_id.to_vec()))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            ap_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("ap_id"))?)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerReply {
+    pub peer: bool,
+}
+
+impl PeerReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PEER_REPLY,
+            Value::int_map(vec![(0, Value::Bool(self.peer))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        match v.get(0) {
+            Some(Value::Bool(peer)) => Ok(Self { peer: *peer }),
+            _ => Err(cbor::Error::UnsupportedType("peer")),
+        }
+    }
+}
+
+fn bytes_array(v: Option<&Value>, what: &'static str) -> Result<Vec<Vec<u8>>, cbor::Error> {
+    v.and_then(Value::as_array)
+        .ok_or(cbor::Error::UnsupportedType(what))?
+        .iter()
+        .map(|e| {
+            e.as_bytes()
+                .map(|b| b.to_vec())
+                .ok_or(cbor::Error::UnsupportedType(what))
+        })
+        .collect()
+}
+
+fn cursors_value(cursors: &[([u8; 32], u64)]) -> Value {
+    Value::Array(
+        cursors
+            .iter()
+            .map(|(w, s)| Value::Array(vec![Value::Bytes(w.to_vec()), Value::Uint(*s)]))
+            .collect(),
+    )
+}
+
+fn cursors_from(v: Option<&Value>) -> Result<Vec<([u8; 32], u64)>, cbor::Error> {
+    v.and_then(Value::as_array)
+        .ok_or(cbor::Error::UnsupportedType("cursors"))?
+        .iter()
+        .map(|pair| {
+            let arr = pair
+                .as_array()
+                .ok_or(cbor::Error::UnsupportedType("cursor pair"))?;
+            Ok((
+                fixed32(&arr[0])?,
+                arr[1]
+                    .as_uint()
+                    .ok_or(cbor::Error::UnsupportedType("cursor seq"))?,
+            ))
+        })
+        .collect()
 }
 
 fn fixed32(v: &Value) -> Result<[u8; 32], cbor::Error> {

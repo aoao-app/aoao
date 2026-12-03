@@ -5,6 +5,8 @@
 //!   tag 1 (event)       recipient[32] || u32 len || encoded event
 //!   tag 2 (attachment)  u32 len || encoded attachment
 //!   tag 3 (redirect)    u32 len || encoded redirect
+//!   tag 4 (treaty)      room_id[32] || u32 len || treaty bytes
+//!   tag 5 (room event)  room_id[32] || u32 len || encoded event
 //!
 //! A torn tail record is ignored on replay; everything before it is intact.
 //! Credentials are replayed without re-checking validity windows: they were
@@ -19,12 +21,18 @@ use ao_core::credentials::{Attachment, Redirect};
 pub const TAG_EVENT: u8 = 1;
 pub const TAG_ATTACHMENT: u8 = 2;
 pub const TAG_REDIRECT: u8 = 3;
+pub const TAG_TREATY: u8 = 4;
+pub const TAG_ROOM_EVENT: u8 = 5;
 
 #[derive(Default)]
 pub struct Replay {
     pub events: Vec<([u8; 32], Vec<u8>)>,
     pub attachments: Vec<Attachment>,
     pub redirects: Vec<Redirect>,
+    /// (room_id, treaty bytes), in journal order.
+    pub treaties: Vec<([u8; 32], Vec<u8>)>,
+    /// (room_id, event bytes), in journal order.
+    pub room_events: Vec<([u8; 32], Vec<u8>)>,
 }
 
 pub struct Journal {
@@ -61,6 +69,20 @@ impl Journal {
             .map_err(|_| io::Error::other("redirect"))?;
         self.file.write_all(&[TAG_REDIRECT])?;
         self.write_blob(&bytes)?;
+        self.file.flush()
+    }
+
+    pub fn append_treaty(&mut self, room_id: &[u8; 32], treaty: &[u8]) -> io::Result<()> {
+        self.file.write_all(&[TAG_TREATY])?;
+        self.file.write_all(room_id)?;
+        self.write_blob(treaty)?;
+        self.file.flush()
+    }
+
+    pub fn append_room_event(&mut self, room_id: &[u8; 32], raw: &[u8]) -> io::Result<()> {
+        self.file.write_all(&[TAG_ROOM_EVENT])?;
+        self.file.write_all(room_id)?;
+        self.write_blob(raw)?;
         self.file.flush()
     }
 
@@ -108,6 +130,26 @@ pub fn replay(dir: &Path) -> io::Result<Replay> {
                     out.redirects.push(d);
                     None
                 }),
+            TAG_TREATY => {
+                let mut room_id = [0u8; 32];
+                if r.read_exact(&mut room_id).is_err() {
+                    break;
+                }
+                r.read_blob().map(|b| {
+                    out.treaties.push((room_id, b));
+                    None
+                })
+            }
+            TAG_ROOM_EVENT => {
+                let mut room_id = [0u8; 32];
+                if r.read_exact(&mut room_id).is_err() {
+                    break;
+                }
+                r.read_blob().map(|b| {
+                    out.room_events.push((room_id, b));
+                    None
+                })
+            }
             _ => break,
         };
         match record {

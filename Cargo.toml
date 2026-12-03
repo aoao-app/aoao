@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/ao-core", "crates/ao-vectors", "crates/ao-runtime", "crates/ao-ap", "crates/ao-transport", "crates/ao-netcheck", "crates/ao-check"]
+members = ["crates/ao-core", "crates/ao-vectors", "crates/ao-runtime", "crates/ao-ap", "crates/ao-transport", "crates/ao-netcheck", "crates/ao-check", "crates/ao-mls"]
 
 [workspace.package]
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "Apache-2.0"
 homepage = "https://aoao.app"
 publish = false

@@ -13,9 +13,9 @@ use ao_core::home::AttachmentError;
 use ao_core::identity::DeviceCert;
 use ed25519_dalek::SigningKey;
 
-use crate::ap_core::{error_frame, ApCore};
+use crate::ap_core::{error_frame, ApCore, HelloAuth, RequestReply};
 use crate::net::{read_frame, write_frame};
-use crate::wire::{self, Frame, Hello, Pull, Push};
+use crate::wire::{self, Frame, Hello};
 
 pub struct ApHandle {
     pub ap_id: [u8; 32],
@@ -178,53 +178,24 @@ fn handle_conn(mut stream: TcpStream, core: Arc<Mutex<ApCore>>) -> io::Result<()
         send_error(&mut stream, ao_core::ErrorCode::BadCert.as_u8())?;
         return Ok(());
     }
-    let writer = cert.device_pub;
+    let auth = HelloAuth {
+        writer: cert.device_pub,
+        identity: cert.identity_pub,
+    };
 
     loop {
         let bytes = match read_frame(&mut stream) {
             Ok(b) => b,
             Err(_) => return Ok(()),
         };
-        let frame = match Frame::decode(&bytes) {
-            Ok(f) => f,
-            Err(_) => {
-                send_error(&mut stream, ao_core::ErrorCode::BadEncoding.as_u8())?;
-                return Ok(());
-            }
-        };
-        match frame.kind {
-            wire::PUSH => {
-                let push = match Push::from_frame(&frame) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        send_error(&mut stream, ao_core::ErrorCode::BadEncoding.as_u8())?;
-                        continue;
-                    }
-                };
-                let reply = core
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(&writer, &push)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "push reply"))?;
-                write_frame(&mut stream, &reply)?;
-            }
-            wire::PULL => {
-                let pull = match Pull::from_frame(&frame) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        send_error(&mut stream, ao_core::ErrorCode::BadEncoding.as_u8())?;
-                        continue;
-                    }
-                };
-                let reply = core
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pull(&pull)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull reply"))?;
-                write_frame(&mut stream, &reply)?;
-            }
-            _ => {
-                send_error(&mut stream, ao_core::ErrorCode::UnsupportedKind.as_u8())?;
+        let reply = core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle_request(&auth, &bytes);
+        match reply {
+            RequestReply::Frame(bytes) => write_frame(&mut stream, &bytes)?,
+            RequestReply::Error(code) => {
+                send_error(&mut stream, code)?;
                 return Ok(());
             }
         }

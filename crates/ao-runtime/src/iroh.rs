@@ -24,8 +24,11 @@ use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 use crate::ap_core::{self, ApCore, RequestReply};
-use crate::transport::{hello_bytes, parse_pull_reply, parse_push_reply, Wire};
-use crate::wire::{Frame, Pull, Push};
+use crate::transport::{
+    hello_bytes, parse_peer_reply, parse_pull_reply, parse_push_reply, parse_room_ack, RoomAck,
+    Wire,
+};
+use crate::wire::{Frame, PeerQuery, Pull, Push, RoomPull, RoomPush};
 
 /// A running access point on iroh.
 pub struct IrohAp {
@@ -59,7 +62,10 @@ impl IrohAp {
             ))
             .map_err(io::Error::other)?;
         let ap_id = identity.verifying_key().to_bytes();
-        let core = Arc::new(Mutex::new(ApCore::open(now_override, data_dir)?));
+        let mut core = ApCore::open(now_override, data_dir)?;
+        core.set_identity(identity.clone())
+            .map_err(io::Error::other)?;
+        let core = Arc::new(Mutex::new(core));
 
         let accept_ep = endpoint.clone();
         let accept_core = Arc::clone(&core);
@@ -114,6 +120,33 @@ impl IrohAp {
         let mut c = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let ap_id = self.ap_id;
         c.attach(att, &ap_id)
+    }
+
+    /// Register another access point as a peer (§10.5).
+    pub fn add_peer(&self, ap_id: [u8; 32]) {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_peer(ap_id);
+    }
+
+    /// Room membership as this access point currently understands it.
+    pub fn room_members(&self, room_id: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rooms()
+            .get(room_id)
+            .map(|r| r.treaty().members.iter().map(|m| m.identity).collect())
+    }
+
+    pub fn room_epoch(&self, room_id: &[u8; 32]) -> Option<u64> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rooms()
+            .get(room_id)
+            .map(|r| r.epoch())
     }
 
     /// Import pre-placed ownership credentials (deployment convenience).
@@ -184,8 +217,8 @@ async fn handle_conn(conn: Connection, core: Arc<Mutex<ApCore>>) {
     let Ok(first) = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await else {
         return;
     };
-    let writer = match ap_core::verify_hello(now, &first) {
-        Ok(w) => w,
+    let auth = match ap_core::verify_hello(now, &first) {
+        Ok(a) => a,
         Err(code) => {
             if let Ok(bytes) = ap_core::error_frame(code, None) {
                 let _ = ao_transport::write_frame(&mut send, &bytes).await;
@@ -201,7 +234,7 @@ async fn handle_conn(conn: Connection, core: Arc<Mutex<ApCore>>) {
         let reply = core
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .handle_request(&writer, &bytes);
+            .handle_request(&auth, &bytes);
         let (payload, close) = match reply {
             RequestReply::Frame(b) => (b, false),
             RequestReply::Error(code) => match ap_core::error_frame(code, None) {
@@ -296,5 +329,53 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pull_reply(&frame)
+    }
+
+    fn room_push(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        push: &RoomPush,
+    ) -> io::Result<RoomAck> {
+        let request = push
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room push"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_room_ack(&frame)
+    }
+
+    fn room_pull(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        pull: &RoomPull,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let request = pull
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room pull"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pull_reply(&frame)
+    }
+
+    fn peer_query(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        query: &PeerQuery,
+    ) -> io::Result<bool> {
+        let request = query
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer query"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_peer_reply(&frame)
     }
 }

@@ -378,7 +378,7 @@
   条约全量传输，不做增量 diff。修订时 version + 1，发新的完整条约。
 
   ap_set 的有效性前置条件：k 个接入点 MUST 两两处于 peer 状态（§10.5、§12.4）。
-  owner 提交涉及 ap_decl 的修订前 MUST 逐对校验；任何一对不通即拒绝提交。
+  owner 提交涉及 ap_decl 的修订前 MUST 逐对校验（校验方式见 §10.7）；任何一对不通即拒绝提交。
 
 ### 6.2 谁可以写条约
 
@@ -814,6 +814,28 @@
   不做全局目录：接入点列表只在建交双方之间交换；新接入点靠种子清单、
   手动输入或邀请链接发现网络。
 
+### 10.7 接入点互通校验
+
+  owner 在创建房间或修改 ap_set 前 MUST 逐对校验新集合两两建交（§6.1）。
+  校验是一问一答，不是事件，也不进任何日志：
+
+    peer_query = { 0: pubkey }   ; 目标 ap_id
+    peer_reply = { 0: bool }     ; 是否已建交
+
+  规则：
+
+    - 任何持有有效设备证书的连接都可以查询；回答 MUST 只含 bool。
+      不要求查询方本身已建交：建交图泄露的是接入点拓扑，而归属表（§10.6）
+      才是社交图、必须私有。若要求查询方是 peer，owner 在创建房间前就无权校验。
+    - SHOULD 限速（建议每连接每秒 ≤ 8 次），超出回 0x11 QUOTA_EXCEEDED。
+    - owner 逐对查询 k(k-1)/2 对，全部 true 才提交；任一 false 或不可达即失败，
+      并指出是哪一对。失败 MUST 发生在提交前，避免建出收不齐 quorum 的房间。
+    - 接入点在被写入 ap_set 时 SHOULD 自校验并拒绝未建交的集合，作为双保险；
+      但 owner 的预检是主路径，因为它是唯一能在创建前给出可读错误的位置。
+
+  这是 §6.1「两两处于 peer 状态」唯一的可判定校验方式：建交图不公开，
+  只有当事接入点知道自己的边，所以询问对象只能是接入点本身。
+
 ---
 
 ## 11. 单聊
@@ -1103,3 +1125,8 @@
   RFC 9750  MLS Architecture
   RFC 9162  Certificate Transparency v2（Merkle 日志）
   RFC 7250  Raw Public Keys（TLS）
+
+  参考实现（非规范）：
+    iroh       https://github.com/n0-computer/iroh        QUIC 传输与中继
+    OpenMLS    https://github.com/openmls/openmls         RFC 9420 实现
+    rustls     https://github.com/rustls/rustls           TLS

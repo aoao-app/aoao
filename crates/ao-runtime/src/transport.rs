@@ -11,7 +11,10 @@ use std::time::Duration;
 use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
-use crate::wire::{self, Frame, Hello, Pull, Push};
+use crate::wire::{self, Frame, Hello, PeerQuery, Pull, Push, RoomPull, RoomPush};
+
+/// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
+pub type RoomAck = (Vec<([u8; 32], u64)>, Vec<u64>);
 
 /// Synchronous transport surface. It carries already-built frames, so the
 /// protocol logic in [`crate::Client`] is identical on both transports.
@@ -26,6 +29,22 @@ pub trait Wire: Send + Sync {
 
     /// Events returned for the caller's cursors.
     fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>>;
+
+    /// Push events into a room log: `(accepted (writer, seq), rejected codes)`.
+    fn room_push(&self, endpoint: &[u8], cert: &DeviceCert, push: &RoomPush)
+        -> io::Result<RoomAck>;
+
+    /// Room events after the caller's cursors.
+    fn room_pull(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        pull: &RoomPull,
+    ) -> io::Result<Vec<Vec<u8>>>;
+
+    /// Ask an access point whether it is a peer of `ap_id` (§10.7).
+    fn peer_query(&self, endpoint: &[u8], cert: &DeviceCert, query: &PeerQuery)
+        -> io::Result<bool>;
 }
 
 /// TCP endpoint bytes are the `ip:port` text form used by the harness.
@@ -80,6 +99,57 @@ impl Wire for TcpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pull_reply(&reply)
     }
+
+    fn room_push(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        push: &RoomPush,
+    ) -> io::Result<RoomAck> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = push
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room push"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_room_ack(&reply)
+    }
+
+    fn room_pull(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        pull: &RoomPull,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = pull
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room pull"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pull_reply(&reply)
+    }
+
+    fn peer_query(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        query: &PeerQuery,
+    ) -> io::Result<bool> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = query
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer query"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_peer_reply(&reply)
+    }
 }
 
 /// One hello frame over an already-established stream.
@@ -133,6 +203,34 @@ pub fn parse_pull_reply(reply: &Frame) -> io::Result<Vec<Vec<u8>>> {
     wire::PullReply::from_frame(reply)
         .map(|r| r.events)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull reply"))
+}
+
+/// Room push reply: accepted (writer, seq) pairs and rejected error codes.
+pub fn parse_room_ack(reply: &Frame) -> io::Result<RoomAck> {
+    match reply.kind {
+        wire::PUSH_ACK => {
+            let ack = wire::PushAck::from_frame(reply)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ack"))?;
+            Ok((ack.accepted, ack.rejected))
+        }
+        wire::ERROR => Err(io::Error::other("room rejected")),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        )),
+    }
+}
+
+pub fn parse_peer_reply(reply: &Frame) -> io::Result<bool> {
+    if reply.kind != wire::PEER_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    wire::PeerReply::from_frame(reply)
+        .map(|r| r.peer)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer reply"))
 }
 
 fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {

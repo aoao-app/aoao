@@ -16,4 +16,5 @@ iroh = "1.6"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 
 [dev-dependencies]
+ao-mls = { path = "../ao-mls" }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "test-util"] }
