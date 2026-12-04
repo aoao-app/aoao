@@ -15,6 +15,7 @@ fn ap(seed: u8) -> IrohAp {
         SigningKey::from_bytes(&[seed; 32]),
         Some("127.0.0.1:0".parse().unwrap()),
         &[],
+        &[],
         None,
         Some(NOW),
     )
@@ -23,7 +24,7 @@ fn ap(seed: u8) -> IrohAp {
 
 fn client(identity_seed: u8, device_seed: u8) -> Client {
     let device = SigningKey::from_bytes(&[device_seed; 32]);
-    let wire = Arc::new(IrohWire::new(&device, &[]).expect("client endpoint"));
+    let wire = Arc::new(IrohWire::new(&device).expect("client endpoint"));
     Client::with_wire(identity_seed, device_seed, NOW, wire)
 }
 
@@ -78,7 +79,7 @@ fn genesis(
 fn room_over_iroh_reaches_quorum_and_stays_encrypted() {
     let ap1 = ap(1);
     let ap2 = ap(2);
-    let ap3 = ap(3);
+    let mut ap3 = ap(3);
     let ids = [ap1.ap_id, ap2.ap_id, ap3.ap_id];
     // ap_set requires pairwise peers (§6.1).
     for (i, h) in [&ap1, &ap2, &ap3].into_iter().enumerate() {

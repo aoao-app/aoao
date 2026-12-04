@@ -6,5 +6,9 @@ listen = "0.0.0.0:7000"
 health = "127.0.0.1:7100"
 data_dir = "/var/lib/ao"
 key_file = "/var/lib/ao/ap.key"
-# Self-run relay URLs, e.g. relay = ["https://relay.aoao.app"].
-relay = []
+# 公网直连入口（LoadBalancer / hostNetwork）：写进凭证，同时是打洞的地址观测点。
+# external_addr = ["203.0.113.10:7000"]
+# 明文 HTTP 入口（前置 HTTPS 反向代理终止 TLS 后转发到这里）；与 QUIC 入口共用同一套帧。
+# http = "0.0.0.0:8080"
+# 写进端点提示的 HTTP 入口 URL（必须是外网可访问的 https:// 地址）。
+# http_advertise = ["https://ap.example.com"]

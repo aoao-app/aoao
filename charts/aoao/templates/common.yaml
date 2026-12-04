@@ -1,0 +1,164 @@
+{{- /* ============================================================================
+templates/common.yaml —— bjw-s common 库（library）的骨架。
+
+流程：loader.init → hardcodedValues（业务结构骨架）→ mergeOverwrite →
+loader.generate。渲染在父 chart 上下文进行、直接读 .Values。
+
+没有 relay 角色：AP 的对外入口是 HTTP（前置 HTTPS 反向代理终止 TLS）与可选的 UDP
+LoadBalancer（publicAddr）。UDP 入口同时是打洞的地址观测点，所以
+ap.httpHost 与 ap.publicAddr 至少要有一个，否则 AP 不可达。
+============================================================================ */ -}}
+
+{{- include "bjw-s.common.loader.init" . }}
+
+{{- define "aoao.hardcodedValues" -}}
+
+{{- $apEnabled := dig "ap" "enabled" true .Values -}}
+{{- $public := dig "ap" "publicAddr" "" .Values -}}
+{{- $httpHost := dig "ap" "httpHost" "" .Values -}}
+{{- $httpPort := dig "ap" "httpPort" 8080 .Values -}}
+{{- if and $apEnabled (not $public) (not $httpHost) -}}
+{{- fail "ap needs at least one entry: set ap.httpHost and/or ap.publicAddr" -}}
+{{- end -}}
+
+{{- if $apEnabled }}
+configMaps:
+  ap:
+    enabled: true
+    includeChecksumInControllers: ["ap"]
+    data:
+      ap.toml: |
+        transport = "iroh"
+        iroh_listen = "0.0.0.0:7000"
+        health = "127.0.0.1:7100"
+        data_dir = "/var/lib/ao"
+        key_file = "/var/lib/ao/ap.key"
+        external_addr = [{{ if $public }}"{{ $public }}"{{ end }}]
+{{- if $httpHost }}
+        http = "0.0.0.0:{{ $httpPort }}"
+        http_advertise = ["https://{{ $httpHost }}"]
+{{- end }}
+{{- end }}
+
+{{- if $apEnabled }}
+controllers:
+  ap:
+    type: statefulset
+    replicas: {{ dig "ap" "replicas" 1 .Values }}
+    pod:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+    containers:
+      ap:
+        image:
+          repository: {{ dig "ap" "image" "repository" "ghcr.io/aoao-app/aoao" .Values | quote }}
+          tag: {{ dig "ap" "image" "tag" "main" .Values | quote }}
+          pullPolicy: {{ dig "ap" "image" "pullPolicy" "IfNotPresent" .Values | quote }}
+        ports:
+          - name: iroh
+            containerPort: 7000
+            protocol: UDP
+{{- if $httpHost }}
+          - name: http
+            containerPort: {{ $httpPort }}
+            protocol: TCP
+{{- end }}
+        probes:
+          readiness:
+            enabled: true
+            type: COMMAND
+            command: ["/usr/local/bin/ao-ap", "--probe", "127.0.0.1:7100"]
+            spec:
+              periodSeconds: 10
+          liveness:
+            enabled: true
+            type: COMMAND
+            command: ["/usr/local/bin/ao-ap", "--probe", "127.0.0.1:7100"]
+            spec:
+              periodSeconds: 30
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+    statefulset:
+      volumeClaimTemplates:
+        - name: data
+          accessMode: ReadWriteOnce
+          size: {{ dig "ap" "storage" "size" "1Gi" .Values | quote }}
+{{- if dig "ap" "storage" "storageClass" "" .Values }}
+          storageClass: {{ dig "ap" "storage" "storageClass" "" .Values | quote }}
+{{- end }}
+          advancedMounts:
+            ap:
+              - path: /var/lib/ao
+{{- end }}
+
+{{- if $apEnabled }}
+persistence:
+  ap-config:
+    enabled: true
+    type: configMap
+    identifier: ap
+    advancedMounts:
+      ap:
+        ap:
+          - path: /etc/ao
+{{- end }}
+
+{{- if or $public $httpHost }}
+service:
+{{- if $public }}
+  ap-lb:
+    controller: ap
+    enabled: true
+    type: LoadBalancer
+    loadBalancerIP: {{ (splitList ":" $public) | first | quote }}
+    ports:
+      iroh:
+        enabled: true
+        port: 7000
+        targetPort: iroh
+        protocol: UDP
+{{- end }}
+{{- if $httpHost }}
+  ap-http:
+    controller: ap
+    enabled: true
+    type: ClusterIP
+    ports:
+      http:
+        enabled: true
+        port: {{ $httpPort }}
+        targetPort: http
+        protocol: HTTP
+{{- end }}
+{{- end }}
+
+{{- if $httpHost }}
+ingress:
+  ap-http:
+    enabled: true
+    className: {{ dig "ap" "ingress" "className" "" .Values | quote }}
+    hosts:
+      - host: {{ $httpHost | quote }}
+        paths:
+          - path: /
+            pathType: Prefix
+            service:
+              identifier: ap-http
+              port: http
+    tls:
+      - hosts:
+          - {{ $httpHost | quote }}
+        secretName: {{ dig "ap" "ingress" "tlsSecret" "ap-tls" .Values | quote }}
+{{- end }}
+
+{{- end -}}
+{{- $_ := mergeOverwrite .Values (include "aoao.hardcodedValues" . | fromYaml) -}}
+
+{{ include "bjw-s.common.loader.generate" . }}

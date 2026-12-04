@@ -62,7 +62,11 @@ dependencies = [
  "ao-core",
  "ao-runtime",
  "ed25519-dalek 2.2.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
+ "tokio",
 ]
 
 [[package]]
@@ -113,6 +117,9 @@ dependencies = [
  "ao-mls",
  "ao-transport",
  "ed25519-dalek 2.2.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
  "tokio",
 ]

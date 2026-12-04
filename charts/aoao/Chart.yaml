@@ -1,0 +1,19 @@
+apiVersion: v2
+name: aoao
+description: aoao access point (QUIC entry and HTTP entry), built on the bjw-s common library
+type: application
+version: 0.1.0
+appVersion: "0.0.0"
+keywords:
+  - aoao
+  - messaging
+  - iroh
+home: https://aoao.app
+
+# bjw-s `common` 库（library）：templates/common.yaml 里 loader.init →
+# hardcodedValues（业务结构骨架，引用 values.yaml 业务键）→ mergeOverwrite →
+# loader.generate。渲染在父 chart 上下文进行，直接读 .Values。
+dependencies:
+  - name: common
+    version: "5.3.0"
+    repository: "oci://ghcr.io/bjw-s-labs/helm"

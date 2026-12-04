@@ -49,3 +49,6 @@ test-vectors/local/
 # 构建缓存
 .cargo/
 
+# Helm chart 的 vendored 依赖（CI 用 helm dependency build 拉取，不入库）
+charts/*/charts/
+

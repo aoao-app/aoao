@@ -1,0 +1,35 @@
+# ==============================================================================
+# aoao — 业务 values（使用入口）
+#
+# 结构由 templates/common.yaml 的 hardcodedValues 骨架固定，这里只放业务可变
+# 参数，helm install/template 直接可用。
+#
+#   ap  接入点：StatefulSet，ap.key 与 journal 在持久卷。
+#       至少给一个对外入口：httpHost（前置 HTTPS 反向代理终止 TLS）或 publicAddr（UDP LB）。
+# ==============================================================================
+
+global:
+  nameOverride: "{{ .Release.Name }}"
+  alwaysAppendIdentifierToResourceName: true
+  createDefaultServiceAccount: false
+
+ap:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/aoao-app/aoao
+    tag: main
+    pullPolicy: IfNotPresent
+  storage:
+    size: 1Gi
+    storageClass: ""
+  # 公网直连入口（LoadBalancer UDP）：填 ip:port 时建 LB Service 并把该地址写进
+  # 凭证；它同时是打洞的地址观测点。仅支持 IPv4 字面量。留空则只有 HTTP 入口。
+  publicAddr: ""
+  # 明文 HTTP 入口（§2.2）：httpHost 非空时监听 0.0.0.0:<httpPort> 并建
+  # Service + Ingress（TLS 由前置 HTTPS 反向代理终止，AP 不持证书）。
+  httpPort: 8080
+  httpHost: ""
+  ingress:
+    className: ""
+    tlsSecret: ""

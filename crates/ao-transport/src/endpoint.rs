@@ -9,7 +9,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 
 pub const ALPN_ROOM: &[u8] = b"ao/room/0";
 pub const ALPN_SESSION: &[u8] = b"ao/session/0";
@@ -25,55 +25,53 @@ pub fn secret_key(bytes: &[u8; 32]) -> SecretKey {
     SecretKey::from_bytes(bytes)
 }
 
-fn relay_mode(relays: &[String]) -> Result<RelayMode, Error> {
-    if relays.is_empty() {
-        return Ok(RelayMode::Disabled);
-    }
-    let map = RelayMap::try_from_iter(relays.iter().map(String::as_str))?;
-    Ok(RelayMode::Custom(map))
-}
-
 /// Access point side: bind with the given ALPNs.
 ///
-/// Empty `relays` means no relay (direct paths only); otherwise the endpoint
-/// registers with the given relay URLs. A relay is a transport facility: it
-/// neither signs nor learns the protocol (§1.4).
+/// Direct paths only: relaying is not part of the architecture. Peers reach
+/// this endpoint at a published UDP address (or through the HTTP entry, §2.2).
 pub async fn bind_server(
     secret: SecretKey,
     alpns: &[&[u8]],
     bind: Option<SocketAddr>,
-    relays: &[String],
 ) -> Result<Endpoint, Error> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(alpns.iter().map(|a| a.to_vec()).collect())
-        .relay_mode(relay_mode(relays)?);
+        .relay_mode(RelayMode::Disabled);
     if let Some(addr) = bind {
         builder = builder.bind_addr(addr)?;
     }
-    let ep = builder.bind().await?;
-    if !relays.is_empty() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ep.online()).await;
-    }
-    Ok(ep)
+    Ok(builder.bind().await?)
 }
 
-/// Client side: no ALPNs needed.
-///
-/// When relays are configured the endpoint also waits (briefly) until a relay
-/// connection is up: a target given only as an endpoint id is resolved through
-/// the relay, and `connect` fails immediately with "no addressing information"
-/// if that connection is not established yet.
-pub async fn bind_client(secret: SecretKey, relays: &[String]) -> Result<Endpoint, Error> {
-    let ep = Endpoint::builder(presets::Minimal)
+/// Client side: no ALPNs needed, direct paths only.
+pub async fn bind_client(secret: SecretKey) -> Result<Endpoint, Error> {
+    Ok(Endpoint::builder(presets::Minimal)
         .secret_key(secret)
-        .relay_mode(relay_mode(relays)?)
+        .relay_mode(RelayMode::Disabled)
         .bind()
-        .await?;
-    if !relays.is_empty() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ep.online()).await;
+        .await?)
+}
+
+/// The address to advertise for this endpoint: its id, every external
+/// (published) address and the non-wildcard sockets it bound to.
+///
+/// [`Endpoint::addr`] is only usable once a path is known; building the
+/// advertised value from configuration keeps it independent of timing.
+pub fn advertised_addr(ep: &Endpoint, external: &[SocketAddr]) -> Result<EndpointAddr, Error> {
+    let mut addr = EndpointAddr::from(ep.id());
+    for socket in external {
+        addr = addr.with_ip_addr(*socket);
     }
-    Ok(ep)
+    for socket in ep.bound_sockets() {
+        // A wildcard bind (0.0.0.0:7000) is not a dialable address: writing it
+        // into a credential makes peers try to reach themselves.
+        if socket.ip().is_unspecified() {
+            continue;
+        }
+        addr = addr.with_ip_addr(socket);
+    }
+    Ok(addr)
 }
 
 pub async fn connect(ep: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> Result<Connection, Error> {
@@ -125,21 +123,59 @@ pub async fn read_frame(recv: &mut RecvStream, max: usize) -> io::Result<Vec<u8>
     Ok(buf)
 }
 
+/// Parse a `{u32 BE length, payload}` frame sequence from a completed body.
+/// The HTTP entry (§2.2) carries the same §2.4 frames as a QUIC stream.
+pub fn decode_frames(body: &[u8], max: usize) -> io::Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        if body.len() - pos < 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated frame header",
+            ));
+        }
+        let n = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        if n > max.min(MAX_FRAME) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        pos += 4;
+        if body.len() - pos < n {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated frame",
+            ));
+        }
+        out.push(body[pos..pos + n].to_vec());
+        pos += n;
+    }
+    Ok(out)
+}
+
+/// Encode a frame sequence into one body for the HTTP entry.
+pub fn encode_frames(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frames.iter().map(|f| f.len() + 4).sum());
+    for f in frames {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out
+}
+
 /// Encode an endpoint for `contact_card.home_ap_endpoints` / redirects.
 ///
 /// The canonical form is the bare 32-byte endpoint id: address resolution is
 /// the transport's job (§2.1). Known direct addresses are appended as
-/// `@ip:port[,ip:port]`; a relay is appended as `@relay=<url>`. Both let a peer
-/// skip discovery — a relay entry is what makes an id-only target reachable
-/// when no direct path exists.
+/// `@ip:port[,ip:port]` so a peer can skip discovery.
 pub fn encode_addr(addr: &EndpointAddr) -> Vec<u8> {
     let mut out = addr.id.as_bytes().to_vec();
     let mut parts: Vec<String> = Vec::new();
     for a in &addr.addrs {
-        match a {
-            iroh::TransportAddr::Ip(s) => parts.push(s.to_string()),
-            iroh::TransportAddr::Relay(url) => parts.push(format!("relay={url}")),
-            _ => {}
+        if let iroh::TransportAddr::Ip(s) = a {
+            parts.push(s.to_string());
         }
     }
     if !parts.is_empty() {
@@ -163,17 +199,10 @@ pub fn decode_addr(bytes: &[u8]) -> Result<EndpointAddr, Error> {
             .map_err(|_| -> Error { "endpoint address is not utf8".into() })?;
         let list = rest.strip_prefix('@').unwrap_or(rest);
         for part in list.split(',').filter(|p| !p.is_empty()) {
-            if let Some(url) = part.strip_prefix("relay=") {
-                let url: iroh::RelayUrl = url
-                    .parse()
-                    .map_err(|_| -> Error { format!("bad relay url {url}").into() })?;
-                addr = addr.with_relay_url(url);
-            } else {
-                let ip: SocketAddr = part
-                    .parse()
-                    .map_err(|_| -> Error { format!("bad endpoint address {part}").into() })?;
-                addr = addr.with_ip_addr(ip);
-            }
+            let ip: SocketAddr = part
+                .parse()
+                .map_err(|_| -> Error { format!("bad endpoint address {part}").into() })?;
+            addr = addr.with_ip_addr(ip);
         }
     }
     Ok(addr)

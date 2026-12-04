@@ -3,6 +3,7 @@
 pub mod ap;
 pub mod ap_core;
 pub mod client;
+pub mod http;
 pub mod iroh;
 pub mod net;
 pub mod persistence;
@@ -13,6 +14,7 @@ pub mod wire;
 pub use ap::{start_ap, start_ap_with, ApHandle};
 pub use ap_core::{ApCore, HelloAuth};
 pub use client::Client;
+pub use http::{spawn_http, HttpWire, RoutingWire};
 pub use iroh::{IrohAp, IrohWire};
 pub use room_store::RoomStore;
 pub use transport::Wire;

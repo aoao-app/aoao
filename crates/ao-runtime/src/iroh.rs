@@ -8,6 +8,7 @@
 //! Protocol logic is untouched: [`ApCore::handle_request`] and the client's
 //! push/pull accounting are the same code paths as the TCP harness.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,8 +18,10 @@ use std::time::Duration;
 use ao_core::credentials::{Attachment, Redirect};
 use ao_core::home::AttachmentError;
 use ao_core::identity::DeviceCert;
+use ao_core::peer::{ApInvite, ApPeer};
+use ao_core::ErrorCode;
 use ed25519_dalek::SigningKey;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -28,12 +31,16 @@ use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_reply, parse_push_reply, parse_room_ack, RoomAck,
     Wire,
 };
-use crate::wire::{Frame, PeerQuery, Pull, Push, RoomPull, RoomPush};
+use crate::wire::{Frame, PeerEnvelope, PeerQuery, Pull, Push, RoomPull, RoomPush};
 
 /// A running access point on iroh.
 pub struct IrohAp {
     pub ap_id: [u8; 32],
     endpoint: Endpoint,
+    /// Address handed out in credentials and contact cards, built from
+    /// `external` rather than from `Endpoint::addr()` (see
+    /// [`ao_transport::advertised_addr`]).
+    advertised: Vec<u8>,
     rt: Option<Runtime>,
     core: Arc<Mutex<ApCore>>,
     join: Option<JoinHandle<()>>,
@@ -41,10 +48,16 @@ pub struct IrohAp {
 
 impl IrohAp {
     /// `bind` is the UDP socket; `None` binds an ephemeral loopback port.
+    ///
+    /// `external` are public dial addresses (LoadBalancer / hostNetwork) that
+    /// the bound sockets do not show; they are advertised to peers and put in
+    /// credentials so members can connect directly. `http` are the published
+    /// HTTP entry URLs, also handed out in the endpoint hint.
     pub fn start(
         identity: SigningKey,
         bind: Option<SocketAddr>,
-        relays: &[String],
+        external: &[SocketAddr],
+        http: &[String],
         data_dir: Option<PathBuf>,
         now_override: Option<u64>,
     ) -> io::Result<Self> {
@@ -58,13 +71,25 @@ impl IrohAp {
                 secret,
                 &[ao_transport::ALPN_ROOM, ao_transport::ALPN_SESSION],
                 bind,
-                relays,
             ))
             .map_err(io::Error::other)?;
         let ap_id = identity.verifying_key().to_bytes();
+        if !external.is_empty() {
+            rt.block_on(async {
+                for addr in external {
+                    endpoint.add_external_addr(*addr).await;
+                }
+            });
+        }
+        let advertised = {
+            let addr =
+                ao_transport::advertised_addr(&endpoint, external).map_err(io::Error::other)?;
+            ao_transport::encode_addr(&addr)
+        };
         let mut core = ApCore::open(now_override, data_dir)?;
         core.set_identity(identity.clone())
             .map_err(io::Error::other)?;
+        core.set_own_hint(own_hint(&identity, &endpoint, external, http, core.now()));
         let core = Arc::new(Mutex::new(core));
 
         let accept_ep = endpoint.clone();
@@ -84,6 +109,7 @@ impl IrohAp {
         Ok(Self {
             ap_id,
             endpoint,
+            advertised,
             rt: Some(rt),
             core,
             join: Some(join),
@@ -95,10 +121,10 @@ impl IrohAp {
         self.endpoint.addr()
     }
 
-    /// Bytes for a contact card: the 32-byte id, with direct IPs appended
-    /// when this endpoint bound to a known interface.
+    /// Bytes for a contact card: the 32-byte id and the advertised direct
+    /// addresses (external plus non-wildcard bound sockets).
     pub fn endpoint_bytes(&self) -> Vec<u8> {
-        ao_transport::encode_addr(&self.addr())
+        self.advertised.clone()
     }
 
     /// Endpoint id as 64 hex chars (what `ao-netcheck` and pod manifests use).
@@ -109,6 +135,96 @@ impl IrohAp {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// Present an `ap_invite` to another access point (§10.5).
+    ///
+    /// `inviter` is the inviter's endpoint bytes (`id@ip:port`). Returns the
+    /// inviter's ap_id once both sides recorded each other.
+    pub fn join_peer(&self, invite_link: &str, inviter: &[u8]) -> io::Result<[u8; 32]> {
+        let invite = ApInvite::from_link(invite_link)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+        let invite_bytes = invite
+            .to_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))?;
+        let (cert, own, now) = {
+            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                core.ap_cert()
+                    .cloned()
+                    .ok_or_else(|| io::Error::other("access point has no certificate"))?,
+                core.own_ap_peer()
+                    .map_err(|_| io::Error::other("access point has no hint"))?,
+                core.now(),
+            )
+        };
+        self.rt.as_ref().expect("runtime alive").block_on(async {
+            let addr = ao_transport::decode_addr(inviter).map_err(io::Error::other)?;
+            let conn = ao_transport::connect(&self.endpoint, addr, ao_transport::ALPN_SESSION)
+                .await
+                .map_err(io::Error::other)?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+            ao_transport::write_frame(&mut send, &hello_bytes(&cert)?).await?;
+            ao_transport::write_frame(&mut send, &envelope(crate::wire::AP_INVITE, invite_bytes)?)
+                .await?;
+            let reply = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await?;
+            let frame = Frame::decode(&reply)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer reply"))?;
+            if frame.kind != crate::wire::AP_PEER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected ap_peer",
+                ));
+            }
+            let env = PeerEnvelope::from_frame(&frame)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer envelope"))?;
+            let record = ApPeer::from_bytes(&env.payload)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ap_peer"))?;
+            record
+                .verify(now)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad ap_peer"))?;
+            self.core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .add_peer_hint(record.hint.clone());
+            // Answer with our own record so the inviter also gets our hint.
+            ao_transport::write_frame(&mut send, &envelope(crate::wire::AP_PEER, own)?).await?;
+            let _ = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await?;
+            conn.close(0u32.into(), b"peer");
+            Ok(record.ap_id)
+        })
+    }
+
+    /// End a peering relationship (§10.5); either side may.
+    pub fn unpeer(&self, peer: &[u8]) -> io::Result<()> {
+        let (cert, record) = {
+            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                core.ap_cert()
+                    .cloned()
+                    .ok_or_else(|| io::Error::other("access point has no certificate"))?,
+                core.own_ap_unpeer()
+                    .map_err(|_| io::Error::other("access point has no identity"))?,
+            )
+        };
+        self.rt.as_ref().expect("runtime alive").block_on(async {
+            let addr = ao_transport::decode_addr(peer).map_err(io::Error::other)?;
+            let peer_id = *addr.id.as_bytes();
+            let conn = ao_transport::connect(&self.endpoint, addr, ao_transport::ALPN_SESSION)
+                .await
+                .map_err(io::Error::other)?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+            ao_transport::write_frame(&mut send, &hello_bytes(&cert)?).await?;
+            ao_transport::write_frame(&mut send, &envelope(crate::wire::AP_UNPEER, record)?)
+                .await?;
+            let _ = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await?;
+            conn.close(0u32.into(), b"unpeer");
+            self.core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_peer(&peer_id);
+            Ok(())
+        })
     }
 
     /// Direct IP paths this endpoint bound to.
@@ -128,6 +244,60 @@ impl IrohAp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .add_peer(ap_id);
+    }
+
+    /// Serve one HTTP-entry body (§2.2): a hello frame followed by request
+    /// frames. The body is the same §2.4 frame sequence a QUIC stream carries.
+    pub fn handle_frames(&self, body: &[u8]) -> Vec<u8> {
+        let frames = match ao_transport::decode_frames(body, ao_transport::MAX_FRAME) {
+            Ok(f) => f,
+            Err(_) => {
+                return ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None)
+                    .unwrap_or_default()
+            }
+        };
+        let Some(first) = frames.first() else {
+            return ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None).unwrap_or_default();
+        };
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let now = core.now();
+        let auth = match ap_core::verify_hello(now, first) {
+            Ok(a) => a,
+            Err(code) => return ap_core::error_frame(code, None).unwrap_or_default(),
+        };
+        let mut out = Vec::new();
+        for request in &frames[1..] {
+            let (payload, close) = match core.handle_request(&auth, request) {
+                RequestReply::Frame(b) => (b, false),
+                RequestReply::Error(code) => match ap_core::error_frame(code, None) {
+                    Ok(b) => (b, true),
+                    Err(_) => break,
+                },
+            };
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(&payload);
+            if close {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Register a peer together with its endpoint hint (§10.5).
+    pub fn add_peer_hint(&self, hint: ao_core::hint::EndpointHint) {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_peer_hint(hint);
+    }
+
+    /// The endpoint hint this access point holds for a peer.
+    pub fn peer_hint(&self, ap_id: &[u8; 32]) -> Option<ao_core::hint::EndpointHint> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peer_hint(ap_id)
+            .cloned()
     }
 
     /// Room membership as this access point currently understands it.
@@ -188,7 +358,7 @@ impl IrohAp {
     }
 
     /// Stop accepting and close the endpoint; the address becomes unreachable.
-    pub fn stop(mut self) {
+    pub fn stop(&mut self) {
         if let Some(rt) = self.rt.as_ref() {
             rt.block_on(async { self.endpoint.close().await });
         }
@@ -209,10 +379,67 @@ impl Drop for IrohAp {
     }
 }
 
-async fn handle_conn(conn: Connection, core: Arc<Mutex<ApCore>>) {
-    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
-        return;
+/// Endpoint hint lifetime: 30 days, then peers must refresh (§10.5).
+const HINT_TTL: u64 = 30 * 86_400;
+
+fn envelope(kind: u64, payload: Vec<u8>) -> io::Result<Vec<u8>> {
+    PeerEnvelope { payload }
+        .to_frame(kind)
+        .and_then(|f| f.encode())
+        .map_err(io::Error::other)
+}
+
+/// The hint an access point hands out in `ap_peer`: id, published UDP
+/// addresses, HTTP entry URLs. Built from configuration so it does not depend
+/// on a path having been established.
+fn own_hint(
+    identity: &SigningKey,
+    endpoint: &Endpoint,
+    external: &[SocketAddr],
+    http: &[String],
+    now: u64,
+) -> ao_core::hint::EndpointHint {
+    let mut addrs: Vec<String> = external.iter().map(|a| a.to_string()).collect();
+    for socket in endpoint.bound_sockets() {
+        if !socket.ip().is_unspecified() {
+            addrs.push(socket.to_string());
+        }
+    }
+    addrs.sort();
+    addrs.dedup();
+    let mut hint = ao_core::hint::EndpointHint {
+        version: 0,
+        id: identity.verifying_key().to_bytes(),
+        addrs,
+        http: http.to_vec(),
+        issued_at: now,
+        expires_at: now + HINT_TTL,
+        sig: [0; 64],
     };
+    hint.sign(identity)
+        .expect("hint id matches the signing key");
+    hint
+}
+
+/// One QUIC connection carries many bidirectional streams (one per request);
+/// accept them as they arrive so pooled client connections can be reused.
+async fn handle_conn(conn: Connection, core: Arc<Mutex<ApCore>>) {
+    loop {
+        let Ok((send, recv)) = conn.accept_bi().await else {
+            return;
+        };
+        let core = Arc::clone(&core);
+        let stream_conn = conn.clone();
+        tokio::spawn(async move { handle_stream(send, recv, core, stream_conn).await });
+    }
+}
+
+async fn handle_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    core: Arc<Mutex<ApCore>>,
+    conn: Connection,
+) {
     let now = core.lock().unwrap_or_else(|e| e.into_inner()).now();
     let Ok(first) = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await else {
         return;
@@ -231,6 +458,34 @@ async fn handle_conn(conn: Connection, core: Arc<Mutex<ApCore>>) {
         let Ok(bytes) = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await else {
             return;
         };
+        // Reflexive address observation (§2.1): answer with the source address
+        // of this QUIC connection. Answered here, not in ApCore, because only
+        // the socket layer knows it.
+        if let Ok(frame) = Frame::decode(&bytes) {
+            if frame.kind == crate::wire::OBSERVE {
+                let remote =
+                    conn.paths()
+                        .iter()
+                        .find(|p| p.is_ip())
+                        .and_then(|p| match p.remote_addr() {
+                            iroh::TransportAddr::Ip(addr) => Some(*addr),
+                            _ => None,
+                        });
+                if let Some(remote) = remote {
+                    let reply = crate::wire::ObserveReply {
+                        addr: remote.to_string(),
+                    }
+                    .to_frame()
+                    .and_then(|f| f.encode());
+                    if let Ok(reply) = reply {
+                        if ao_transport::write_frame(&mut send, &reply).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         let reply = core
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -253,26 +508,92 @@ async fn handle_conn(conn: Connection, core: Arc<Mutex<ApCore>>) {
 }
 
 /// Client-side wire over QUIC. The endpoint secret is the device key.
+/// Live connections keyed by (endpoint id, ALPN). One QUIC connection can
+/// carry many streams, so repeated pushes to the same access point reuse it.
+type ConnKey = ([u8; 32], Vec<u8>);
+type ConnPool = std::sync::Mutex<HashMap<ConnKey, Connection>>;
+
 pub struct IrohWire {
     rt: Runtime,
     endpoint: Endpoint,
+    conns: ConnPool,
+    connect_count: std::sync::atomic::AtomicUsize,
 }
 
 impl IrohWire {
-    pub fn new(device: &SigningKey, relays: &[String]) -> io::Result<Self> {
+    pub fn new(device: &SigningKey) -> io::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?;
         let secret = ao_transport::secret_key(&device.to_bytes());
         let endpoint = rt
-            .block_on(ao_transport::bind_client(secret, relays))
+            .block_on(ao_transport::bind_client(secret))
             .map_err(io::Error::other)?;
-        Ok(Self { rt, endpoint })
+        Ok(Self {
+            rt,
+            endpoint,
+            conns: std::sync::Mutex::new(HashMap::new()),
+            connect_count: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
     pub fn endpoint_id(&self) -> [u8; 32] {
         *self.endpoint.id().as_bytes()
+    }
+
+    /// UDP sockets this client endpoint bound (the source of its NAT mapping).
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.endpoint.bound_sockets()
+    }
+
+    /// Ask an access point for the reflexive address it sees on this
+    /// connection. Answered over QUIC only; the HTTP entry is TCP and cannot
+    /// observe a UDP mapping.
+    pub fn observe(&self, endpoint: &[u8], cert: &DeviceCert) -> io::Result<SocketAddr> {
+        self.rt.block_on(async {
+            let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
+            let conn = self.connection(addr).await?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+            ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
+            let request = crate::wire::Observe
+                .to_frame()
+                .and_then(|f| f.encode())
+                .map_err(io::Error::other)?;
+            ao_transport::write_frame(&mut send, &request).await?;
+            let reply = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await?;
+            let frame = Frame::decode(&reply)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observe reply"))?;
+            if frame.kind != crate::wire::OBSERVE_REPLY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected observe_reply",
+                ));
+            }
+            let r = crate::wire::ObserveReply::from_frame(&frame)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observe reply"))?;
+            r.addr
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observed address"))
+        })
+    }
+
+    /// Send one QUIC packet toward a peer's address to create the NAT binding.
+    /// Both sides calling `punch` at the same time is what opens a direct path;
+    /// a successful punch is a normal connect that is closed immediately.
+    pub fn punch(&self, endpoint: &[u8], timeout: Duration) -> io::Result<()> {
+        self.rt.block_on(async {
+            let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
+            let conn = tokio::time::timeout(
+                timeout,
+                ao_transport::connect(&self.endpoint, addr, ao_transport::ALPN_SESSION),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "punch timeout"))?
+            .map_err(io::Error::other)?;
+            conn.close(0u32.into(), b"punch");
+            Ok(())
+        })
     }
 
     fn exchange(
@@ -283,13 +604,8 @@ impl IrohWire {
     ) -> io::Result<Vec<u8>> {
         self.rt.block_on(async {
             let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
-            let conn = tokio::time::timeout(
-                Duration::from_secs(5),
-                ao_transport::connect(&self.endpoint, addr, ao_transport::ALPN_SESSION),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))?
-            .map_err(io::Error::other)?;
+            let id = *addr.id.as_bytes();
+            let conn = self.connection(addr).await?;
             let result = async {
                 let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
                 ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
@@ -297,9 +613,48 @@ impl IrohWire {
                 ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await
             }
             .await;
-            conn.close(0u32.into(), b"done");
+            if conn.close_reason().is_some() {
+                self.conns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(id, ao_transport::ALPN_SESSION.to_vec()));
+            }
             result
         })
+    }
+
+    /// Reuse a live connection to the same endpoint, or open one.
+    async fn connection(&self, addr: EndpointAddr) -> io::Result<Connection> {
+        let key = (*addr.id.as_bytes(), ao_transport::ALPN_SESSION.to_vec());
+        {
+            let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(conn) = conns.get(&key) {
+                if conn.close_reason().is_none() {
+                    return Ok(conn.clone());
+                }
+                conns.remove(&key);
+            }
+        }
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            ao_transport::connect(&self.endpoint, addr, ao_transport::ALPN_SESSION),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))?
+        .map_err(io::Error::other)?;
+        self.connect_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, conn.clone());
+        Ok(conn)
+    }
+
+    /// QUIC connections opened so far (diagnostics/tests).
+    pub fn connect_count(&self) -> usize {
+        self.connect_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

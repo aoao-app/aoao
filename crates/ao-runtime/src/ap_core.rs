@@ -8,8 +8,10 @@ use std::path::PathBuf;
 use ao_core::{
     credentials::{Attachment, Redirect},
     event,
+    hint::EndpointHint,
     home::{AttachmentError, AttachmentTable, RedirectBook},
     identity::DeviceCert,
+    peer::{ApInvite, ApPeer, ApUnpeer},
     treaty::Treaty,
     ErrorCode,
 };
@@ -17,8 +19,8 @@ use ao_core::{
 use crate::persistence::{self, Journal};
 use crate::room_store::RoomStore;
 use crate::wire::{
-    self, ErrorReply, Frame, Hello, PeerQuery, PeerReply, Pull, PullReply, Push, PushAck, RoomPull,
-    RoomPush,
+    self, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Pull, PullReply, Push,
+    PushAck, RoomPull, RoomPush,
 };
 
 #[derive(Default)]
@@ -72,14 +74,19 @@ pub struct ApCore {
     redirects: RedirectBook,
     inboxes: HashMap<[u8; 32], Inbox>,
     rooms: HashMap<[u8; 32], crate::room_store::RoomStore>,
-    /// Access points this one has an `ap_peer` relationship with (§10.5).
-    peers: HashSet<[u8; 32]>,
+    /// Access points this one has an `ap_peer` relationship with (§10.5),
+    /// plus the endpoint hint they handed out (None when only the id is known).
+    peers: HashMap<[u8; 32], Option<EndpointHint>>,
     /// Peer-query rate window (§10.7): second and count within it.
     peer_window: u64,
     peer_count: u32,
     ap_identity: Option<ed25519_dalek::SigningKey>,
     ap_device: Option<ed25519_dalek::SigningKey>,
     ap_cert: Option<DeviceCert>,
+    /// The hint this access point hands out in `ap_peer` (§10.5).
+    own_hint: Option<EndpointHint>,
+    /// Open-invite use counts by nonce (in memory; resets on restart).
+    invite_uses: HashMap<[u8; 32], u64>,
     journal: Option<Journal>,
 }
 
@@ -91,12 +98,14 @@ impl ApCore {
             redirects: RedirectBook::new(),
             inboxes: HashMap::new(),
             rooms: HashMap::new(),
-            peers: HashSet::new(),
+            peers: HashMap::new(),
             peer_window: 0,
             peer_count: 0,
             ap_identity: None,
             ap_device: None,
             ap_cert: None,
+            own_hint: None,
+            invite_uses: HashMap::new(),
             journal: None,
         };
         if let Some(dir) = &data_dir {
@@ -161,7 +170,17 @@ impl ApCore {
     }
 
     pub fn add_peer(&mut self, ap_id: [u8; 32]) {
-        self.peers.insert(ap_id);
+        self.peers.insert(ap_id, None);
+    }
+
+    /// Record a peer together with the address hint it handed out.
+    pub fn add_peer_hint(&mut self, hint: EndpointHint) {
+        self.peers.insert(hint.id, Some(hint));
+    }
+
+    /// The address hint for a peer, if one was handed out (§10.5).
+    pub fn peer_hint(&self, ap_id: &[u8; 32]) -> Option<&EndpointHint> {
+        self.peers.get(ap_id).and_then(Option::as_ref)
     }
 
     pub fn remove_peer(&mut self, ap_id: &[u8; 32]) {
@@ -169,7 +188,101 @@ impl ApCore {
     }
 
     pub fn is_peer(&self, ap_id: &[u8; 32]) -> bool {
-        self.peers.contains(ap_id)
+        self.peers.contains_key(ap_id)
+    }
+
+    /// Install the hint this access point hands out in `ap_peer` (§10.5).
+    pub fn set_own_hint(&mut self, hint: EndpointHint) {
+        self.own_hint = Some(hint);
+    }
+
+    pub fn own_hint(&self) -> Option<&EndpointHint> {
+        self.own_hint.as_ref()
+    }
+
+    /// The device certificate used in the hello frame (ap_id as identity).
+    pub fn ap_cert(&self) -> Option<&DeviceCert> {
+        self.ap_cert.as_ref()
+    }
+
+    /// This access point's `ap_peer` record: self-signed and carrying its hint.
+    pub fn own_ap_peer(&self) -> Result<Vec<u8>, u8> {
+        let identity = self
+            .ap_identity
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        let hint = self
+            .own_hint
+            .clone()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        ApPeer::new(identity, hint, self.now())
+            .and_then(|p| p.to_bytes())
+            .map_err(|_| ErrorCode::BadSignature.as_u8())
+    }
+
+    /// Present an `ap_invite` (§10.5): verify it, record the caller as a peer
+    /// and answer with our own `ap_peer`. Open invites are use-counted.
+    pub fn peer_join(&mut self, auth: &HelloAuth, payload: &[u8]) -> Result<Vec<u8>, u8> {
+        let now = self.now();
+        let invite = ApInvite::from_bytes(payload).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+        invite
+            .verify(now)
+            .map_err(|_| ErrorCode::BadSignature.as_u8())?;
+        // The invite must have been issued by this access point.
+        let self_id = self.ap_id().ok_or(ErrorCode::NotAttached.as_u8())?;
+        if invite.inviter_ap != self_id {
+            return Err(ErrorCode::BadSignature.as_u8());
+        }
+        // Named invites only admit the access point they name.
+        if !invite.is_open() && invite.invitee_ap != auth.identity {
+            return Err(ErrorCode::BadSignature.as_u8());
+        }
+        let used = self.invite_uses.entry(invite.nonce).or_insert(0);
+        if invite.max_uses != 0 && *used >= invite.max_uses {
+            return Err(ErrorCode::QuotaExceeded.as_u8());
+        }
+        *used += 1;
+        self.peers.insert(auth.identity, None);
+        self.own_ap_peer()
+    }
+
+    /// Receive the peer's `ap_peer`, verify it, record its hint and answer with
+    /// ours (idempotent: an already-paired peer just records the newer hint).
+    pub fn peer_confirm(&mut self, auth: &HelloAuth, payload: &[u8]) -> Result<Vec<u8>, u8> {
+        let now = self.now();
+        let record = ApPeer::from_bytes(payload).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+        record
+            .verify(now)
+            .map_err(|_| ErrorCode::BadSignature.as_u8())?;
+        if record.ap_id != auth.identity {
+            return Err(ErrorCode::BadSignature.as_u8());
+        }
+        self.add_peer_hint(record.hint);
+        self.own_ap_peer()
+    }
+
+    /// `ap_unpeer` (§10.5): either side ends the relationship immediately.
+    pub fn peer_unpeer(&mut self, auth: &HelloAuth, payload: &[u8]) -> Result<Vec<u8>, u8> {
+        let record = ApUnpeer::from_bytes(payload).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+        record
+            .verify()
+            .map_err(|_| ErrorCode::BadSignature.as_u8())?;
+        if record.ap_id != auth.identity {
+            return Err(ErrorCode::BadSignature.as_u8());
+        }
+        self.remove_peer(&auth.identity);
+        self.own_ap_unpeer()
+    }
+
+    /// This access point's `ap_unpeer` record, to be sent to the other side.
+    pub fn own_ap_unpeer(&self) -> Result<Vec<u8>, u8> {
+        let identity = self
+            .ap_identity
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        ApUnpeer::new(identity, self.now())
+            .to_bytes()
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
 
     pub fn rooms(&self) -> &HashMap<[u8; 32], RoomStore> {
@@ -278,7 +391,7 @@ impl ApCore {
     /// impossible for owners who have no attachment on that access point.
     pub fn peer_query(&self, _auth: &HelloAuth, query: &PeerQuery) -> Result<Vec<u8>, u8> {
         PeerReply {
-            peer: self.peers.contains(&query.ap_id),
+            peer: self.peers.contains_key(&query.ap_id),
         }
         .to_frame()
         .and_then(|f| f.encode())
@@ -426,6 +539,10 @@ pub fn error_frame(code: u8, redirect: Option<Vec<u8>>) -> Result<Vec<u8>, ao_co
     .encode()
 }
 
+fn peer_envelope(kind: u64, payload: Vec<u8>) -> Result<Vec<u8>, ao_core::cbor::Error> {
+    PeerEnvelope { payload }.to_frame(kind)?.encode()
+}
+
 /// Result of one request after the handshake.
 pub enum RequestReply {
     /// Encoded reply frame bytes.
@@ -500,6 +617,36 @@ impl ApCore {
             wire::PEER_QUERY => match PeerQuery::from_frame(&frame) {
                 Ok(q) => match self.peer_query_limited(auth, &q) {
                     Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::AP_INVITE => match PeerEnvelope::from_frame(&frame) {
+                Ok(e) => match self.peer_join(auth, &e.payload) {
+                    Ok(payload) => match peer_envelope(wire::AP_PEER, payload) {
+                        Ok(reply) => RequestReply::Frame(reply),
+                        Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                    },
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::AP_PEER => match PeerEnvelope::from_frame(&frame) {
+                Ok(e) => match self.peer_confirm(auth, &e.payload) {
+                    Ok(payload) => match peer_envelope(wire::AP_PEER, payload) {
+                        Ok(reply) => RequestReply::Frame(reply),
+                        Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                    },
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::AP_UNPEER => match PeerEnvelope::from_frame(&frame) {
+                Ok(e) => match self.peer_unpeer(auth, &e.payload) {
+                    Ok(payload) => match peer_envelope(wire::AP_UNPEER, payload) {
+                        Ok(reply) => RequestReply::Frame(reply),
+                        Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                    },
                     Err(code) => RequestReply::Error(code),
                 },
                 Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),

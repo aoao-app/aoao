@@ -24,6 +24,15 @@ pub const ROOM_PULL: u64 = 7;
 pub const PEER_QUERY: u64 = 8;
 pub const PEER_REPLY: u64 = 9;
 
+/// Peering (§10.5): invite presentation, peer confirmation with a hint, unpeer.
+pub const AP_INVITE: u64 = 10;
+pub const AP_PEER: u64 = 11;
+pub const AP_UNPEER: u64 = 12;
+/// Reflexive UDP address observation: the access point answers with the
+/// source address it sees on this QUIC connection.
+pub const OBSERVE: u64 = 13;
+pub const OBSERVE_REPLY: u64 = 14;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub kind: u64,
@@ -439,6 +448,78 @@ impl PeerReply {
     }
 }
 
+/// An opaque payload carried by a peering frame: the CBOR bytes of
+/// `ao_core::peer::{ApInvite, ApPeer, ApUnpeer}`. Keeping the envelope opaque
+/// lets the wire layer stay independent of the credential shapes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerEnvelope {
+    pub payload: Vec<u8>,
+}
+
+impl PeerEnvelope {
+    pub fn to_frame(&self, kind: u64) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            kind,
+            Value::int_map(vec![(0, Value::Bytes(self.payload.clone()))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            payload: v
+                .get(0)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("payload"))?
+                .to_vec(),
+        })
+    }
+}
+
+/// Empty request: asks the access point for the reflexive address it sees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Observe;
+
+impl Observe {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(OBSERVE, Value::int_map(vec![]))
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        match v {
+            Value::Map(_) => Ok(Self),
+            _ => Err(cbor::Error::UnsupportedType("observe")),
+        }
+    }
+}
+
+/// The source address the access point saw on this QUIC connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObserveReply {
+    pub addr: String,
+}
+
+impl ObserveReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            OBSERVE_REPLY,
+            Value::int_map(vec![(0, Value::Text(self.addr.clone()))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            addr: v
+                .get(0)
+                .and_then(Value::as_text)
+                .ok_or(cbor::Error::UnsupportedType("addr"))?
+                .to_string(),
+        })
+    }
+}
+
 fn bytes_array(v: Option<&Value>, what: &'static str) -> Result<Vec<Vec<u8>>, cbor::Error> {
     v.and_then(Value::as_array)
         .ok_or(cbor::Error::UnsupportedType(what))?
@@ -537,5 +618,24 @@ mod tests {
         };
         let f = r.to_frame().unwrap();
         assert_eq!(PullReply::from_frame(&f).unwrap(), r);
+    }
+
+    #[test]
+    fn peering_and_observe_frames_roundtrip() {
+        let env = PeerEnvelope {
+            payload: vec![1, 2, 3],
+        };
+        let f = env.to_frame(AP_PEER).unwrap();
+        assert_eq!(f.kind, AP_PEER);
+        assert_eq!(PeerEnvelope::from_frame(&f).unwrap(), env);
+
+        let o = Observe.to_frame().unwrap();
+        assert_eq!(Observe::from_frame(&o).unwrap(), Observe);
+
+        let r = ObserveReply {
+            addr: "198.51.100.7:41641".into(),
+        };
+        let f = r.to_frame().unwrap();
+        assert_eq!(ObserveReply::from_frame(&f).unwrap(), r);
     }
 }

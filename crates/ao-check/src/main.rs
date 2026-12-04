@@ -1,7 +1,11 @@
 //! ao-check: M1 delivery against real access points, from inside the cluster.
 //!
-//!   AO_APS=id@host:port,id@host:port,id@host:port \
+//!   AO_APS=id@host:port,id@https://ap.example.com,id \
 //!     ao-check --phase full|degraded [--count 3]
+//!
+//! A target is given as `id@host:port` for the QUIC entry or
+//! `id@http(s)://host` for the plaintext HTTP entry (§2.2); a bare `id` is
+//! reachable only through a path the caller already knows.
 //!
 //! `full` expects every access point to accept; `degraded` expects exactly one
 //! to be unreachable and the remaining ones to carry the traffic (2-of-3).
@@ -27,10 +31,10 @@ const DEVICE_A: u8 = 11;
 
 struct ApSpec {
     id: [u8; 32],
-    /// Direct address, when the caller knows one.
+    /// Direct QUIC address, when the caller knows one.
     addr: Option<SocketAddr>,
-    /// Relay to use when there is no direct path (`id@relay=https://…`).
-    relay: Option<String>,
+    /// Plaintext HTTP entry URL (`http(s)://host[:port]`).
+    http: Option<String>,
 }
 
 fn main() -> Result<(), String> {
@@ -58,20 +62,18 @@ fn main() -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let relays = relays();
-    let mut b = client(MEMBER_B, DEVICE_B, &relays);
-    let mut a = client(MEMBER_A, DEVICE_A, &relays);
+    let mut b = client(MEMBER_B, DEVICE_B);
+    let mut a = client(MEMBER_A, DEVICE_A);
     let endpoints: Vec<Vec<u8>> = aps
         .iter()
         .map(|s| {
+            if let Some(url) = &s.http {
+                return url.as_bytes().to_vec();
+            }
             let id = EndpointId::from_bytes(&s.id).expect("endpoint id");
             let mut addr = EndpointAddr::from(id);
             if let Some(direct) = s.addr {
                 addr = addr.with_ip_addr(direct);
-            }
-            if let Some(relay) = &s.relay {
-                let url: iroh::RelayUrl = relay.parse().expect("relay url");
-                addr = addr.with_relay_url(url);
             }
             encode_addr(&addr)
         })
@@ -116,22 +118,10 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-fn client(identity_seed: u8, device_seed: u8, relays: &[String]) -> Client {
+fn client(identity_seed: u8, device_seed: u8) -> Client {
     let device = SigningKey::from_bytes(&[device_seed; 32]);
-    let wire = IrohWire::new(&device, relays).expect("client endpoint");
+    let wire = IrohWire::new(&device).expect("client endpoint");
     Client::with_wire(identity_seed, device_seed, 0, Arc::new(wire))
-}
-
-/// Relays come from `AO_RELAY` (comma-separated URLs); empty means direct only.
-fn relays() -> Vec<String> {
-    std::env::var("AO_RELAY")
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Deployment fixtures: three access point keys plus B's ownership credentials.
@@ -190,9 +180,11 @@ fn parse_aps(list: &str) -> Result<Vec<ApSpec>, String> {
             None => (item, None),
         };
         let id = hex32(id_hex)?;
-        let (addr, relay) = match rest {
+        let (addr, http) = match rest {
             None => (None, None),
-            Some(rest) if rest.starts_with("relay=") => (None, Some(rest[6..].to_string())),
+            Some(rest) if rest.starts_with("http://") || rest.starts_with("https://") => {
+                (None, Some(rest.to_string()))
+            }
             Some(host) => (
                 Some(
                     host.to_socket_addrs()
@@ -203,7 +195,7 @@ fn parse_aps(list: &str) -> Result<Vec<ApSpec>, String> {
                 None,
             ),
         };
-        out.push(ApSpec { id, addr, relay });
+        out.push(ApSpec { id, addr, http });
     }
     Ok(out)
 }

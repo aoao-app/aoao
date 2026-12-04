@@ -3,8 +3,8 @@
 //! Server:   ao-netcheck server
 //! Client:   ao-netcheck client <endpoint-id-hex> <ip:port>
 //!
-//! The exchange is one §2.4 frame over ao/session/0. No relay, direct address
-//! only — exactly what M1 needs before relay policy is decided.
+//! The exchange is one §2.4 frame over ao/session/0. Direct address only:
+//! the architecture has no relay.
 
 use std::net::SocketAddr;
 
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn server() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ep = bind_server(secret_key(&[7; 32]), &[ALPN_SESSION], None, &[]).await?;
+    let ep = bind_server(secret_key(&[7; 32]), &[ALPN_SESSION], None).await?;
     let id = ep.id();
     println!("endpoint_id={}", hex(id.as_bytes()));
     for addr in ep.addr().ip_addrs() {
@@ -58,7 +58,7 @@ async fn client(
     id: [u8; 32],
     addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ep = bind_client(secret_key(&[8; 32]), &[]).await?;
+    let ep = bind_client(secret_key(&[8; 32])).await?;
     let peer = PublicKey::from_bytes(&id)?;
     let target = EndpointAddr::from_parts(peer, [TransportAddr::Ip(addr)]);
     let conn = connect(&ep, target, ALPN_SESSION).await?;

@@ -13,7 +13,10 @@ ao-core = { path = "../ao-core" }
 ao-transport = { path = "../ao-transport" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 iroh = "1.6"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "net"] }
+hyper = { version = "1", features = ["server", "http1", "http2", "client"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "client-legacy", "http1", "http2"] }
+http-body-util = "0.1"
 
 [dev-dependencies]
 ao-mls = { path = "../ao-mls" }

@@ -51,7 +51,6 @@
   归属（home AP）      成员与接入点之间的归属关系，由成员签名的私有凭证表示。
   建交（peer）         两个接入点之间的双边关系，允许代投与可达性查询。
   子网（mesh）         建交图的一个连通分量。协议不定义全局邦联。
-  中继（relay）        无状态的加密包转发与打洞辅助，不存消息。传输设施，非协议实体。
   推送网关             唤醒移动端的设施，只携带「某端点有新数据」。传输设施，非协议实体。
   finalize            接入点对一条事件盖的确认章。
   固化（solidify）     一条事件获得 quorum 个 finalize 后的状态。
@@ -60,8 +59,8 @@
 
 ### 1.4 角色与权力边界
 
-  协议实体只有两个：成员与接入点。中继、推送网关是传输设施，不签名、不进状态机，
-  协议只能引用、不能验证，也不得被引用为可用性依赖。
+  协议实体只有两个：成员与接入点。推送网关是传输设施，不签名、不进状态机，
+  协议只能引用、不能验证，也不得被引用为可用性依赖。不存在中继角色。
 
   接入点零准入：任何人可创建，不需要批准，不存在「邦联成员」身份。
   接入点之间通过建交自由组网，形成若干互不相通的子网；协议不保证全局可达性。
@@ -76,15 +75,21 @@
 ### 2.1 端点
 
   每个端点由一个 Ed25519 公钥标识（32 字节），称为 endpoint id。
-  地址解析通过 iroh 的 DHT 与 relay，不使用 DNS 作为身份依据。
+  地址来自端点提示（endpoint_hint）：{id, addrs, http, issued_at, expires_at, sig}，
+  自签、可过期，只经关系渠道（名片、ap_peer、迁移指针）分发；不存在全局发现服务。
 
-  MUST NOT 把 endpoint id 与任何域名绑定为身份。域名只能出现在
-  端点地址提示（relay_hint）里，且不参与验证。
+  MUST NOT 把 endpoint id 与任何域名或 IP 绑定为身份。域名与地址只出现在
+  端点提示里，且不参与验证；提示过期即失效，id-only 不可达是合法终态（0x15）。
 
 ### 2.2 连接
 
-  连接为 QUIC + TLS 1.3，双向认证基于 endpoint id（RFC 7250 raw public key）。
-  所有连接端到端加密；中继不可解密。
+  连接有两种承载：QUIC（UDP，用端点提示里的 addrs）与明文 HTTP（用提示里的
+  http URL，TLS 由前置 HTTPS 反向代理终止）。两者携带同一套 §2.4 帧。
+  QUIC 连接为 TLS 1.3，双向认证基于 endpoint id（RFC 7250 raw public key）；
+  所有连接端到端加密。
+
+  QUIC 承载上有一个地址观测请求：对端回以它在该连接上看到的源地址（UDP 映射），
+  只用于打洞，不参与身份验证。HTTP 承载是 TCP，无法观测 UDP 映射，不提供该请求。
 
 ### 2.3 应用协议（ALPN）
 
@@ -277,8 +282,8 @@
   15  transfer_owner    owner 交接
   16  leave             成员主动退出
   17  rotation          接入点换届提案 / 签名（见 §6.7）
-  18  ap_peer           建交确认（双边各发一条，见 10.5）
-  19  ap_unpeer         断交（单方即可，立即生效）
+  18  ap_peer           建交记录（可选写入接入点本地日志；信令本身见 §10.5）
+  19  ap_unpeer         断交记录（同上）
 
   未知 kind MUST 被存储并转发（前向兼容），但 MUST NOT 被应用层解释。
 
@@ -680,7 +685,7 @@
     6: bstr,        ; recipient_pub（可选，32 字节）
     7: bstr,        ; inviter_hint（8 字节，公钥前 8 字节）
     8: bstr,        ; org_attestation（可选）
-    9: tstr,        ; relay_hint（可选）
+    9: tstr,        ; http_hint（可选，明文 HTTP 入口 URL）
   }
 
   未知 key MUST 被忽略。链接解析失败 MUST 给出明确错误，不静默失败。
@@ -738,9 +743,24 @@
     1: pubkey,      ; inviter_ap
     2: pubkey,      ; invitee_ap（全零表示可转赠的开放邀请码）
     3: timestamp,   ; expires_at
-    4: uint,        ; max_uses
+    4: uint,        ; max_uses（0 表示不限；开放邀请按 nonce 计数）
     5: bstr,        ; nonce（32 字节，唯一）
     6: signature,   ; inviter 签名
+  }
+
+  ap_peer = {
+    0: uint,        ; version
+    1: pubkey,      ; ap_id（自签，等于发送方 hello 的 identity）
+    2: bstr,        ; endpoint_hint（发送方的地址提示）
+    3: timestamp,   ; issued_at
+    4: signature,   ; 由 ap_id 签
+  }
+
+  ap_unpeer = {
+    0: uint,        ; version
+    1: pubkey,      ; ap_id
+    2: timestamp,   ; issued_at
+    3: signature,   ; 由 ap_id 签
   }
 
   ap_invite_link = api1 + base64url(canonical(ap_invite))
@@ -751,8 +771,14 @@
     2. B 解析链接、连 A、出示 ap_invite。
     3. A 验证签名、有效期、uses 与 invitee_ap 匹配。
     4. 双方交换 ap_announcement。
-    5. 双方各发一条 ap_peer（kind=18），记录对方 ap1 与建立时间。
+    5. 双方各发一条 ap_peer 帧，携带自己的 endpoint_hint 与建立时间；
+       需要留痕的部署可另写一条 kind=18 事件到本地日志（可选）。
     6. 之后双方可以互相代投，并可以互查可达性（见 10.6）。
+
+  ap_peer 的 endpoint_hint 是代投与可达性查询的唯一地址来源：收到后按
+  id → hint 记录。直投先试 hint.addrs 的 QUIC；失败或缺失时试 hint.http；
+  两者都不可达则该边当前不可用。hint 过期即失效，须重新建交或刷新，
+  MUST NOT 继续用过期地址重试。
 
   ap_peer 只在双方之间有效，MUST NOT 被转发给第三方，也 MUST NOT 被解释为
   「对方属于某个邦联」。建交图是若干连通分量（子网），没有全局目录。
@@ -880,6 +906,10 @@
 
   发送方按 contact_card 的 home_ap_endpoints 向全部 home AP 并发直投（一跳）。
   每个 AP 各存一份；去重靠 (writer, seq)。
+
+  选路顺序：目标的 QUIC 地址（endpoint_hint.addrs）→ 目标的 HTTP 入口
+  （endpoint_hint.http）→ 由自己的 home AP 代投 → 0x15 终态。
+  每一步记录实际路径，可判定、可观测，不靠超时推断。
 
   任一 AP ACK 即视为投递成功，未 ACK 的进入后台补投队列，不阻塞 UI。
   全部直投失败后，尝试由自己的 home AP 代投（两跳，需双方 AP 已建交）。
@@ -1127,6 +1157,6 @@
   RFC 7250  Raw Public Keys（TLS）
 
   参考实现（非规范）：
-    iroh       https://github.com/n0-computer/iroh        QUIC 传输与中继
+    iroh       https://github.com/n0-computer/iroh        QUIC 传输
     OpenMLS    https://github.com/openmls/openmls         RFC 9420 实现
     rustls     https://github.com/rustls/rustls           TLS

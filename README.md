@@ -8,7 +8,7 @@ aoao 是一个去中心化的即时通信平台。没有中心服务器，身份
 
 密码学与传输不自行实现，复用以下组件：
 
-- [iroh](https://github.com/n0-computer/iroh) — QUIC 传输、打洞与中继（MIT OR Apache-2.0）
+- [iroh](https://github.com/n0-computer/iroh) — QUIC 传输与打洞（MIT OR Apache-2.0）
 - [OpenMLS](https://github.com/openmls/openmls) — RFC 9420 消息层安全，群聊与单聊的端到端加密（MIT OR Apache-2.0）
 - 客户端计划使用 [Tauri 2](https://tauri.app)（Apache-2.0 OR MIT）
 

@@ -9,7 +9,7 @@ use ao_transport::{
 
 #[tokio::test]
 async fn two_endpoints_exchange_a_frame() {
-    let server = bind_server(secret_key(&[7; 32]), &[ALPN_SESSION], None, &[])
+    let server = bind_server(secret_key(&[7; 32]), &[ALPN_SESSION], None)
         .await
         .unwrap();
     let addr = server.addr();
@@ -26,7 +26,7 @@ async fn two_endpoints_exchange_a_frame() {
         server.close().await;
     });
 
-    let client = bind_client(secret_key(&[8; 32]), &[]).await.unwrap();
+    let client = bind_client(secret_key(&[8; 32])).await.unwrap();
     let conn = connect(&client, addr, ALPN_SESSION).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     write_frame(&mut send, b"ping").await.unwrap();

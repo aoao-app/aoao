@@ -8,6 +8,7 @@
 pub mod endpoint;
 
 pub use endpoint::{
-    accept, bind_client, bind_server, connect, decode_addr, encode_addr, read_frame, secret_key,
-    write_frame, Error, ALPN_BLOB, ALPN_ROOM, ALPN_SESSION, MAX_FRAME,
+    accept, advertised_addr, bind_client, bind_server, connect, decode_addr, decode_frames,
+    encode_addr, encode_frames, read_frame, secret_key, write_frame, Error, ALPN_BLOB, ALPN_ROOM,
+    ALPN_SESSION, MAX_FRAME,
 };

@@ -21,6 +21,7 @@ fn ap(seed: u8) -> IrohAp {
         SigningKey::from_bytes(&[seed; 32]),
         Some("127.0.0.1:0".parse().unwrap()),
         &[],
+        &[],
         None,
         Some(NOW),
     )
@@ -29,7 +30,7 @@ fn ap(seed: u8) -> IrohAp {
 
 fn client(identity_seed: u8, device_seed: u8) -> Client {
     let device = SigningKey::from_bytes(&[device_seed; 32]);
-    let wire = Arc::new(IrohWire::new(&device, &[]).expect("client endpoint"));
+    let wire = Arc::new(IrohWire::new(&device).expect("client endpoint"));
     Client::with_wire(identity_seed, device_seed, NOW, wire)
 }
 
@@ -41,7 +42,7 @@ fn msg(n: u8) -> Vec<u8> {
 fn iroh_m1_single_chat_three_aps_survives_one_down_and_migration() {
     let ap1 = ap(1);
     let ap2 = ap(2);
-    let ap3 = ap(3);
+    let mut ap3 = ap(3);
     let mut b = client(2, 22);
     for h in [&ap1, &ap2, &ap3] {
         let att = b.attachment(h.ap_id, T0, T1).unwrap();
@@ -142,7 +143,7 @@ fn iroh_m1_each_single_ap_may_be_down() {
             h.attach(&b.attachment(h.ap_id, T0, T1).unwrap()).unwrap();
         }
 
-        let victim = aps.remove(down);
+        let mut victim = aps.remove(down);
         victim.stop();
         assert_eq!(aps.len(), 2);
 
@@ -199,7 +200,7 @@ fn iroh_m1_sender_outage_then_reconnect_no_loss_no_dup() {
 
     // A dead endpoint id that nobody runs: the push cannot connect.
     let dead_id = {
-        let dead = IrohWire::new(&SigningKey::from_bytes(&[99u8; 32]), &[]).unwrap();
+        let dead = IrohWire::new(&SigningKey::from_bytes(&[99u8; 32])).unwrap();
         dead.endpoint_id().to_vec()
     };
 
@@ -216,4 +217,106 @@ fn iroh_m1_sender_outage_then_reconnect_no_loss_no_dup() {
     assert_eq!(b.pull(&eps, to, NOW).unwrap().applied, 1);
     assert_eq!(b.store.len(), 1, "no duplicate on the receiver");
     assert_eq!(a.store.len(), 1, "retry does not append locally");
+}
+
+/// Credentials must carry the published (external) UDP address, and must not
+/// carry any relay URL — reachability is direct.
+#[test]
+fn advertised_address_is_built_from_external() {
+    let external: Vec<std::net::SocketAddr> = vec!["203.0.113.7:7000".parse().unwrap()];
+    let ap = IrohAp::start(
+        SigningKey::from_bytes(&[77u8; 32]),
+        Some("127.0.0.1:0".parse().unwrap()),
+        &external,
+        &[],
+        None,
+        Some(NOW),
+    )
+    .expect("bind quic loopback");
+
+    let addr = ao_transport::decode_addr(&ap.endpoint_bytes()).expect("decode advertised");
+    assert_eq!(addr.relay_urls().count(), 0, "no relay URL in credentials");
+    assert!(
+        addr.ip_addrs().any(|a| a == &external[0]),
+        "external address must be advertised: {:?}",
+        ap.endpoint_bytes()
+    );
+}
+
+/// The HTTP entry (§2.2) must accept exactly the same frames as QUIC.
+#[test]
+fn http_entry_matches_the_quic_path() {
+    use ao_runtime::{spawn_http, HttpWire};
+
+    let ap1 = ap(1);
+    let mut b = Client::with_wire(
+        2,
+        22,
+        NOW,
+        Arc::new(IrohWire::new(&SigningKey::from_bytes(&[22u8; 32])).unwrap()),
+    );
+    ap1.attach(&b.attachment(ap1.ap_id, T0, T1).unwrap())
+        .unwrap();
+    let eps = vec![ap1.endpoint_bytes()];
+    let to = b.member;
+
+    let ap1 = Arc::new(ap1);
+    let addr = spawn_http("127.0.0.1:0".parse().unwrap(), ap1.clone()).unwrap();
+    let url = format!("http://{addr}/ao").into_bytes();
+
+    let mut a = Client::with_wire(1, 11, NOW, Arc::new(HttpWire::new().unwrap()));
+    a.send(std::slice::from_ref(&url), to, 0, msg(1), NOW, NOW)
+        .unwrap();
+    a.send(&[url], to, 1, msg(2), NOW, NOW).unwrap();
+
+    // The access point still answers on QUIC; both paths hit the same core.
+    assert_eq!(b.pull(&eps, to, NOW).unwrap().applied, 2);
+}
+#[test]
+fn routing_wire_sends_urls_over_http_and_ids_over_quic() {
+    use ao_runtime::{spawn_http, RoutingWire};
+
+    let ap1 = ap(1);
+    let mut b = client(2, 22);
+    ap1.attach(&b.attachment(ap1.ap_id, T0, T1).unwrap())
+        .unwrap();
+    let eps = vec![ap1.endpoint_bytes()];
+    let to = b.member;
+
+    let ap1 = Arc::new(ap1);
+    let addr = spawn_http("127.0.0.1:0".parse().unwrap(), ap1.clone()).unwrap();
+    let url = format!("http://{addr}/ao").into_bytes();
+
+    let mut a = Client::with_wire(
+        1,
+        11,
+        NOW,
+        Arc::new(RoutingWire::new(&SigningKey::from_bytes(&[11u8; 32])).unwrap()),
+    );
+    a.send(&eps, to, 0, msg(1), NOW, NOW).unwrap(); // QUIC entry
+    a.send(&[url], to, 1, msg(2), NOW, NOW).unwrap(); // HTTP entry
+    assert_eq!(b.pull(&eps, to, NOW).unwrap().applied, 2);
+}
+
+#[test]
+fn repeated_pushes_reuse_one_connection() {
+    let ap1 = ap(1);
+    let b_wire = Arc::new(IrohWire::new(&SigningKey::from_bytes(&[22u8; 32])).unwrap());
+    let mut b = Client::with_wire(2, 22, NOW, b_wire);
+    ap1.attach(&b.attachment(ap1.ap_id, T0, T1).unwrap())
+        .unwrap();
+    let eps = vec![ap1.endpoint_bytes()];
+    let to = b.member;
+
+    let a_wire = Arc::new(IrohWire::new(&SigningKey::from_bytes(&[11u8; 32])).unwrap());
+    let mut a = Client::with_wire(1, 11, NOW, a_wire.clone());
+    a.send(&eps, to, 0, msg(1), NOW, NOW).unwrap();
+    a.send(&eps, to, 1, msg(2), NOW, NOW).unwrap();
+
+    assert_eq!(
+        a_wire.connect_count(),
+        1,
+        "second push must reuse the connection"
+    );
+    assert_eq!(b.pull(&eps, to, NOW).unwrap().applied, 2);
 }

@@ -122,7 +122,7 @@ pub struct Invite {
     pub inviter_hint: [u8; 8],
     /// Optional organizational attestation (opaque at this layer).
     pub org_attestation: Option<Vec<u8>>,
-    pub relay_hint: Option<String>,
+    pub http_hint: Option<String>,
 }
 
 impl Invite {
@@ -151,8 +151,8 @@ impl Invite {
         if let Some(att) = &self.org_attestation {
             entries.push((8, Value::Bytes(att.clone())));
         }
-        if let Some(relay) = &self.relay_hint {
-            entries.push((9, Value::Text(relay.clone())));
+        if let Some(http) = &self.http_hint {
+            entries.push((9, Value::Text(http.clone())));
         }
         Value::int_map(entries)
     }
@@ -258,13 +258,9 @@ impl Invite {
                     .to_vec(),
             ),
         };
-        let relay_hint = match v.get(9) {
+        let http_hint = match v.get(9) {
             None => None,
-            Some(x) => Some(
-                x.as_text()
-                    .ok_or(Error::BadField("relay_hint"))?
-                    .to_string(),
-            ),
+            Some(x) => Some(x.as_text().ok_or(Error::BadField("http_hint"))?.to_string()),
         };
         Ok(Self {
             version,
@@ -276,7 +272,7 @@ impl Invite {
             recipient_pub,
             inviter_hint,
             org_attestation,
-            relay_hint,
+            http_hint,
         })
         .and_then(|inv: Invite| {
             inv.validate()?;
@@ -308,7 +304,7 @@ mod tests {
             recipient_pub: None,
             inviter_hint: [1, 2, 3, 4, 5, 6, 7, 8],
             org_attestation: None,
-            relay_hint: None,
+            http_hint: None,
         }
     }
 
@@ -336,7 +332,7 @@ mod tests {
         let mut inv = sample();
         inv.recipient_pub = Some([0x99; 32]);
         inv.org_attestation = Some(vec![0x55; 8]);
-        inv.relay_hint = Some("relay.example".into());
+        inv.http_hint = Some("https://ap.example.com".into());
         let link = inv.to_link().unwrap();
         let back = Invite::from_link(&link).unwrap();
         assert_eq!(back, inv);

@@ -366,7 +366,7 @@ fn invite_vectors() {
         recipient_pub: None,
         inviter_hint: [1, 2, 3, 4, 5, 6, 7, 8],
         org_attestation: None,
-        relay_hint: None,
+        http_hint: None,
     };
     let link = inv.to_link().unwrap();
     println!("link = {link}");
