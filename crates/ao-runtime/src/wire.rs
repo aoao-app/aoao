@@ -625,6 +625,262 @@ fn fixed32(v: &Value) -> Result<[u8; 32], cbor::Error> {
         .map_err(|_| cbor::Error::UnsupportedType("32-byte value"))
 }
 
+fn fixed16(v: &Value) -> Result<[u8; 16], cbor::Error> {
+    v.as_bytes()
+        .ok_or(cbor::Error::UnsupportedType("16-byte value"))?
+        .try_into()
+        .map_err(|_| cbor::Error::UnsupportedType("16-byte value"))
+}
+
+fn fixed64(v: &Value) -> Result<[u8; 64], cbor::Error> {
+    v.as_bytes()
+        .ok_or(cbor::Error::UnsupportedType("64-byte signature"))?
+        .try_into()
+        .map_err(|_| cbor::Error::UnsupportedType("64-byte signature"))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP entry possession proof (§2.2)
+
+/// One fresh challenge; the client answers with a PROOF bound to `nonce`.
+pub const CHALLENGE: u64 = 17;
+/// A short-lived AP-signed ticket; the client still signs every request.
+pub const TICKET: u64 = 18;
+/// The client's proof of holding the device key.
+pub const PROOF: u64 = 19;
+
+pub const PROOF_DOMAIN: &str = "ao/http-possession/v1";
+pub const CHALLENGE_TTL: u64 = 30;
+pub const TICKET_TTL: u64 = 300;
+pub const CLOCK_SKEW: u64 = 120;
+
+/// `PROOF.ref_kind` values.
+pub const REF_NONCE: u64 = 0;
+pub const REF_TICKET: u64 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Challenge {
+    pub nonce: [u8; 32],
+    pub expires_at: u64,
+    pub ap_time: u64,
+    pub ap_id: [u8; 32],
+}
+
+impl Challenge {
+    pub fn new(nonce: [u8; 32], now: u64, ap_id: [u8; 32]) -> Self {
+        Self {
+            nonce,
+            expires_at: now + CHALLENGE_TTL,
+            ap_time: now,
+            ap_id,
+        }
+    }
+
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            CHALLENGE,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.nonce.to_vec())),
+                (1, Value::Uint(self.expires_at)),
+                (2, Value::Uint(self.ap_time)),
+                (3, Value::Bytes(self.ap_id.to_vec())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            nonce: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("challenge.nonce"))?,
+            )?,
+            expires_at: v
+                .get(1)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("challenge.expires_at"))?,
+            ap_time: v
+                .get(2)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("challenge.ap_time"))?,
+            ap_id: fixed32(
+                v.get(3)
+                    .ok_or(cbor::Error::UnsupportedType("challenge.ap_id"))?,
+            )?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub ticket_id: [u8; 16],
+    pub device_pub: [u8; 32],
+    pub expires_at: u64,
+    pub ap_id: [u8; 32],
+    pub sig: [u8; 64],
+}
+
+impl Ticket {
+    pub fn unsigned_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.ticket_id.to_vec())),
+            (1, Value::Bytes(self.device_pub.to_vec())),
+            (2, Value::Uint(self.expires_at)),
+            (3, Value::Bytes(self.ap_id.to_vec())),
+        ])
+    }
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.unsigned_value())
+    }
+
+    pub fn sign(&mut self, ap: &ed25519_dalek::SigningKey) -> Result<(), cbor::Error> {
+        use ed25519_dalek::Signer;
+        self.sig = ap.sign(&self.unsigned_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// Signature, AP binding, device binding and expiry.
+    pub fn verify(&self, ap_id: &[u8; 32], device_pub: &[u8; 32], now: u64) -> bool {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        if &self.ap_id != ap_id || &self.device_pub != device_pub || now > self.expires_at {
+            return false;
+        }
+        let Ok(bytes) = self.unsigned_bytes() else {
+            return false;
+        };
+        VerifyingKey::from_bytes(ap_id)
+            .and_then(|k| k.verify_strict(&bytes, &Signature::from_bytes(&self.sig)))
+            .is_ok()
+    }
+
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            TICKET,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.ticket_id.to_vec())),
+                (1, Value::Bytes(self.device_pub.to_vec())),
+                (2, Value::Uint(self.expires_at)),
+                (3, Value::Bytes(self.ap_id.to_vec())),
+                (4, Value::Bytes(self.sig.to_vec())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            ticket_id: fixed16(v.get(0).ok_or(cbor::Error::UnsupportedType("ticket.id"))?)?,
+            device_pub: fixed32(
+                v.get(1)
+                    .ok_or(cbor::Error::UnsupportedType("ticket.device"))?,
+            )?,
+            expires_at: v
+                .get(2)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("ticket.expires_at"))?,
+            ap_id: fixed32(
+                v.get(3)
+                    .ok_or(cbor::Error::UnsupportedType("ticket.ap_id"))?,
+            )?,
+            sig: fixed64(v.get(4).ok_or(cbor::Error::UnsupportedType("ticket.sig"))?)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub ref_kind: u64,
+    pub reference: Vec<u8>,
+    pub timestamp: u64,
+    pub body_hash: [u8; 32],
+    pub sig: [u8; 64],
+}
+
+impl Proof {
+    pub fn unsigned_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Text(PROOF_DOMAIN.to_string())),
+            (1, Value::Uint(self.ref_kind)),
+            (2, Value::Bytes(self.reference.clone())),
+            (3, Value::Uint(self.timestamp)),
+            (4, Value::Bytes(self.body_hash.to_vec())),
+        ])
+    }
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.unsigned_value())
+    }
+
+    pub fn sign(&mut self, device: &ed25519_dalek::SigningKey) -> Result<(), cbor::Error> {
+        use ed25519_dalek::Signer;
+        self.sig = device.sign(&self.unsigned_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// Domain, clock window and signature. `now` is the AP clock.
+    pub fn verify(&self, device_pub: &[u8; 32], now: u64) -> bool {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        if self.ref_kind != REF_NONCE && self.ref_kind != REF_TICKET {
+            return false;
+        }
+        let unsigned = self.unsigned_value();
+        let Some(domain) = unsigned.get(0).and_then(Value::as_text) else {
+            return false;
+        };
+        if domain != PROOF_DOMAIN {
+            return false;
+        }
+        if self.timestamp.abs_diff(now) > CLOCK_SKEW {
+            return false;
+        }
+        let Ok(bytes) = self.unsigned_bytes() else {
+            return false;
+        };
+        VerifyingKey::from_bytes(device_pub)
+            .and_then(|k| k.verify_strict(&bytes, &Signature::from_bytes(&self.sig)))
+            .is_ok()
+    }
+
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PROOF,
+            Value::int_map(vec![
+                (0, Value::Text(PROOF_DOMAIN.to_string())),
+                (1, Value::Uint(self.ref_kind)),
+                (2, Value::Bytes(self.reference.clone())),
+                (3, Value::Uint(self.timestamp)),
+                (4, Value::Bytes(self.body_hash.to_vec())),
+                (5, Value::Bytes(self.sig.to_vec())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            ref_kind: v
+                .get(1)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("proof.ref_kind"))?,
+            reference: v
+                .get(2)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("proof.reference"))?
+                .to_vec(),
+            timestamp: v
+                .get(3)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("proof.timestamp"))?,
+            body_hash: fixed32(
+                v.get(4)
+                    .ok_or(cbor::Error::UnsupportedType("proof.body_hash"))?,
+            )?,
+            sig: fixed64(v.get(5).ok_or(cbor::Error::UnsupportedType("proof.sig"))?)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

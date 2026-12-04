@@ -20,9 +20,20 @@ use ao_storage::{AppendEvent, CleanupStats, Retention, Storage};
 
 use crate::room_store::RoomStore;
 use crate::wire::{
-    self, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Pull, PullAck,
-    PullAckReply, PullReply, Push, PushAck, RoomPull, RoomPush,
+    self, Challenge, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Proof, Pull,
+    PullAck, PullAckReply, PullReply, Push, PushAck, RoomPull, RoomPush, Ticket,
 };
+
+/// How many outstanding HTTP challenges one access point keeps. Each is at
+/// most `CHALLENGE_TTL` old; over the cap new challenges are refused, not
+/// silently dropped.
+pub const HTTP_NONCE_LIMIT: usize = 4096;
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], u8> {
+    let mut out = [0u8; N];
+    getrandom::fill(&mut out).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+    Ok(out)
+}
 
 /// How many inbox events one PULL returns. Large rooms pull in pages.
 pub const PULL_LIMIT: usize = 500;
@@ -46,6 +57,8 @@ pub struct ApCore {
     /// Persistent backend; `None` only in the socket-less test harness.
     storage: Option<Arc<dyn Storage>>,
     retention: Retention,
+    /// Outstanding HTTP challenges (§2.2): nonce → expiry, AP clock.
+    http_nonces: HashMap<[u8; 32], u64>,
 }
 
 impl ApCore {
@@ -64,6 +77,7 @@ impl ApCore {
             own_hint: None,
             storage: None,
             retention: Retention::default(),
+            http_nonces: HashMap::new(),
         };
         if let Some(dir) = &data_dir {
             let store = ao_storage::SqliteStorage::open(&dir.join("ap.db"))
@@ -318,6 +332,76 @@ impl ApCore {
         self.ap_identity
             .as_ref()
             .map(|k| k.verifying_key().to_bytes())
+    }
+
+    /// Issue a one-shot HTTP challenge (§2.2). Nonces are kept until they
+    /// expire; over the cap the access point refuses instead of dropping.
+    pub fn issue_challenge(&mut self) -> Result<Challenge, u8> {
+        let ap_id = self.ap_id().ok_or(ErrorCode::NotAttached.as_u8())?;
+        let now = self.now();
+        self.http_nonces.retain(|_, exp| *exp >= now);
+        if self.http_nonces.len() >= HTTP_NONCE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded.as_u8());
+        }
+        let nonce: [u8; 32] = random_bytes()?;
+        self.http_nonces.insert(nonce, now + wire::CHALLENGE_TTL);
+        Ok(Challenge::new(nonce, now, ap_id))
+    }
+
+    /// Verify a PROOF frame (§2.2). A nonce proof yields a ticket; a ticket
+    /// proof yields none (the client keeps the one it has until expiry).
+    pub fn accept_proof(
+        &mut self,
+        auth: &HelloAuth,
+        proof: &Proof,
+        ticket: Option<&Ticket>,
+        body_hash: &[u8; 32],
+    ) -> Result<Option<Ticket>, u8> {
+        let now = self.now();
+        let ap_id = self.ap_id().ok_or(ErrorCode::NotAttached.as_u8())?;
+        if &proof.body_hash != body_hash || !proof.verify(&auth.writer, now) {
+            return Err(ErrorCode::BadProof.as_u8());
+        }
+        match proof.ref_kind {
+            wire::REF_NONCE => {
+                let nonce: [u8; 32] = proof
+                    .reference
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ErrorCode::BadProof.as_u8())?;
+                let expires = self
+                    .http_nonces
+                    .remove(&nonce)
+                    .ok_or(ErrorCode::BadProof.as_u8())?;
+                if now > expires {
+                    return Err(ErrorCode::BadProof.as_u8());
+                }
+            }
+            wire::REF_TICKET => {
+                let t = ticket.ok_or(ErrorCode::TicketExpired.as_u8())?;
+                if t.ticket_id.as_slice() != proof.reference.as_slice()
+                    || !t.verify(&ap_id, &auth.writer, now)
+                {
+                    return Err(ErrorCode::TicketExpired.as_u8());
+                }
+                return Ok(None);
+            }
+            _ => return Err(ErrorCode::BadProof.as_u8()),
+        }
+        let identity = self
+            .ap_identity
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        let mut t = Ticket {
+            ticket_id: random_bytes()?,
+            device_pub: auth.writer,
+            expires_at: now + wire::TICKET_TTL,
+            ap_id,
+            sig: [0; 64],
+        };
+        t.sign(identity)
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+        Ok(Some(t))
     }
 
     /// A room push (§5 kind 0..19 events, dense per-writer log). The first push
@@ -724,6 +808,33 @@ pub fn verify_hello(now: u64, bytes: &[u8]) -> Result<HelloAuth, u8> {
         writer: cert.device_pub,
         identity: cert.identity_pub,
     })
+}
+
+/// Parse and validate a hello frame without binding it to a transport endpoint.
+///
+/// The QUIC path gets that binding from TLS 1.3 raw public keys; the HTTP path
+/// gets an equivalent binding from a PROOF frame (§2.2). Certificate structure,
+/// signature, scope and time window are checked here.
+pub fn parse_hello(now: u64, bytes: &[u8]) -> Result<(HelloAuth, DeviceCert), u8> {
+    let frame = Frame::decode(bytes).map_err(|_| ao_core::ErrorCode::BadEncoding.as_u8())?;
+    if frame.kind != wire::HELLO {
+        return Err(ao_core::ErrorCode::BadEncoding.as_u8());
+    }
+    let hello = Hello::from_frame(&frame).map_err(|_| ao_core::ErrorCode::BadEncoding.as_u8())?;
+    let cert = DeviceCert::from_bytes(&hello.device_cert)
+        .map_err(|_| ao_core::ErrorCode::BadCert.as_u8())?;
+    if cert.scope != 0
+        || cert.verify_signature().is_err()
+        || now < cert.not_before
+        || now > cert.not_after
+    {
+        return Err(ao_core::ErrorCode::BadCert.as_u8());
+    }
+    let auth = HelloAuth {
+        writer: cert.device_pub,
+        identity: cert.identity_pub,
+    };
+    Ok((auth, cert))
 }
 
 impl ApCore {

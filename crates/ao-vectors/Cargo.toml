@@ -10,4 +10,5 @@ publish.workspace = true
 
 [dependencies]
 ao-core = { path = "../ao-core" }
+ao-runtime = { path = "../ao-runtime" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

@@ -61,6 +61,11 @@ pub enum ErrorCode {
     NoPeer = 0x16,
     NotAttached = 0x17,
     ApBlocked = 0x18,
+    /// HTTP entry proof (§2.2): missing, bad signature, body hash mismatch,
+    /// or clock skew outside the window.
+    BadProof = 0x19,
+    /// HTTP entry ticket (§2.2): expired or invalid; re-challenge.
+    TicketExpired = 0x1a,
 }
 
 impl ErrorCode {

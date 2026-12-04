@@ -118,10 +118,12 @@ dependencies = [
  "ao-storage",
  "ao-transport",
  "ed25519-dalek 2.2.0",
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
  "iroh",
+ "sha2 0.10.9",
  "tokio",
 ]
 
@@ -146,6 +148,7 @@ name = "ao-vectors"
 version = "0.0.0"
 dependencies = [
  "ao-core",
+ "ao-runtime",
  "ed25519-dalek 2.2.0",
 ]
 

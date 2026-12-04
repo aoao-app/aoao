@@ -13,6 +13,8 @@ ao-core = { path = "../ao-core" }
 ao-storage = { path = "../ao-storage" }
 ao-transport = { path = "../ao-transport" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+getrandom = "0.4"
+sha2 = "0.10"
 iroh = "1.6"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "net"] }
 hyper = { version = "1", features = ["server", "http1", "http2", "client"] }

@@ -91,6 +91,38 @@
   QUIC 承载上有一个地址观测请求：对端回以它在该连接上看到的源地址（UDP 映射），
   只用于打洞，不参与身份验证。HTTP 承载是 TCP，无法观测 UDP 映射，不提供该请求。
 
+### 2.2.1 HTTP 持有证明
+
+  HTTP 承载没有 TLS 层的设备身份，因此 MUST 使用持有证明；否则设备证书只是一枚
+  可复制的 bearer 凭证，任何拿到其字节的人都能以该设备身份发帧。
+
+  三种帧（§2.4 普通帧，不进日志）：
+
+    CHALLENGE(17)   nonce（32 字节）、expires_at、ap_time、ap_id；一次性，默认 30 秒
+    TICKET(18)      ticket_id（16 字节）、device_pub、expires_at、ap_id、AP 签名；默认 300 秒
+    PROOF(19)       domain、ref_kind（0=nonce，1=ticket）、ref、timestamp、body_hash、设备签名
+
+  domain 固定为 "ao/http-possession/v1"。签名覆盖 PROOF 的 canonical(0..4)。
+
+  首次（两个往返）：
+
+    POST [HELLO]                        → CHALLENGE
+    POST [HELLO][PROOF(nonce)][业务帧]   → TICKET + 业务回复
+
+  后续（一个往返）：
+
+    POST [HELLO][PROOF(ticket)][TICKET][业务帧] → 业务回复
+
+  body_hash 为 PROOF 之后所有帧的原始编码字节（§2.4 的 u32 长度前缀拼接）的 SHA-256，
+  包含 TICKET 与业务帧；篡改任一帧即失败。
+
+  校验顺序：证书结构、签名与时间窗（§3.2，不含 endpoint 绑定）→ PROOF 的域、引用、
+  时间戳（与 AP 时钟偏差不超过 ±120 秒）、body_hash 与签名 → 业务帧。
+  任一失败 MUST 拒绝，不降级为警告。票据过期或无效返回 0x1A，客户端重新挑战。
+  票据不是 bearer：每次请求仍需 PROOF，代理看到票据也无法冒用。
+
+  QUIC 承载不使用本机制；收到 PROOF 按未知帧处理（0x13）。
+
 ### 2.3 应用协议（ALPN）
 
   本协议占用三个 ALPN：
@@ -136,6 +168,9 @@
     3. device_pub 与握手的 endpoint id 一致
 
   任一失败即拒绝连接，不降级为"仅警告"。
+
+  HTTP 承载没有 endpoint id：第 3 条由 §2.2.1 的 PROOF 替代，PROOF 的签名公钥必须等于
+  device_pub。QUIC 承载不变。
 
 ### 3.3 轮换
 
@@ -1059,6 +1094,8 @@
   0x16  NO_PEER             与目标接入点无建交关系
   0x17  NOT_ATTACHED        收件人未在该接入点登记
   0x18  AP_BLOCKED          来源被该接入点拉黑
+  0x19  BAD_PROOF           HTTP 持有证明缺失/签名无效/body 哈希不符/时钟偏差超限
+  0x1A  TICKET_EXPIRED      HTTP 票据过期或无效；客户端应重新挑战
 
   0x15–0x18 是投递结果码。承载方式（是否使用独立的 ap_reject 消息）
   尚未定。在此之前只能附着于连接级错误或应用层事件。

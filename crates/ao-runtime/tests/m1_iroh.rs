@@ -264,10 +264,18 @@ fn http_entry_matches_the_quic_path() {
     let addr = spawn_http("127.0.0.1:0".parse().unwrap(), ap1.clone()).unwrap();
     let url = format!("http://{addr}/ao").into_bytes();
 
-    let mut a = Client::with_wire(1, 11, NOW, Arc::new(HttpWire::new().unwrap()));
-    a.send(std::slice::from_ref(&url), to, 0, msg(1), NOW, NOW)
+    let mut a = Client::with_wire(
+        1,
+        11,
+        NOW,
+        Arc::new(HttpWire::new(&SigningKey::from_bytes(&[11u8; 32])).unwrap()),
+    );
+    let r1 = a
+        .send(std::slice::from_ref(&url), to, 0, msg(1), NOW, NOW)
         .unwrap();
-    a.send(&[url], to, 1, msg(2), NOW, NOW).unwrap();
+    assert_eq!(r1.accepted, 1, "{:?}", r1.errors);
+    let r2 = a.send(&[url], to, 1, msg(2), NOW, NOW).unwrap();
+    assert_eq!(r2.accepted, 1, "{:?}", r2.errors);
 
     // The access point still answers on QUIC; both paths hit the same core.
     assert_eq!(b.pull(&eps, to, NOW).unwrap().applied, 2);

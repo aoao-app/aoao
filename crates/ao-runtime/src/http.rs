@@ -9,21 +9,27 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ao_core::identity::DeviceCert;
+use ao_core::ErrorCode;
 use ao_transport::{decode_frames, encode_frames, MAX_FRAME};
+use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use sha2::{Digest, Sha256};
 
 use crate::iroh::IrohAp;
 use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
     parse_room_ack, RoomAck, Wire,
 };
-use crate::wire::{Frame, PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use crate::wire::{
+    Challenge, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomPull, RoomPush, Ticket, CHALLENGE,
+    REF_NONCE, REF_TICKET, TICKET,
+};
 
 /// Start the HTTP entry and return the address it bound (port 0 gets a real
 /// port back). Same `handle_request` path as the QUIC server.
@@ -104,13 +110,21 @@ type HttpClient = hyper_util::client::legacy::Client<
 pub struct HttpWire {
     rt: tokio::runtime::Runtime,
     client: HttpClient,
+    device: SigningKey,
+    ticket: Mutex<Option<Ticket>>,
+    /// AP clock minus local clock, seconds; learned from `CHALLENGE.ap_time`.
+    skew: Mutex<i64>,
 }
 
 impl HttpWire {
-    pub fn new() -> io::Result<Self> {
+    /// `device` is the key whose public half the certificate names.
+    pub fn new(device: &SigningKey) -> io::Result<Self> {
         Ok(Self {
             rt: tokio::runtime::Runtime::new()?,
             client: hyper_util::client::legacy::Client::builder(TokioExecutor::new()).build_http(),
+            device: device.clone(),
+            ticket: Mutex::new(None),
+            skew: Mutex::new(0),
         })
     }
 
@@ -135,15 +149,143 @@ impl HttpWire {
         })
     }
 
+    fn local_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn ap_now(&self) -> u64 {
+        let skew = *self.skew.lock().unwrap_or_else(|e| e.into_inner());
+        (Self::local_now() + skew).max(0) as u64
+    }
+
+    fn valid_ticket(&self) -> Option<Ticket> {
+        let t = self
+            .ticket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        (self.ap_now() < t.expires_at).then_some(t)
+    }
+
+    /// One HELLO-only POST earns a challenge (§2.2).
+    fn request_challenge(&self, endpoint: &[u8], cert: &DeviceCert) -> io::Result<Challenge> {
+        let reply = self.post(endpoint, vec![hello_bytes(cert)?])?;
+        let first = reply
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty challenge reply"))?;
+        let frame = Frame::decode(first)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame"))?;
+        if frame.kind != CHALLENGE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "access point did not challenge",
+            ));
+        }
+        let challenge = Challenge::from_frame(&frame)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "challenge"))?;
+        *self.skew.lock().unwrap_or_else(|e| e.into_inner()) =
+            challenge.ap_time as i64 - Self::local_now();
+        Ok(challenge)
+    }
+
+    fn post_with_proof(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: &[u8],
+        ref_kind: u64,
+        reference: Vec<u8>,
+        ticket: Option<&Ticket>,
+    ) -> io::Result<Frame> {
+        let mut after: Vec<Vec<u8>> = Vec::new();
+        if let Some(t) = ticket {
+            let bytes = t
+                .to_frame()
+                .and_then(|f| f.encode())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ticket"))?;
+            after.push(bytes);
+        }
+        after.push(request.to_vec());
+        let body_hash: [u8; 32] = Sha256::digest(encode_frames(&after)).into();
+
+        let mut proof = Proof {
+            ref_kind,
+            reference,
+            timestamp: self.ap_now(),
+            body_hash,
+            sig: [0; 64],
+        };
+        proof
+            .sign(&self.device)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "proof"))?;
+        let proof = proof
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "proof"))?;
+
+        let mut frames = vec![hello_bytes(cert)?, proof];
+        frames.extend(after);
+        let mut reply = self.post(endpoint, frames)?;
+
+        // A ticket is the first reply frame; keep it and answer with the rest.
+        if let Some(first) = reply.first() {
+            if let Ok(frame) = Frame::decode(first) {
+                if frame.kind == TICKET {
+                    if let Ok(t) = Ticket::from_frame(&frame) {
+                        *self.ticket.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+                    }
+                    reply.remove(0);
+                }
+            }
+        }
+
+        let first = reply
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty reply"))?;
+        let frame = Frame::decode(&first)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        if frame.kind == crate::wire::ERROR {
+            if let Ok(err) = crate::wire::ErrorReply::from_frame(&frame) {
+                if err.code == ErrorCode::TicketExpired.as_u8() as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "ticket expired",
+                    ));
+                }
+            }
+        }
+        Ok(frame)
+    }
+
     fn exchange(&self, endpoint: &[u8], cert: &DeviceCert, request: &Frame) -> io::Result<Frame> {
         let request = request
             .encode()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame"))?;
-        let reply = self.post(endpoint, vec![hello_bytes(cert)?, request])?;
-        let first = reply
-            .first()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty reply"))?;
-        Frame::decode(first).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))
+
+        if let Some(t) = self.valid_ticket() {
+            let reference = t.ticket_id.to_vec();
+            match self.post_with_proof(endpoint, cert, &request, REF_TICKET, reference, Some(&t)) {
+                Ok(reply) => return Ok(reply),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    *self.ticket.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let challenge = self.request_challenge(endpoint, cert)?;
+        self.post_with_proof(
+            endpoint,
+            cert,
+            &request,
+            REF_NONCE,
+            challenge.nonce.to_vec(),
+            None,
+        )
     }
 }
 
@@ -222,7 +364,7 @@ impl RoutingWire {
     pub fn new(secret: &ed25519_dalek::SigningKey) -> io::Result<Self> {
         Ok(Self {
             iroh: crate::iroh::IrohWire::new(secret)?,
-            http: HttpWire::new()?,
+            http: HttpWire::new(secret)?,
         })
     }
 

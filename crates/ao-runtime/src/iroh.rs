@@ -23,6 +23,7 @@ use ao_core::ErrorCode;
 use ed25519_dalek::SigningKey;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
+use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
@@ -31,7 +32,17 @@ use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
     parse_room_ack, RoomAck, Wire,
 };
-use crate::wire::{Frame, PeerEnvelope, PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use crate::wire::{
+    self, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push, RoomPull, RoomPush, Ticket,
+};
+
+/// Length-prefix one encoded frame for an HTTP response body.
+fn framed(payload: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
 
 /// A running access point on iroh.
 pub struct IrohAp {
@@ -250,27 +261,81 @@ impl IrohAp {
             .add_peer(ap_id);
     }
 
-    /// Serve one HTTP-entry body (§2.2): a hello frame followed by request
-    /// frames. The body is the same §2.4 frame sequence a QUIC stream carries.
+    /// Serve one HTTP-entry body (§2.2): a hello frame, a proof frame, then
+    /// request frames. A body without a proof only earns a challenge.
     pub fn handle_frames(&self, body: &[u8]) -> Vec<u8> {
         let frames = match ao_transport::decode_frames(body, ao_transport::MAX_FRAME) {
             Ok(f) => f,
             Err(_) => {
-                return ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None)
-                    .unwrap_or_default()
+                return framed(
+                    ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None).unwrap_or_default(),
+                )
             }
         };
         let Some(first) = frames.first() else {
-            return ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None).unwrap_or_default();
+            return framed(
+                ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None).unwrap_or_default(),
+            );
         };
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let now = core.now();
-        let auth = match ap_core::verify_hello(now, first) {
-            Ok(a) => a,
-            Err(code) => return ap_core::error_frame(code, None).unwrap_or_default(),
+        let (auth, _cert) = match ap_core::parse_hello(now, first) {
+            Ok(x) => x,
+            Err(code) => return framed(ap_core::error_frame(code, None).unwrap_or_default()),
         };
+
+        // No proof: hand out a challenge and do not touch business frames.
+        let proof_idx = frames
+            .iter()
+            .position(|raw| Frame::decode(raw).is_ok_and(|f| f.kind == wire::PROOF));
+        let Some(idx) = proof_idx else {
+            return match core.issue_challenge() {
+                Ok(c) => framed(c.to_frame().and_then(|f| f.encode()).unwrap_or_default()),
+                Err(code) => framed(ap_core::error_frame(code, None).unwrap_or_default()),
+            };
+        };
+        if idx != 1 {
+            return framed(
+                ap_core::error_frame(ErrorCode::BadEncoding.as_u8(), None).unwrap_or_default(),
+            );
+        }
+
+        let proof = match Frame::decode(&frames[idx]).and_then(|f| Proof::from_frame(&f)) {
+            Ok(p) => p,
+            Err(_) => {
+                return framed(
+                    ap_core::error_frame(ErrorCode::BadProof.as_u8(), None).unwrap_or_default(),
+                )
+            }
+        };
+        let after = &frames[idx + 1..];
+        let body_hash: [u8; 32] = Sha256::digest(ao_transport::encode_frames(after)).into();
+
+        // A ticket, when present, is the first frame after the proof.
+        let mut business = after;
+        let mut ticket = None;
+        if let Some(raw) = after.first() {
+            if let Ok(f) = Frame::decode(raw) {
+                if f.kind == wire::TICKET {
+                    ticket = Ticket::from_frame(&f).ok();
+                    business = &after[1..];
+                }
+            }
+        }
+
+        let issued = match core.accept_proof(&auth, &proof, ticket.as_ref(), &body_hash) {
+            Ok(t) => t,
+            Err(code) => return framed(ap_core::error_frame(code, None).unwrap_or_default()),
+        };
+
         let mut out = Vec::new();
-        for request in &frames[1..] {
+        if let Some(t) = issued {
+            if let Ok(bytes) = t.to_frame().and_then(|f| f.encode()) {
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(&bytes);
+            }
+        }
+        for request in business {
             let (payload, close) = match core.handle_request(&auth, request) {
                 RequestReply::Frame(b) => (b, false),
                 RequestReply::Error(code) => match ap_core::error_frame(code, None) {

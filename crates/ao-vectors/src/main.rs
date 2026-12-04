@@ -39,6 +39,7 @@ fn main() {
     media_vectors();
     home_vectors();
     rotation_vectors();
+    http_possession_vectors();
     constants();
 }
 
@@ -1068,6 +1069,55 @@ fn rotation_vectors() {
     println!(
         "phase_after_timeout = {}",
         phase_str(r2.tick(ao_core::rotation::JOINT_TIMEOUT_SECS))
+    );
+    println!();
+}
+
+fn http_possession_vectors() {
+    use ao_runtime::wire::{Challenge, Proof, Ticket, REF_NONCE};
+
+    let ap = SigningKey::from_bytes(&[0x11; 32]);
+    let device = SigningKey::from_bytes(&[0x22; 32]);
+    let ap_id = ap.verifying_key().to_bytes();
+    let device_pub = device.verifying_key().to_bytes();
+    let now = 1_767_225_600u64;
+
+    println!("[http_possession]");
+    let challenge = Challenge::new([0x33; 32], now, ap_id);
+    println!(
+        "challenge = {}",
+        hex(&challenge.to_frame().unwrap().encode().unwrap())
+    );
+
+    let mut proof = Proof {
+        ref_kind: REF_NONCE,
+        reference: vec![0x33; 32],
+        timestamp: now,
+        body_hash: [0x44; 32],
+        sig: [0; 64],
+    };
+    proof.sign(&device).unwrap();
+    println!(
+        "proof = {}",
+        hex(&proof.to_frame().unwrap().encode().unwrap())
+    );
+    println!("proof_verifies = {}", proof.verify(&device_pub, now));
+
+    let mut ticket = Ticket {
+        ticket_id: [0x55; 16],
+        device_pub,
+        expires_at: now + 300,
+        ap_id,
+        sig: [0; 64],
+    };
+    ticket.sign(&ap).unwrap();
+    println!(
+        "ticket = {}",
+        hex(&ticket.to_frame().unwrap().encode().unwrap())
+    );
+    println!(
+        "ticket_verifies = {}",
+        ticket.verify(&ap_id, &device_pub, now)
     );
     println!();
 }
