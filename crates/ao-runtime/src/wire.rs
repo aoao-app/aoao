@@ -32,6 +32,10 @@ pub const AP_UNPEER: u64 = 12;
 /// source address it sees on this QUIC connection.
 pub const OBSERVE: u64 = 13;
 pub const OBSERVE_REPLY: u64 = 14;
+/// Confirms inbox deliveries up to the caller's cursors. Body: [`PullAck`];
+/// reply body: [`PullAckReply`].
+pub const PULL_ACK: u64 = 15;
+pub const PULL_ACK_REPLY: u64 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -298,6 +302,61 @@ impl PullReply {
                         .ok_or(cbor::Error::UnsupportedType("event entry"))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullAck {
+    /// Identity whose deliveries are being confirmed. Must match the
+    /// authenticated identity; an access point refuses forged confirmations.
+    pub recipient: [u8; 32],
+    /// `(writer, next seq)` the receiver has processed. Every delivery with
+    /// that writer and a lower seq is marked delivered.
+    pub cursors: Vec<([u8; 32], u64)>,
+}
+
+impl PullAck {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PULL_ACK,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.recipient.to_vec())),
+                (1, cursors_value(&self.cursors)),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            recipient: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("recipient"))?)?,
+            cursors: cursors_from(v.get(1))?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullAckReply {
+    /// Delivery rows marked delivered by this confirmation.
+    pub acked: u64,
+}
+
+impl PullAckReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PULL_ACK_REPLY,
+            Value::int_map(vec![(0, Value::Uint(self.acked))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            acked: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("acked"))?,
         })
     }
 }
@@ -618,6 +677,36 @@ mod tests {
         };
         let f = r.to_frame().unwrap();
         assert_eq!(PullReply::from_frame(&f).unwrap(), r);
+    }
+
+    #[test]
+    fn pull_ack_frames_roundtrip_and_are_stable() {
+        let ack = PullAck {
+            recipient: [9; 32],
+            cursors: vec![([1; 32], 5)],
+        };
+        let frame = ack.to_frame().unwrap();
+        assert_eq!(frame.kind, PULL_ACK);
+        assert_eq!(PullAck::from_frame(&frame).unwrap(), ack);
+        assert_eq!(
+            hex(&frame.encode().unwrap()),
+            "a2000f01584aa200582009090909090909090909090909090909090909090909090909090909090909090181825820010101010101010101010101010101010101010101010101010101010101010105",
+            "PULL_ACK frame bytes are a wire-format vector; a change breaks peers"
+        );
+
+        let reply = PullAckReply { acked: 3 };
+        let frame = reply.to_frame().unwrap();
+        assert_eq!(frame.kind, PULL_ACK_REPLY);
+        assert_eq!(PullAckReply::from_frame(&frame).unwrap(), reply);
+        assert_eq!(
+            hex(&frame.encode().unwrap()),
+            "a200100143a10003",
+            "PULL_ACK_REPLY frame bytes are a wire-format vector"
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]

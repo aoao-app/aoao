@@ -13,7 +13,7 @@ use ao_core::home::AttachmentError;
 use ao_core::identity::DeviceCert;
 use ed25519_dalek::SigningKey;
 
-use crate::ap_core::{error_frame, ApCore, HelloAuth, RequestReply};
+use crate::ap_core::{error_frame, spawn_cleanup, ApCore, HelloAuth, RequestReply};
 use crate::net::{read_frame, write_frame};
 use crate::wire::{self, Frame, Hello};
 
@@ -105,8 +105,8 @@ pub fn start_ap(identity: SigningKey, now: u64) -> io::Result<ApHandle> {
     start_ap_with(identity, None, None, Some(now))
 }
 
-/// Start an access point: `bind` defaults to loopback:0, `data_dir` enables
-/// the append-only journal, `now_override` pins the clock.
+/// Start an access point: `bind` defaults to loopback:0, `data_dir` selects the
+/// on-disk database, `now_override` pins the clock.
 pub fn start_ap_with(
     identity: SigningKey,
     bind: Option<SocketAddr>,
@@ -118,7 +118,10 @@ pub fn start_ap_with(
     let addr = listener.local_addr()?;
     let ap_id = identity.verifying_key().to_bytes();
 
-    let core = Arc::new(Mutex::new(ApCore::open(now_override, data_dir)?));
+    let core = Arc::new(Mutex::new(ApCore::open(now_override, data_dir.clone())?));
+    if data_dir.is_some() && now_override.is_none() {
+        spawn_cleanup(&core);
+    }
     let stop = Arc::new(AtomicBool::new(false));
 
     let c2 = Arc::clone(&core);

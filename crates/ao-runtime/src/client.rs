@@ -18,7 +18,7 @@ use ao_core::session::ContactCard;
 use ed25519_dalek::SigningKey;
 
 use crate::transport::Wire;
-use crate::wire::{PeerQuery, Pull, Push, RoomPull, RoomPush};
+use crate::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
 
 pub use crate::transport::endpoint_bytes;
 
@@ -336,6 +336,33 @@ impl Client {
             }
         }
         Ok(report)
+    }
+
+    /// Confirm what `pull` applied. The cursors are the local heads, so an
+    /// access point marks exactly the deliveries the client already holds.
+    pub fn pull_ack(
+        &mut self,
+        endpoints: &[Vec<u8>],
+        to: [u8; 32],
+        now: u64,
+    ) -> Result<u64, Error> {
+        let cert = self.device_cert(now)?;
+        let cursors: Vec<([u8; 32], u64)> = self
+            .store
+            .writers()
+            .map(|w| (*w, self.store.head(w)))
+            .collect();
+        let ack = PullAck {
+            recipient: to,
+            cursors,
+        };
+        let mut acked = 0u64;
+        for ep in endpoints {
+            if let Ok(n) = self.wire.pull_ack(ep, &cert, &ack) {
+                acked += n;
+            }
+        }
+        Ok(acked)
     }
 
     /// Register a room on every access point of its ap_set by pushing the

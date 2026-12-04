@@ -112,6 +112,8 @@ pub enum AttachmentError {
     BadCredential,
     /// Attachment names a different access point.
     WrongAp,
+    /// The storage backend refused the write.
+    Internal(String),
 }
 
 impl std::fmt::Display for AttachmentError {
@@ -119,6 +121,7 @@ impl std::fmt::Display for AttachmentError {
         match self {
             AttachmentError::BadCredential => write!(f, "invalid or expired attachment"),
             AttachmentError::WrongAp => write!(f, "attachment is for a different access point"),
+            AttachmentError::Internal(e) => write!(f, "storage: {e}"),
         }
     }
 }

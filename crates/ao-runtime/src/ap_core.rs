@@ -1,9 +1,10 @@
 //! Transport-independent access point core: attachment gate, inbox rules,
-//! push/pull frame handling, journal. Both the TCP harness and the iroh server
+//! push/pull frame handling, storage. Both the TCP harness and the iroh server
 //! call into this; no socket types here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use ao_core::{
     credentials::{Attachment, Redirect},
@@ -15,65 +16,22 @@ use ao_core::{
     treaty::Treaty,
     ErrorCode,
 };
+use ao_storage::{AppendEvent, CleanupStats, Retention, Storage};
 
-use crate::persistence::{self, Journal};
 use crate::room_store::RoomStore;
 use crate::wire::{
-    self, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Pull, PullReply, Push,
-    PushAck, RoomPull, RoomPush,
+    self, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Pull, PullAck,
+    PullAckReply, PullReply, Push, PushAck, RoomPull, RoomPush,
 };
 
-#[derive(Default)]
-struct Inbox {
-    next: HashMap<[u8; 32], u64>,
-    ids: HashSet<[u8; 32]>,
-    events: Vec<([u8; 32], u64, Vec<u8>)>,
-}
-
-impl Inbox {
-    fn add(&mut self, writer: [u8; 32], seq: u64, id: [u8; 32], raw: Vec<u8>) -> Result<(), u8> {
-        // A fresh access point has no baseline for this writer: whatever seq
-        // arrives first defines it. Gap checking is relative to local state.
-        let Some(next) = self.next.get(&writer).copied() else {
-            self.ids.insert(id);
-            self.next.insert(writer, seq + 1);
-            self.events.push((writer, seq, raw));
-            return Ok(());
-        };
-        if seq > next {
-            return Err(ao_core::ErrorCode::SeqGap.as_u8());
-        }
-        if seq < next {
-            if self.ids.contains(&id) {
-                return Ok(());
-            }
-            return Err(ao_core::ErrorCode::SeqFork.as_u8());
-        }
-        self.ids.insert(id);
-        self.next.insert(writer, seq + 1);
-        self.events.push((writer, seq, raw));
-        Ok(())
-    }
-
-    fn since(&self, cursors: &[([u8; 32], u64)]) -> Vec<Vec<u8>> {
-        let map: HashMap<[u8; 32], u64> = cursors.iter().copied().collect();
-        let mut picked: Vec<([u8; 32], u64, Vec<u8>)> = self
-            .events
-            .iter()
-            .filter(|(w, s, _)| *s >= map.get(w).copied().unwrap_or(0))
-            .cloned()
-            .collect();
-        picked.sort_by_key(|(w, s, _)| (*w, *s));
-        picked.into_iter().map(|(_, _, raw)| raw).collect()
-    }
-}
+/// How many inbox events one PULL returns. Large rooms pull in pages.
+pub const PULL_LIMIT: usize = 500;
 
 pub struct ApCore {
     now_override: Option<u64>,
     attachments: AttachmentTable,
     redirects: RedirectBook,
-    inboxes: HashMap<[u8; 32], Inbox>,
-    rooms: HashMap<[u8; 32], crate::room_store::RoomStore>,
+    rooms: HashMap<[u8; 32], RoomStore>,
     /// Access points this one has an `ap_peer` relationship with (§10.5),
     /// plus the endpoint hint they handed out (None when only the id is known).
     peers: HashMap<[u8; 32], Option<EndpointHint>>,
@@ -85,9 +43,9 @@ pub struct ApCore {
     ap_cert: Option<DeviceCert>,
     /// The hint this access point hands out in `ap_peer` (§10.5).
     own_hint: Option<EndpointHint>,
-    /// Open-invite use counts by nonce (in memory; resets on restart).
-    invite_uses: HashMap<[u8; 32], u64>,
-    journal: Option<Journal>,
+    /// Persistent backend; `None` only in the socket-less test harness.
+    storage: Option<Arc<dyn Storage>>,
+    retention: Retention,
 }
 
 impl ApCore {
@@ -96,7 +54,6 @@ impl ApCore {
             now_override,
             attachments: AttachmentTable::new(),
             redirects: RedirectBook::new(),
-            inboxes: HashMap::new(),
             rooms: HashMap::new(),
             peers: HashMap::new(),
             peer_window: 0,
@@ -105,36 +62,79 @@ impl ApCore {
             ap_device: None,
             ap_cert: None,
             own_hint: None,
-            invite_uses: HashMap::new(),
-            journal: None,
+            storage: None,
+            retention: Retention::default(),
         };
         if let Some(dir) = &data_dir {
-            let r = persistence::replay(dir)?;
-            for (recipient, raw) in r.events {
-                if let Ok(d) = event::decode_and_verify(&raw) {
-                    let inbox = core.inboxes.entry(recipient).or_default();
-                    let _ = inbox.add(d.event.writer, d.event.seq, d.id, raw);
+            let store = ao_storage::SqliteStorage::open(&dir.join("ap.db"))
+                .map_err(std::io::Error::other)?;
+            core.storage = Some(Arc::new(store));
+            core.load()?;
+        } else {
+            // Socket harness without a data dir: same code path, ephemeral db.
+            let store = ao_storage::SqliteStorage::open_memory().map_err(std::io::Error::other)?;
+            core.storage = Some(Arc::new(store));
+        }
+        Ok(core)
+    }
+
+    /// Rebuild in-memory indexes from the storage backend.
+    fn load(&mut self) -> std::io::Result<()> {
+        let Some(store) = self.storage.clone() else {
+            return Ok(());
+        };
+        for raw in store.load_attachments().map_err(std::io::Error::other)? {
+            if let Ok(a) = Attachment::from_bytes(&raw) {
+                self.attachments.insert_unchecked(&a);
+            }
+        }
+        for raw in store.load_redirects().map_err(std::io::Error::other)? {
+            if let Ok(r) = Redirect::from_bytes(&raw) {
+                self.redirects.insert_unchecked(&r);
+            }
+        }
+        for peer in store.load_peers().map_err(std::io::Error::other)? {
+            let hint = peer
+                .hint
+                .as_deref()
+                .and_then(|h| EndpointHint::from_bytes(h).ok());
+            self.peers.insert(peer.ap_id, hint);
+        }
+        if let Some(raw) = store.meta("own_hint").map_err(std::io::Error::other)? {
+            self.own_hint = EndpointHint::from_bytes(&raw).ok();
+        }
+        for (room_id, archived, raw) in store.load_treaties().map_err(std::io::Error::other)? {
+            if let Ok(treaty) = Treaty::from_bytes(&raw) {
+                let mut room = RoomStore::new(treaty);
+                if let Some(mode) = archived {
+                    room.set_archived(mode);
                 }
-            }
-            for a in &r.attachments {
-                core.attachments.insert_unchecked(a);
-            }
-            for red in &r.redirects {
-                core.redirects.insert_unchecked(red);
-            }
-            for (room_id, bytes) in &r.treaties {
-                if let Ok(treaty) = Treaty::from_bytes(bytes) {
-                    core.rooms.insert(*room_id, RoomStore::new(treaty));
+                if let Some((size, root)) = store
+                    .room_checkpoint(&room_id)
+                    .map_err(std::io::Error::other)?
+                {
+                    room.set_checkpoint(size, root);
                 }
+                self.rooms.insert(room_id, room);
             }
-            for (room_id, raw) in &r.room_events {
-                if let Some(room) = core.rooms.get_mut(room_id) {
+        }
+        let room_ids: Vec<[u8; 32]> = self.rooms.keys().copied().collect();
+        for room_id in room_ids {
+            let events = store
+                .load_room_events(&room_id)
+                .map_err(std::io::Error::other)?;
+            if let Some(room) = self.rooms.get_mut(&room_id) {
+                for raw in &events {
                     room.replay_event(raw);
                 }
             }
-            core.journal = Some(Journal::open(dir)?);
         }
-        Ok(core)
+        Ok(())
+    }
+
+    /// The storage backend, when this instance was opened with a data dir.
+    pub fn storage(&self) -> Option<&Arc<dyn Storage>> {
+        self.storage.as_ref()
     }
 
     pub fn now(&self) -> u64 {
@@ -170,12 +170,22 @@ impl ApCore {
     }
 
     pub fn add_peer(&mut self, ap_id: [u8; 32]) {
+        let now = self.now();
         self.peers.insert(ap_id, None);
+        if let Some(store) = &self.storage {
+            let _ = store.put_peer(&ap_id, None, now, now);
+        }
     }
 
     /// Record a peer together with the address hint it handed out.
     pub fn add_peer_hint(&mut self, hint: EndpointHint) {
-        self.peers.insert(hint.id, Some(hint));
+        let now = self.now();
+        let ap_id = hint.id;
+        let bytes = hint.to_bytes().ok();
+        self.peers.insert(ap_id, Some(hint));
+        if let Some(store) = &self.storage {
+            let _ = store.put_peer(&ap_id, bytes.as_deref(), now, now);
+        }
     }
 
     /// The address hint for a peer, if one was handed out (§10.5).
@@ -185,6 +195,9 @@ impl ApCore {
 
     pub fn remove_peer(&mut self, ap_id: &[u8; 32]) {
         self.peers.remove(ap_id);
+        if let Some(store) = &self.storage {
+            let _ = store.delete_peer(ap_id);
+        }
     }
 
     pub fn is_peer(&self, ap_id: &[u8; 32]) -> bool {
@@ -192,8 +205,16 @@ impl ApCore {
     }
 
     /// Install the hint this access point hands out in `ap_peer` (§10.5).
-    pub fn set_own_hint(&mut self, hint: EndpointHint) {
+    /// Persisted so a restart does not lose it before the endpoint is rebound.
+    pub fn set_own_hint(&mut self, hint: EndpointHint) -> Result<(), String> {
+        if let Some(store) = &self.storage {
+            let bytes = hint.to_bytes().map_err(|e| format!("{e:?}"))?;
+            store
+                .set_meta("own_hint", &bytes)
+                .map_err(|e| e.to_string())?;
+        }
         self.own_hint = Some(hint);
+        Ok(())
     }
 
     pub fn own_hint(&self) -> Option<&EndpointHint> {
@@ -237,12 +258,15 @@ impl ApCore {
         if !invite.is_open() && invite.invitee_ap != auth.identity {
             return Err(ErrorCode::BadSignature.as_u8());
         }
-        let used = self.invite_uses.entry(invite.nonce).or_insert(0);
-        if invite.max_uses != 0 && *used >= invite.max_uses {
-            return Err(ErrorCode::QuotaExceeded.as_u8());
+        if let Some(store) = &self.storage {
+            store
+                .consume_invite(&invite.nonce, invite.max_uses, invite.expires_at, now)
+                .map_err(|e| match e {
+                    ao_storage::Error::Quota => ErrorCode::QuotaExceeded.as_u8(),
+                    _ => ErrorCode::NotAttached.as_u8(),
+                })?;
         }
-        *used += 1;
-        self.peers.insert(auth.identity, None);
+        self.add_peer(auth.identity);
         self.own_ap_peer()
     }
 
@@ -299,6 +323,7 @@ impl ApCore {
     /// A room push (§5 kind 0..19 events, dense per-writer log). The first push
     /// of a room carries the treaty so the access point can join it.
     pub fn room_push(&mut self, auth: &HelloAuth, push: &RoomPush) -> Result<Vec<u8>, u8> {
+        let now = self.now();
         if let Some(bytes) = &push.treaty {
             let treaty = Treaty::from_bytes(bytes).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
             if treaty.room_id != push.room_id {
@@ -324,12 +349,9 @@ impl ApCore {
                     }
                 }
             }
-            if let Some(j) = self.journal.as_mut() {
-                let _ = j.append_treaty(&push.room_id, bytes);
-            }
+            self.persist_treaty(&push.room_id, bytes, now)?;
         }
 
-        let now = self.now();
         let room = self
             .rooms
             .get_mut(&push.room_id)
@@ -339,7 +361,7 @@ impl ApCore {
         // Stamp every newly stored event as this access point (§7.1). The
         // stamps are ordinary kind=11 events in the room log, so members pick
         // them up through the same pull they use for everything else.
-        let mut stamped: Vec<Vec<u8>> = Vec::new();
+        let mut stamped: Vec<(u64, Vec<u8>)> = Vec::new();
         if let (Some(identity), Some(device), Some(cert)) = (
             self.ap_identity.as_ref(),
             self.ap_device.as_ref(),
@@ -348,18 +370,43 @@ impl ApCore {
             for (event_id, _, _) in &outcome.stored {
                 let writer = device.verifying_key().to_bytes();
                 let seq = room.writer_next_seq(&writer);
-                stamped.push(
-                    room.finalize(identity, device, cert, *event_id, seq, now)
-                        .map_err(|_| ErrorCode::BadSignature.as_u8())?,
-                );
+                let raw = room
+                    .finalize(identity, device, cert, *event_id, seq, now)
+                    .map_err(|_| ErrorCode::BadSignature.as_u8())?;
+                stamped.push((seq, raw));
             }
         }
-        if let Some(j) = self.journal.as_mut() {
-            for (_, raw, _) in &outcome.stored {
-                let _ = j.append_room_event(&push.room_id, raw);
+
+        if let Some(store) = &self.storage {
+            for ((writer, seq), (_, raw, _)) in outcome.accepted.iter().zip(&outcome.stored) {
+                let kind = event::decode_and_verify(raw)
+                    .map(|d| d.event.kind)
+                    .unwrap_or(0);
+                store
+                    .append_room_event(&push.room_id, writer, *seq, kind, raw, now)
+                    .map_err(|_| ErrorCode::NotAttached.as_u8())?;
             }
-            for raw in &stamped {
-                let _ = j.append_room_event(&push.room_id, raw);
+            if let Some(device) = self.ap_device.as_ref() {
+                let writer = device.verifying_key().to_bytes();
+                for (seq, raw) in &stamped {
+                    store
+                        .append_room_event(&push.room_id, &writer, *seq, 11, raw, now)
+                        .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+                }
+            }
+        }
+
+        // A kind=14 archive event changes the room's mode; keep the stored
+        // treaty row in step so retention and restarts see it.
+        let archived = self
+            .rooms
+            .get(&push.room_id)
+            .and_then(RoomStore::archived_mode);
+        if archived.is_some() {
+            if let Some(room) = self.rooms.get(&push.room_id) {
+                if let Ok(bytes) = room.treaty().to_bytes() {
+                    self.persist_treaty(&push.room_id, &bytes, now)?;
+                }
             }
         }
 
@@ -371,6 +418,25 @@ impl ApCore {
         .to_frame()
         .and_then(|f| f.encode())
         .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    fn persist_treaty(&self, room_id: &[u8; 32], raw: &[u8], now: u64) -> Result<(), u8> {
+        let Some(store) = &self.storage else {
+            return Ok(());
+        };
+        let Some(room) = self.rooms.get(room_id) else {
+            return Ok(());
+        };
+        store
+            .put_treaty(
+                room_id,
+                room.treaty().version,
+                room.treaty().epoch,
+                room.archived_mode(),
+                raw,
+                now,
+            )
+            .map_err(|_| ErrorCode::NotAttached.as_u8())
     }
 
     pub fn room_pull(&mut self, auth: &HelloAuth, pull: &RoomPull) -> Result<Vec<u8>, u8> {
@@ -424,8 +490,13 @@ impl ApCore {
     ) -> Result<(), AttachmentError> {
         let now = self.now();
         self.attachments.register(att, self_ap_id, now)?;
-        if let Some(j) = self.journal.as_mut() {
-            let _ = j.append_attachment(att);
+        if let Some(store) = &self.storage {
+            let raw = att
+                .to_bytes()
+                .map_err(|e| AttachmentError::Internal(format!("{e:?}")))?;
+            store
+                .put_attachment(&att.member, &att.ap_id, att.expires_at, &raw)
+                .map_err(|e| AttachmentError::Internal(e.to_string()))?;
         }
         Ok(())
     }
@@ -433,29 +504,33 @@ impl ApCore {
     pub fn leave_redirect(&mut self, r: &Redirect) -> Result<(), AttachmentError> {
         let now = self.now();
         self.redirects.put(r, now)?;
-        if let Some(j) = self.journal.as_mut() {
-            let _ = j.append_redirect(r);
+        if let Some(store) = &self.storage {
+            let raw = r
+                .to_bytes()
+                .map_err(|e| AttachmentError::Internal(format!("{e:?}")))?;
+            store
+                .put_redirect(&r.member, r.expires_at, &raw)
+                .map_err(|e| AttachmentError::Internal(e.to_string()))?;
         }
         Ok(())
     }
 
     pub fn drop_attachment(&mut self, member: &[u8; 32]) {
         self.attachments.remove(member);
+        if let Some(store) = &self.storage {
+            let _ = store.delete_attachment(member);
+        }
     }
 
     pub fn inbox_len(&self, member: &[u8; 32]) -> usize {
-        self.inboxes
-            .get(member)
-            .map(|i| i.events.len())
-            .unwrap_or(0)
+        self.storage
+            .as_ref()
+            .and_then(|s| s.inbox_len(member).ok())
+            .unwrap_or(0) as usize
     }
 
     /// Handle a PUSH frame body and return the encoded reply frame.
-    pub fn push(
-        &mut self,
-        writer: &[u8; 32],
-        push: &Push,
-    ) -> Result<Vec<u8>, ao_core::cbor::Error> {
+    pub fn push(&mut self, writer: &[u8; 32], push: &Push) -> Result<Vec<u8>, u8> {
         let now = self.now();
 
         if !self.attachments.answers(&push.recipient, now) {
@@ -463,50 +538,46 @@ impl ApCore {
                 .redirects
                 .lookup(&push.recipient, now)
                 .and_then(|r| r.to_bytes().ok());
-            return error_frame(ao_core::ErrorCode::NotAttached.as_u8(), redirect);
+            return error_frame(ErrorCode::NotAttached.as_u8(), redirect)
+                .map_err(|_| ErrorCode::BadEncoding.as_u8());
         }
 
+        let store = self
+            .storage
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
         let mut accepted = Vec::new();
         let mut rejected: Vec<u64> = Vec::new();
-        let mut stored: Vec<Vec<u8>> = Vec::new();
 
-        {
-            let inbox = self.inboxes.entry(push.recipient).or_default();
-            for raw in &push.events {
-                let decoded = match event::decode_and_verify(raw) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        rejected.push(match e {
-                            event::Error::BadSignature => {
-                                ao_core::ErrorCode::BadSignature.as_u8() as u64
-                            }
-                            _ => ao_core::ErrorCode::BadEncoding.as_u8() as u64,
-                        });
-                        continue;
-                    }
-                };
-                if &decoded.event.writer != writer {
-                    rejected.push(ao_core::ErrorCode::UnknownWriter.as_u8() as u64);
+        for raw in &push.events {
+            let decoded = match event::decode_and_verify(raw) {
+                Ok(d) => d,
+                Err(e) => {
+                    rejected.push(match e {
+                        event::Error::BadSignature => ErrorCode::BadSignature.as_u8() as u64,
+                        _ => ErrorCode::BadEncoding.as_u8() as u64,
+                    });
                     continue;
                 }
-                match inbox.add(
-                    decoded.event.writer,
-                    decoded.event.seq,
-                    decoded.id,
-                    raw.clone(),
-                ) {
-                    Ok(()) => {
-                        stored.push(raw.clone());
-                        accepted.push((decoded.event.writer, decoded.event.seq));
-                    }
-                    Err(code) => rejected.push(code as u64),
-                }
+            };
+            if &decoded.event.writer != writer {
+                rejected.push(ErrorCode::UnknownWriter.as_u8() as u64);
+                continue;
             }
-        }
-
-        if let Some(j) = self.journal.as_mut() {
-            for raw in &stored {
-                let _ = j.append_event(&push.recipient, raw);
+            match store.append_event(
+                &push.recipient,
+                &decoded.event.writer,
+                decoded.event.seq,
+                &decoded.id,
+                raw,
+                now,
+            ) {
+                Ok(AppendEvent::Accepted | AppendEvent::Duplicate) => {
+                    accepted.push((decoded.event.writer, decoded.event.seq));
+                }
+                Ok(AppendEvent::Gap) => rejected.push(ErrorCode::SeqGap.as_u8() as u64),
+                Ok(AppendEvent::Fork) => rejected.push(ErrorCode::SeqFork.as_u8() as u64),
+                Err(_) => return Err(ErrorCode::NotAttached.as_u8()),
             }
         }
 
@@ -515,19 +586,97 @@ impl ApCore {
             rejected,
             redirect: None,
         }
-        .to_frame()?
-        .encode()
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
 
     /// Handle a PULL frame body and return the encoded reply frame.
-    pub fn pull(&self, pull: &Pull) -> Result<Vec<u8>, ao_core::cbor::Error> {
-        let events = self
-            .inboxes
-            .get(&pull.recipient)
-            .map(|i| i.since(&pull.cursors))
-            .unwrap_or_default();
-        PullReply { events }.to_frame()?.encode()
+    pub fn pull(&self, pull: &Pull) -> Result<Vec<u8>, u8> {
+        let store = self
+            .storage
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        let events = store
+            .pull_events(&pull.recipient, &pull.cursors, PULL_LIMIT)
+            .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+        PullReply { events }
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
+
+    /// A PULL_ACK confirms deliveries up to each cursor. Only the identity the
+    /// deliveries are addressed to may confirm them: confirming another
+    /// recipient's inbox would delete messages this connection never read.
+    pub fn pull_ack(&mut self, auth: &HelloAuth, ack: &PullAck) -> Result<Vec<u8>, u8> {
+        if ack.recipient != auth.identity {
+            return Err(ErrorCode::NotAttached.as_u8());
+        }
+        let store = self
+            .storage
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        let acked = store
+            .ack_deliveries(&ack.recipient, &ack.cursors, self.now())
+            .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+        PullAckReply { acked }
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Run one retention pass. Room events are purged here, not in storage,
+    /// because the Merkle checkpoint must be taken from the live tree first.
+    pub fn cleanup(&mut self, now: u64) -> Result<CleanupStats, String> {
+        let Some(store) = self.storage.clone() else {
+            return Ok(CleanupStats::default());
+        };
+        let mut stats = store
+            .cleanup(now, &self.retention)
+            .map_err(|e| e.to_string())?;
+        for expired in store
+            .expired_archived_rooms(now, &self.retention)
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(room) = self.rooms.get_mut(&expired.room_id) {
+                let size = room.tree_size() as u64;
+                let root = room.seen_root();
+                let epoch = room.epoch();
+                store
+                    .put_room_checkpoint(&expired.room_id, size, &root, epoch, now)
+                    .map_err(|e| e.to_string())?;
+                room.set_checkpoint(size, root);
+            }
+            stats.room_events += store
+                .drop_room_events(&expired.room_id)
+                .map_err(|e| e.to_string())?;
+        }
+        store.checkpoint_wal().map_err(|e| e.to_string())?;
+        store
+            .maybe_vacuum(now, &self.retention)
+            .map_err(|e| e.to_string())?;
+        Ok(stats)
+    }
+}
+
+/// Start the hourly retention task. It holds only a weak reference, so it
+/// exits on its next wake-up after the access point is dropped.
+pub fn spawn_cleanup(core: &Arc<std::sync::Mutex<ApCore>>) {
+    let weak: Weak<std::sync::Mutex<ApCore>> = Arc::downgrade(core);
+    std::thread::spawn(move || loop {
+        let Some(core) = weak.upgrade() else {
+            return;
+        };
+        {
+            let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+            let now = guard.now();
+            if let Err(e) = guard.cleanup(now) {
+                eprintln!("ao-ap cleanup: {e}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3_600));
+    });
 }
 
 pub fn error_frame(code: u8, redirect: Option<Vec<u8>>) -> Result<Vec<u8>, ao_core::cbor::Error> {
@@ -589,14 +738,21 @@ impl ApCore {
             wire::PUSH => match Push::from_frame(&frame) {
                 Ok(p) => match self.push(&auth.writer, &p) {
                     Ok(reply) => RequestReply::Frame(reply),
-                    Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                    Err(code) => RequestReply::Error(code),
                 },
                 Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
             },
             wire::PULL => match Pull::from_frame(&frame) {
                 Ok(p) => match self.pull(&p) {
                     Ok(reply) => RequestReply::Frame(reply),
-                    Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::PULL_ACK => match PullAck::from_frame(&frame) {
+                Ok(a) => match self.pull_ack(auth, &a) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
                 },
                 Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
             },

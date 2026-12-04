@@ -1,5 +1,5 @@
 //! Room state survives a restart: treaty, events and stamps are replayed from
-//! the journal (tag 4/5).
+//! the access point database.
 
 use std::fs;
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ fn identity(seed: u8) -> (SigningKey, [u8; 32]) {
 }
 
 #[test]
-fn room_journal_replays_treaty_and_events() {
+fn room_storage_replays_treaty_and_events() {
     let d = dir();
     let _ = fs::remove_dir_all(&d);
 

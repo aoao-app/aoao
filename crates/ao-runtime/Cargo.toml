@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 ao-core = { path = "../ao-core" }
+ao-storage = { path = "../ao-storage" }
 ao-transport = { path = "../ao-transport" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 iroh = "1.6"

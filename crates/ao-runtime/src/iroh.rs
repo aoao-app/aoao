@@ -28,10 +28,10 @@ use tokio::task::JoinHandle;
 
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
-    hello_bytes, parse_peer_reply, parse_pull_reply, parse_push_reply, parse_room_ack, RoomAck,
-    Wire,
+    hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
+    parse_room_ack, RoomAck, Wire,
 };
-use crate::wire::{Frame, PeerEnvelope, PeerQuery, Pull, Push, RoomPull, RoomPush};
+use crate::wire::{Frame, PeerEnvelope, PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
 
 /// A running access point on iroh.
 pub struct IrohAp {
@@ -86,11 +86,15 @@ impl IrohAp {
                 ao_transport::advertised_addr(&endpoint, external).map_err(io::Error::other)?;
             ao_transport::encode_addr(&addr)
         };
-        let mut core = ApCore::open(now_override, data_dir)?;
+        let mut core = ApCore::open(now_override, data_dir.clone())?;
         core.set_identity(identity.clone())
             .map_err(io::Error::other)?;
-        core.set_own_hint(own_hint(&identity, &endpoint, external, http, core.now()));
+        core.set_own_hint(own_hint(&identity, &endpoint, external, http, core.now()))
+            .map_err(io::Error::other)?;
         let core = Arc::new(Mutex::new(core));
+        if data_dir.is_some() && now_override.is_none() {
+            crate::ap_core::spawn_cleanup(&core);
+        }
 
         let accept_ep = endpoint.clone();
         let accept_core = Arc::clone(&core);
@@ -684,6 +688,17 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pull_reply(&frame)
+    }
+
+    fn pull_ack(&self, endpoint: &[u8], cert: &DeviceCert, ack: &PullAck) -> io::Result<u64> {
+        let request = ack
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull ack"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pull_ack_reply(&frame)
     }
 
     fn room_push(

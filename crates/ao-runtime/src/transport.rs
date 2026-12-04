@@ -11,7 +11,7 @@ use std::time::Duration;
 use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
-use crate::wire::{self, Frame, Hello, PeerQuery, Pull, Push, RoomPull, RoomPush};
+use crate::wire::{self, Frame, Hello, PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
 pub type RoomAck = (Vec<([u8; 32], u64)>, Vec<u64>);
@@ -29,6 +29,10 @@ pub trait Wire: Send + Sync {
 
     /// Events returned for the caller's cursors.
     fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>>;
+
+    /// Confirm inbox deliveries up to the caller's cursors; returns how many
+    /// delivery rows the access point marked for the first time.
+    fn pull_ack(&self, endpoint: &[u8], cert: &DeviceCert, ack: &PullAck) -> io::Result<u64>;
 
     /// Push events into a room log: `(accepted (writer, seq), rejected codes)`.
     fn room_push(&self, endpoint: &[u8], cert: &DeviceCert, push: &RoomPush)
@@ -98,6 +102,18 @@ impl Wire for TcpWire {
         let reply = Frame::decode(&read_frame(&mut stream)?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pull_reply(&reply)
+    }
+
+    fn pull_ack(&self, endpoint: &[u8], cert: &DeviceCert, ack: &PullAck) -> io::Result<u64> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = ack
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull ack"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pull_ack_reply(&reply)
     }
 
     fn room_push(
@@ -203,6 +219,18 @@ pub fn parse_pull_reply(reply: &Frame) -> io::Result<Vec<Vec<u8>>> {
     wire::PullReply::from_frame(reply)
         .map(|r| r.events)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull reply"))
+}
+
+pub fn parse_pull_ack_reply(reply: &Frame) -> io::Result<u64> {
+    if reply.kind != wire::PULL_ACK_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    wire::PullAckReply::from_frame(reply)
+        .map(|r| r.acked)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull ack reply"))
 }
 
 /// Room push reply: accepted (writer, seq) pairs and rejected error codes.

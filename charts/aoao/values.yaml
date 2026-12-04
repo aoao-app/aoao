@@ -4,7 +4,7 @@
 # 结构由 templates/common.yaml 的 hardcodedValues 骨架固定，这里只放业务可变
 # 参数，helm install/template 直接可用。
 #
-#   ap  接入点：StatefulSet，ap.key 与 journal 在持久卷。
+#   ap  接入点：StatefulSet，ap.key 与 SQLite 库在持久卷。
 #       至少给一个对外入口：httpHost（前置 HTTPS 反向代理终止 TLS）或 publicAddr（UDP LB）。
 # ==============================================================================
 

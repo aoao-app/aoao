@@ -68,6 +68,8 @@ pub struct RoomStore {
     /// policy event id → payload, so commits can prove their binding (§6.4).
     policies: HashMap<[u8; 32], ao_core::policy::PolicyPayload>,
     archived: Option<u64>,
+    /// Merkle checkpoint kept after a room's events are purged by retention.
+    checkpoint: Option<(u64, [u8; 32])>,
 }
 
 pub struct PushOutcome {
@@ -87,6 +89,7 @@ impl RoomStore {
             devices: HashMap::new(),
             policies: HashMap::new(),
             archived: None,
+            checkpoint: None,
         }
     }
 
@@ -211,11 +214,31 @@ impl RoomStore {
     }
 
     pub fn seen_root(&self) -> [u8; 32] {
-        self.tree.root()
+        match self.checkpoint {
+            Some((_, root)) if self.tree.is_empty() => root,
+            _ => self.tree.root(),
+        }
     }
 
     pub fn tree_size(&self) -> usize {
-        self.tree.len()
+        match self.checkpoint {
+            Some((size, _)) if self.tree.is_empty() => size as usize,
+            _ => self.tree.len(),
+        }
+    }
+
+    /// Archive mode, as last adopted from a kind=14 event.
+    pub fn archived_mode(&self) -> Option<u64> {
+        self.archived
+    }
+
+    pub fn set_archived(&mut self, mode: u64) {
+        self.archived = Some(mode);
+    }
+
+    /// Seed the Merkle checkpoint left behind when retention purged the events.
+    pub fn set_checkpoint(&mut self, tree_size: u64, root: [u8; 32]) {
+        self.checkpoint = Some((tree_size, root));
     }
 
     /// Next seq for a writer's log (used when this access point stamps events).
@@ -304,7 +327,7 @@ impl RoomStore {
         }
     }
 
-    /// Rebuild state from the journal: events were verified when accepted, so
+    /// Rebuild state from storage: events were verified when accepted, so
     /// replay only restores logs, the Merkle tree and the stamp archive.
     pub fn replay_event(&mut self, raw: &[u8]) -> bool {
         let Ok(decoded) = event::decode_and_verify(raw) else {

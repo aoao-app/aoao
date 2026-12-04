@@ -918,7 +918,19 @@
   接收方上线后并发连全部 home AP，各取 checkpoint，选 tree_size 最大者为同步源，
   其余用 RBSR 合并差集。任一 AP 成功即可推进，其余降为备用。
 
-  暂存由接收方的 home AP 承担：消息在其上短期保留，接收方拉取即删。
+  暂存由接收方的 home AP 承担：消息在其上短期保留。接收方处理完一批事件后
+  发送 PULL_ACK 确认进度：
+
+    pull_ack = {
+      0: recipient,   ; 必须是连接认证的 identity
+      1: cursors,     ; [(writer, next_seq)]，语义同 PULL
+    }
+    pull_ack_reply = { 0: acked }   ; 本次新标记为已送达的投递条数
+
+  PULL_ACK 为帧 15，应答 PULL_ACK_REPLY 为帧 16。AP 把 (writer, seq < next_seq)
+  且尚未确认的投递标记为已送达；recipient 与连接身份不一致时返回 0x17，
+  防止其他设备代为删除消息。未确认的投递按 TTL 过期删除，已确认的同样保留
+  TTL 后才删除，因此客户端崩溃不会立即丢消息。
   发送方自留作为最后兜底。协议不要求成员暂存他人消息，
   也不要求接入点之间互为备份 —— 副本冗余由发送方全投实现。
 

@@ -20,10 +20,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 
 use crate::iroh::IrohAp;
 use crate::transport::{
-    hello_bytes, parse_peer_reply, parse_pull_reply, parse_push_reply, parse_room_ack, RoomAck,
-    Wire,
+    hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
+    parse_room_ack, RoomAck, Wire,
 };
-use crate::wire::{Frame, PeerQuery, Pull, Push, RoomPull, RoomPush};
+use crate::wire::{Frame, PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
 
 /// Start the HTTP entry and return the address it bound (port 0 gets a real
 /// port back). Same `handle_request` path as the QUIC server.
@@ -167,6 +167,13 @@ impl Wire for HttpWire {
         parse_pull_reply(&self.exchange(endpoint, cert, &frame)?)
     }
 
+    fn pull_ack(&self, endpoint: &[u8], cert: &DeviceCert, ack: &PullAck) -> io::Result<u64> {
+        let frame = ack
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull ack"))?;
+        parse_pull_ack_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
+
     fn room_push(
         &self,
         endpoint: &[u8],
@@ -245,6 +252,14 @@ impl Wire for RoutingWire {
             self.http.pull(endpoint, cert, pull)
         } else {
             self.iroh.pull(endpoint, cert, pull)
+        }
+    }
+
+    fn pull_ack(&self, endpoint: &[u8], cert: &DeviceCert, ack: &PullAck) -> io::Result<u64> {
+        if Self::is_http(endpoint) {
+            self.http.pull_ack(endpoint, cert, ack)
+        } else {
+            self.iroh.pull_ack(endpoint, cert, ack)
         }
     }
 
