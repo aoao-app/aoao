@@ -48,8 +48,9 @@ coverage/
 *.profdata
 test-vectors/local/
 
-# 构建缓存
-.cargo/
+# 构建缓存（.cargo/config.toml 例外：Windows 交叉编译的 crt-static 配置要入库）
+.cargo/*
+!.cargo/config.toml
 
 # Helm chart 的 vendored 依赖（CI 用 helm dependency build 拉取，不入库）
 charts/*/charts/

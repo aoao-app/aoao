@@ -64,21 +64,26 @@ impl NativeTransport {
         if carriers.is_empty() {
             return Err(TransportError::Unreachable);
         }
-        let mut last = TransportError::Unreachable;
+        let mut errors: Vec<String> = Vec::new();
         for carrier in carriers {
             match f(&carrier) {
                 Ok(value) => return Ok(value),
                 Err(e) => {
                     // A malformed reply will not be fixed by the other carrier.
+                    errors.push(format!("{}: {e}", String::from_utf8_lossy(&carrier)));
                     let classified = classify(e);
-                    if matches!(classified, TransportError::Fatal(_)) {
+                    if matches!(&classified, TransportError::Fatal(_)) {
                         return Err(classified);
                     }
-                    last = classified;
                 }
             }
         }
-        Err(last)
+        // Name every carrier that failed: "unreachable" alone cannot tell a
+        // dead QUIC path from a TLS or proxy problem on the HTTP one.
+        Err(TransportError::Fatal(format!(
+            "no carrier answered ({})",
+            errors.join("; ")
+        )))
     }
 }
 

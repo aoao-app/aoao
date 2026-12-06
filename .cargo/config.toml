@@ -1,0 +1,7 @@
+# CLI / AP 等控制台工具用静态 CRT：目标机不需要 MSVC redistributable。
+# Tauri 桌面壳例外——tauri/tao/webview2 依赖动态 UCRT，链接期会缺 libcmt
+# 的 round/floor/strlen 等符号；构建桌面时显式覆盖：
+#   RUSTFLAGS="-C target-feature=-crt-static" \
+#     cargo xwin build --release --target x86_64-pc-windows-msvc
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

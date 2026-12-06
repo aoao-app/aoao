@@ -120,16 +120,37 @@ $("add-contact").onsubmit = async (ev) => {
   }
 };
 
-$("add-aps").onsubmit = async (ev) => {
+$("attach-aps").onsubmit = async (ev) => {
   ev.preventDefault();
   try {
     const hints = $("aps-hex").value.split(",").map((s) => s.trim()).filter(Boolean);
-    const n = await invoke("set_home_aps", { hints });
+    let expires = 0;
+    for (const hint of hints) {
+      expires = await invoke("attach_home_ap", { hint });
+    }
     $("aps-hex").value = "";
-    notice(`已设置 ${n} 个接入点`);
+    notice(`已登记 ${hints.length} 个接入点，凭证到 ${new Date(expires * 1000).toLocaleString()}`);
     await refresh();
   } catch (e) {
-    notice(`接入点无效：${e}`);
+    notice(`登记失败：${e}`);
+  }
+};
+
+$("finish-rotation").onclick = async () => {
+  const hint = $("aps-hex").value.trim();
+  if (!hint) {
+    notice("先填入要移除的旧 AP hint");
+    return;
+  }
+  try {
+    const r = await invoke("finish_rotation", { hint });
+    $("aps-hex").value = "";
+    notice(
+      `旧 AP 已移除，剩余 ${r.home_aps.length} 个；迁移指针${r.redirect_sent ? "已提交" : "未提交"}`,
+    );
+    await refresh();
+  } catch (e) {
+    notice(`收尾失败：${e}`);
   }
 };
 

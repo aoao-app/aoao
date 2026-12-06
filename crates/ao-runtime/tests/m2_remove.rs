@@ -196,3 +196,74 @@ fn removal_revises_the_treaty_and_cuts_off_the_member() {
         "removed device must not decrypt post-removal traffic"
     );
 }
+
+/// A revision travels to the access points twice: as the room push's `treaty`
+/// field (locks the removed member out at once) and as the logged policy event
+/// (lets remaining members adopt it). The second copy must be accepted, not
+/// rejected as EpochMismatch, or the commit that follows it hits a seq gap.
+#[test]
+fn a_revision_reaching_the_ap_twice_is_idempotent() {
+    let ap1 = ap(11);
+    let ap2 = ap(12);
+    let ap3 = ap(13);
+    let ids = [ap1.ap_id, ap2.ap_id, ap3.ap_id];
+    for (i, h) in [&ap1, &ap2, &ap3].into_iter().enumerate() {
+        for (j, id) in ids.iter().enumerate() {
+            if i != j {
+                h.add_peer(*id);
+            }
+        }
+    }
+    let endpoints = vec![
+        ap1.endpoint_bytes(),
+        ap2.endpoint_bytes(),
+        ap3.endpoint_bytes(),
+    ];
+
+    let owner_key = SigningKey::from_bytes(&[19; 32]);
+    let bob_key = SigningKey::from_bytes(&[18; 32]);
+    let owner = MlsIdentity::from_seed(owner_key.verifying_key().to_bytes(), [190; 32]).unwrap();
+    let bob = MlsIdentity::from_seed(bob_key.verifying_key().to_bytes(), [180; 32]).unwrap();
+    let treaty = genesis(&owner, &owner_key, &[&owner, &bob], &ids);
+    let room_id = treaty.room_id;
+
+    let mut owner_client = client(19, 190);
+    owner_client
+        .create_room(&endpoints, room_id, &treaty.to_bytes().unwrap(), NOW)
+        .unwrap();
+
+    let mut revised = treaty.clone();
+    revised.version = 1;
+    revised.epoch = 1;
+    revised.members.retain(|m| m.identity == owner.member);
+    revised.sig = [0; 64];
+    revised.sign(&owner_key).unwrap();
+    let revised_raw = revised.to_bytes().unwrap();
+
+    // First copy: the room push's treaty field.
+    let report = owner_client
+        .create_room(&endpoints, room_id, &revised_raw, NOW)
+        .unwrap();
+    assert!(report.delivered, "treaty push: {:?}", report.per_endpoint);
+    assert_eq!(report.accepted, 3);
+
+    // Second copy: the same bytes as a logged policy event.
+    let policy = PolicyPayload {
+        treaty: revised_raw,
+        epoch: 1,
+    };
+    let published = owner_client
+        .room_send(&endpoints, room_id, 3, policy.to_bytes().unwrap(), NOW, NOW)
+        .unwrap();
+    assert!(published.delivered, "policy: {:?}", published.per_endpoint);
+    assert_eq!(published.accepted, 3);
+    assert!(
+        published.rejected.is_empty(),
+        "the second copy must be idempotent, got {:?}",
+        published.rejected
+    );
+    for h in [&ap1, &ap2, &ap3] {
+        assert_eq!(h.room_members(&room_id).unwrap(), vec![owner.member]);
+        assert_eq!(h.room_epoch(&room_id), Some(1));
+    }
+}

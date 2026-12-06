@@ -148,6 +148,9 @@ impl HttpWire {
         self.rt.block_on(async move {
             let req = Request::post(&url)
                 .header(hyper::header::CONTENT_TYPE, "application/aoao")
+                // Some reverse proxies (Cloudflare bot rules) drop requests
+                // without a user agent; name the client explicitly.
+                .header(hyper::header::USER_AGENT, "aoao-client/0.0")
                 .body(Full::new(Bytes::from(body)))
                 .map_err(io::Error::other)?;
             let resp = self.client.request(req).await.map_err(io::Error::other)?;
@@ -268,6 +271,12 @@ impl HttpWire {
                         "ticket expired",
                     ));
                 }
+                // Surface the access point's code: "unexpected reply" hides
+                // whether it was a bad proof, an unknown frame, or a quota.
+                return Err(io::Error::other(format!(
+                    "access point rejected: 0x{:02x}",
+                    err.code
+                )));
             }
         }
         Ok(frame)

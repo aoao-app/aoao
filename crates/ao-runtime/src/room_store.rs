@@ -370,12 +370,29 @@ impl RoomStore {
         if &revised.owner != identity {
             return Err(ErrorCode::OwnerRequired.as_u8());
         }
-        if revised.version <= self.treaty.version || revised.epoch < self.treaty.epoch {
-            return Err(ErrorCode::EpochMismatch.as_u8());
-        }
         revised
             .verify()
             .map_err(|_| ErrorCode::OwnerRequired.as_u8())?;
+        // A revision may reach the access point twice: once as the room push's
+        // `treaty` field (so the removed member is locked out immediately) and
+        // again as the logged policy event the remaining members adopt. The
+        // second copy is idempotent when it is byte-identical; anything else at
+        // the same version is a fork.
+        if revised.version < self.treaty.version || revised.epoch < self.treaty.epoch {
+            return Err(ErrorCode::EpochMismatch.as_u8());
+        }
+        if revised.version == self.treaty.version {
+            let same = revised.epoch == self.treaty.epoch
+                && match (revised.to_bytes(), self.treaty.to_bytes()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                };
+            if !same {
+                return Err(ErrorCode::EpochMismatch.as_u8());
+            }
+            self.policies.insert(decoded.id, payload);
+            return Ok(());
+        }
         self.treaty = revised;
         self.policies.insert(decoded.id, payload);
         Ok(())
