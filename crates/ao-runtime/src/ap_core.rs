@@ -21,7 +21,8 @@ use ao_storage::{AppendEvent, CleanupStats, Retention, Storage};
 use crate::room_store::RoomStore;
 use crate::wire::{
     self, Challenge, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Proof, Pull,
-    PullAck, PullAckReply, PullReply, Push, PushAck, RoomPull, RoomPush, Ticket,
+    PullAck, PullAckReply, PullReply, Push, PushAck, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    Ticket,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -535,6 +536,27 @@ impl ApCore {
             .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
 
+    /// Room checkpoint (§11.3): how far this access point's copy of the room
+    /// log has got, without returning any event. The client picks the largest
+    /// source and drains cursors from it first.
+    pub fn room_head(&mut self, auth: &HelloAuth, head: &RoomHead) -> Result<Vec<u8>, u8> {
+        let room = self
+            .rooms
+            .get(&head.room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        if !room.is_member(&auth.identity) {
+            return Err(ErrorCode::NotMember.as_u8());
+        }
+        RoomHeadReply {
+            tree_size: room.tree_size() as u64,
+            root: room.seen_root(),
+            epoch: room.epoch(),
+        }
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
     /// Peer query (§10.7): any authenticated device may ask, only a bool is
     /// returned, and the answer rate is capped. The build graph leaks topology,
     /// not membership; refusing strangers would make creation-time checks
@@ -887,6 +909,13 @@ impl ApCore {
             },
             wire::ROOM_PULL => match RoomPull::from_frame(&frame) {
                 Ok(p) => match self.room_pull(auth, &p) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::ROOM_HEAD => match RoomHead::from_frame(&frame) {
+                Ok(h) => match self.room_head(auth, &h) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

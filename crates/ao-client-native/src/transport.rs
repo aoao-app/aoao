@@ -12,7 +12,7 @@ use ao_client_core::host::{
     Endpoint, PushReply, RoomAck, Transport, TransportError, TransportResult,
 };
 use ao_core::identity::DeviceCert;
-use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
 use ao_runtime::{RoutingWire, Wire};
 use ed25519_dalek::SigningKey;
 
@@ -131,5 +131,14 @@ impl Transport for NativeTransport {
 
     fn peer_query(&self, ep: &Endpoint, cert: &DeviceCert, q: &PeerQuery) -> TransportResult<bool> {
         self.with_carriers(ep, |bytes| self.wire.peer_query(bytes, cert, q))
+    }
+
+    fn room_head(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> TransportResult<RoomHeadReply> {
+        self.with_carriers(ep, |bytes| self.wire.room_head(bytes, cert, head))
     }
 }

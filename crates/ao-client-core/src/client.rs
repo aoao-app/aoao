@@ -13,7 +13,7 @@ use ao_core::event::{self, Decoded, Event, EventRef};
 use ao_core::identity::{self, DeviceCert};
 use ao_core::session::ContactCard;
 use ao_core::treaty::Treaty;
-use ao_core::wire::{Pull, PullAck, Push, RoomPull, RoomPush};
+use ao_core::wire::{Pull, PullAck, Push, RoomHead, RoomPull, RoomPush};
 use ed25519_dalek::SigningKey;
 
 use crate::host::{
@@ -22,6 +22,11 @@ use crate::host::{
 };
 
 pub const KIND_MESSAGE: u64 = 0;
+/// Owner-signed treaty revision (§6.1, §6.3). Remaining members adopt it from
+/// the room log, so a membership change reaches everyone — not just the access
+/// points (which see the treaty in the push) and the newcomer (whose welcome
+/// carries it).
+pub const KIND_POLICY: u64 = 3;
 pub const KIND_FINALIZE: u64 = 11;
 /// Signed contact card; receiving it updates the contact and its ap_set
 /// (§5.2 kind 20). This is also how a peer announces a home-AP change.
@@ -155,6 +160,10 @@ pub struct RoomPullOutcome {
     pub sources: usize,
     /// Sealed events this pull could decrypt.
     pub decrypted: usize,
+    /// Treaty revisions adopted during this pull (kind 3).
+    pub treaty_updates: usize,
+    /// The source drained first, picked by checkpoint tree_size (§11.3).
+    pub primary: Option<Vec<u8>>,
     /// Finalize stamps per event id collected during this pull.
     pub finalized: Vec<(host::Key32, Vec<host::Key32>)>,
 }
@@ -529,6 +538,22 @@ impl Client {
             let cert = self.device_cert(now)?;
             for target in &row.targets {
                 let ep = Endpoint::from_hint(target);
+                // Room events queued while an access point was down must
+                // retry as room pushes; the direct channel would deliver them
+                // into the wrong inbox (recipient is the room id).
+                if let Some(room_id) = row.room {
+                    let push = RoomPush {
+                        room_id,
+                        treaty: None,
+                        events: vec![row.event_raw.clone()],
+                    };
+                    if let Ok(reply) = self.transport.room_push(&ep, &cert, &push) {
+                        if reply.rejected.is_empty() {
+                            accepted += 1;
+                        }
+                    }
+                    continue;
+                }
                 let push = Push {
                     recipient: row.recipient,
                     events: vec![row.event_raw.clone()],
@@ -865,8 +890,14 @@ impl Client {
         let mut out = RoomPullOutcome::default();
         let mut stamps: Vec<(host::Key32, Vec<host::Key32>)> = Vec::new();
 
+        // §11.3: ask every source for its checkpoint, then drain the largest
+        // one first. Its cursors advance, so the remaining sources return only
+        // the gap — usually nothing — instead of the same history again.
+        let ordered = self.rank_room_sources(room_id, &targets, &cert);
+        out.primary = ordered.first().cloned();
+
         let cursors = self.storage.room_writers(&room_id)?;
-        for target in &targets {
+        for target in &ordered {
             let ep = Endpoint::from_hint(target);
             let pull = RoomPull {
                 room_id,
@@ -901,6 +932,13 @@ impl Client {
                         let _ = group.process(&self.mls.provider, &d.event.payload);
                         let _ = self.group_put(room_id, group);
                     }
+                }
+                // An owner-signed treaty revision (kind 3) changes the member
+                // list; adopting it is what makes a removal visible here.
+                if d.event.kind == KIND_POLICY
+                    && self.adopt_room_policy(room_id, &d.event.payload)?
+                {
+                    out.treaty_updates += 1;
                 }
                 let applied = self.absorb(&d, Some(room_id), now)? == Append::Applied;
                 if applied {
@@ -970,6 +1008,27 @@ impl Client {
         Ok(())
     }
 
+    /// Adopt an owner-signed treaty revision pulled from the room log (§6.3).
+    /// Returns true when the local treaty moved forward. Older revisions and
+    /// revisions to other rooms are ignored; a bad signature is an error.
+    fn adopt_room_policy(&mut self, room_id: host::Key32, payload: &[u8]) -> Result<bool> {
+        let policy = ao_core::policy::PolicyPayload::from_bytes(payload).map_err(protocol)?;
+        let revised = policy.treaty().map_err(protocol)?;
+        if revised.room_id != room_id {
+            return Ok(false);
+        }
+        let Some(row) = self.storage.room(&room_id)? else {
+            return Ok(false);
+        };
+        let current = Treaty::from_bytes(&row.treaty_raw).map_err(protocol)?;
+        if revised.version <= current.version {
+            return Ok(false);
+        }
+        let aps = self.room_targets(&room_id)?;
+        self.register_room(&revised, &aps)?;
+        Ok(true)
+    }
+
     /// Owner-side add: welcome one more member (needs their card's KeyPackage)
     /// and revise the treaty so the newcomer is a member in protocol terms too.
     pub fn add_member(
@@ -1004,7 +1063,11 @@ impl Client {
         // MLS fact, or the newcomer could read but not send.
         let mut treaty = Treaty::from_bytes(&treaty_raw).map_err(protocol)?;
         let mut revised = treaty_raw.clone();
+        let mut announcements: Vec<Vec<u8>> = Vec::new();
         if !treaty.is_member(&member) {
+            if treaty.owner != self.member {
+                return Err(protocol("only the room owner may add members"));
+            }
             treaty.members.push(ao_core::treaty::Member {
                 identity: member,
                 role: ao_core::treaty::ROLE_MEMBER,
@@ -1013,13 +1076,25 @@ impl Client {
             });
             treaty.version += 1;
             treaty.epoch += 1;
-            let published = self.publish_treaty(treaty, &aps, now)?;
-            let _ = published;
+            self.publish_treaty(treaty.clone(), &aps, now)?;
             revised = self
                 .storage
                 .room(&room_id)?
                 .map(|r| r.treaty_raw)
                 .unwrap_or(revised);
+            // Existing members learn the change from the room log; the welcome
+            // only reaches the newcomer.
+            let policy = ao_core::policy::PolicyPayload {
+                treaty: revised.clone(),
+                epoch: treaty.epoch,
+            };
+            let (raw, _) = self.make_event(
+                KIND_POLICY,
+                policy.to_bytes().map_err(protocol)?,
+                Some(room_id),
+                now,
+            )?;
+            announcements.push(raw);
         }
 
         // Broadcast the commit so existing members merge it and follow the
@@ -1027,18 +1102,148 @@ impl Client {
         let cert = self.device_cert(now)?;
         let (commit_raw, _) =
             self.make_event(KIND_COMMIT, commit.commit.clone(), Some(room_id), now)?;
+        announcements.push(commit_raw);
         for target in &aps {
             let ep = Endpoint::from_hint(target);
             let push = RoomPush {
                 room_id,
                 treaty: None,
-                events: vec![commit_raw.clone()],
+                events: announcements.clone(),
             };
             let _ = self.transport.room_push(&ep, &cert, &push);
         }
 
         let payload = welcome_payload(room_id, &revised, &aps, &commit.welcome);
         self.send(member, KIND_ROOM_WELCOME, payload, now)
+    }
+
+    /// Owner-side removal (§6.3, §8.3): MLS remove, then the treaty revision,
+    /// then one broadcast carrying both. Removing from MLS alone leaves the
+    /// treaty listing the member (they can still send); revising the treaty
+    /// alone leaves them holding the current epoch keys.
+    pub fn remove_member(
+        &mut self,
+        room_id: host::Key32,
+        member: host::Key32,
+        now: u64,
+    ) -> Result<SendOutcome> {
+        let room = self
+            .storage
+            .room(&room_id)?
+            .ok_or(ClientError::NoRoom(room_id))?;
+        if room.archived.is_some() {
+            return Err(ClientError::Archived);
+        }
+        let mut treaty = Treaty::from_bytes(&room.treaty_raw).map_err(protocol)?;
+        if treaty.owner != self.member {
+            return Err(protocol("only the room owner may remove members"));
+        }
+        if member == treaty.owner {
+            return Err(protocol("the owner cannot be removed"));
+        }
+        if !treaty.is_member(&member) {
+            return Err(protocol("not a member of this room"));
+        }
+        let aps = self.room_targets(&room_id)?;
+
+        // MLS first: without the commit the removed member keeps the epoch keys.
+        // A member who never made it into the group (no KeyPackage when added)
+        // has nothing to remove; the treaty revision is the whole change.
+        let mut commit: Option<Vec<u8>> = None;
+        if self.has_group(&room_id) {
+            let mut group = self.group_take(room_id)?;
+            let in_group = group.members().contains(&member);
+            let removed = if in_group {
+                group.remove(&self.mls.provider, &self.mls.identity, &member)
+            } else {
+                Ok(ao_mls::Commit {
+                    commit: Vec::new(),
+                    welcome: Vec::new(),
+                })
+            };
+            self.group_put(room_id, group)?;
+            let removed = removed.map_err(protocol)?;
+            if !removed.commit.is_empty() {
+                commit = Some(removed.commit);
+            }
+        }
+
+        // Then the treaty: after this the access points refuse the removed
+        // member's pushes and pulls, and remaining members see the new list.
+        treaty.members.retain(|m| m.identity != member);
+        treaty.version += 1;
+        treaty.epoch += 1;
+        self.publish_treaty(treaty.clone(), &aps, now)?;
+        let revised = self
+            .storage
+            .room(&room_id)?
+            .map(|r| r.treaty_raw)
+            .unwrap_or_default();
+        let policy = ao_core::policy::PolicyPayload {
+            treaty: revised,
+            epoch: treaty.epoch,
+        };
+        let (policy_raw, decoded) = self.make_event(
+            KIND_POLICY,
+            policy.to_bytes().map_err(protocol)?,
+            Some(room_id),
+            now,
+        )?;
+        let mut announcements = vec![policy_raw];
+        if let Some(c) = commit {
+            let (commit_raw, _) = self.make_event(KIND_COMMIT, c, Some(room_id), now)?;
+            announcements.push(commit_raw);
+        }
+
+        let cert = self.device_cert(now)?;
+        let mut accepted = 0usize;
+        let mut attempted = 0usize;
+        let mut rejected = Vec::new();
+        let mut errors = Vec::new();
+        for target in &aps {
+            let ep = Endpoint::from_hint(target);
+            attempted += 1;
+            let push = RoomPush {
+                room_id,
+                treaty: None,
+                events: announcements.clone(),
+            };
+            match self.transport.room_push(&ep, &cert, &push) {
+                Ok(ack) => {
+                    if ack.rejected.is_empty() {
+                        accepted += 1;
+                    } else {
+                        rejected.extend(ack.rejected);
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", ep.label())),
+            }
+        }
+        let local_id = if accepted == 0 {
+            let mut id = None;
+            for raw in &announcements {
+                id = Some(
+                    self.storage
+                        .enqueue(raw, &room_id, &aps, now, Some(&room_id))?,
+                );
+            }
+            id
+        } else {
+            None
+        };
+        Ok(SendOutcome {
+            event_id: decoded.id,
+            local_id,
+            state: if accepted > 0 {
+                SendState::Delivered
+            } else {
+                SendState::Queued
+            },
+            accepted,
+            attempted,
+            rejected,
+            errors,
+        })
     }
 
     /// Room history with sealed payloads opened: what a UI should render.
@@ -1130,6 +1335,31 @@ impl Client {
             .meta(&room_aps_key(room_id))?
             .map(|v| decode_list(&v))
             .unwrap_or_default())
+    }
+
+    /// Order room sources by checkpoint tree_size, largest first (§11.3). A
+    /// source that cannot answer goes last: it either has no copy or is down.
+    fn rank_room_sources(
+        &self,
+        room_id: host::Key32,
+        targets: &[Vec<u8>],
+        cert: &DeviceCert,
+    ) -> Vec<Vec<u8>> {
+        let mut scored: Vec<(u64, usize, Vec<u8>)> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let ep = Endpoint::from_hint(t);
+                let size = self
+                    .transport
+                    .room_head(&ep, cert, &RoomHead { room_id })
+                    .map(|h| h.tree_size)
+                    .unwrap_or(0);
+                (size, i, t.clone())
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, t)| t).collect()
     }
 
     fn make_event(

@@ -34,6 +34,11 @@ pub const OBSERVE_REPLY: u64 = 14;
 /// reply body: [`PullAckReply`].
 pub const PULL_ACK: u64 = 15;
 pub const PULL_ACK_REPLY: u64 = 16;
+/// Ask a room's checkpoint (tree_size, root, epoch) without pulling events.
+/// Body: [`RoomHead`]; reply body: [`RoomHeadReply`]. Used to pick one source
+/// before draining cursors (§11.3).
+pub const ROOM_HEAD: u64 = 20;
+pub const ROOM_HEAD_REPLY: u64 = 21;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -457,6 +462,68 @@ impl RoomPull {
         Ok(Self {
             room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
             cursors: cursors_from(v.get(1))?,
+        })
+    }
+}
+
+/// A room checkpoint as the access point currently sees it (§11.3). The client
+/// asks every source first, then drains only the one with the largest
+/// `tree_size`; the remaining sources then return just the gap its cursors left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomHead {
+    pub room_id: [u8; 32],
+}
+
+impl RoomHead {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            ROOM_HEAD,
+            Value::int_map(vec![(0, Value::Bytes(self.room_id.to_vec()))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomHeadReply {
+    /// Merkle tree size of this access point's room log.
+    pub tree_size: u64,
+    /// Merkle root (§7.3).
+    pub root: [u8; 32],
+    /// Treaty epoch the log is at.
+    pub epoch: u64,
+}
+
+impl RoomHeadReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            ROOM_HEAD_REPLY,
+            Value::int_map(vec![
+                (0, Value::Uint(self.tree_size)),
+                (1, Value::Bytes(self.root.to_vec())),
+                (2, Value::Uint(self.epoch)),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            tree_size: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("tree_size"))?,
+            root: fixed32(v.get(1).ok_or(cbor::Error::UnsupportedType("root"))?)?,
+            epoch: v
+                .get(2)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("epoch"))?,
         })
     }
 }

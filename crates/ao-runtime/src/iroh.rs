@@ -30,10 +30,11 @@ use tokio::task::JoinHandle;
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_room_ack, PushOutcome, RoomAck, Wire,
+    parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    self, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push, RoomPull, RoomPush, Ticket,
+    self, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply,
+    RoomPull, RoomPush, Ticket,
 };
 
 /// Length-prefix one encoded frame for an HTTP response body.
@@ -825,5 +826,21 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_peer_reply(&frame)
+    }
+
+    fn room_head(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> io::Result<RoomHeadReply> {
+        let request = head
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_room_head_reply(&frame)
     }
 }

@@ -364,6 +364,133 @@ fn removed_member_cannot_send() {
     }
 }
 
+fn room_treaty(client: &Client, room_id: [u8; 32]) -> Treaty {
+    let row = client
+        .rooms()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.room_id == room_id)
+        .expect("room stored");
+    Treaty::from_bytes(&row.treaty_raw).unwrap()
+}
+
+#[test]
+fn remove_member_cuts_mls_and_treaty_together() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 20);
+    let (mut b, _) = new_client(&rig, 21);
+    let (mut c, _) = new_client(&rig, 22);
+    for client in [&mut a, &mut b, &mut c] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+    introduce(&mut a, &mut c, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xa6; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert_eq!(
+        a.add_member(room_id, c.member(), NOW + 1).unwrap().state,
+        SendState::Delivered
+    );
+    assert_eq!(c.pull(a.member(), NOW + 1).unwrap().applied, 1);
+    assert!(c.has_group(&room_id));
+
+    // b learns about c from the policy event in the room log: the welcome only
+    // goes to c.
+    assert_eq!(b.room_pull(room_id, NOW + 2).unwrap().treaty_updates, 1);
+    assert!(room_treaty(&b, room_id).is_member(&c.member()));
+
+    let removed = a.remove_member(room_id, c.member(), NOW + 3).unwrap();
+    assert_eq!(removed.state, SendState::Delivered);
+    assert_eq!(removed.accepted, 1);
+    assert!(!room_treaty(&a, room_id).is_member(&c.member()));
+
+    // b adopts the revision and stays in step with the new epoch.
+    let pulled = b.room_pull(room_id, NOW + 4).unwrap();
+    assert_eq!(pulled.treaty_updates, 1);
+    assert!(!room_treaty(&b, room_id).is_member(&c.member()));
+    assert!(room_treaty(&b, room_id).is_member(&b.member()));
+
+    // Remaining members keep talking in both directions.
+    assert_eq!(
+        a.room_send(room_id, 0, b"after removal".to_vec(), NOW + 5)
+            .unwrap()
+            .state,
+        SendState::Delivered
+    );
+    assert_eq!(b.room_pull(room_id, NOW + 6).unwrap().decrypted, 1);
+    assert_eq!(
+        b.room_send(room_id, 0, b"b is still here".to_vec(), NOW + 7)
+            .unwrap()
+            .state,
+        SendState::Delivered
+    );
+    assert_eq!(a.room_pull(room_id, NOW + 8).unwrap().decrypted, 1);
+
+    // c sees itself out of the room and refuses to send locally.
+    assert_eq!(c.room_pull(room_id, NOW + 9).unwrap().treaty_updates, 1);
+    match c.room_send(room_id, 0, b"hello?".to_vec(), NOW + 10) {
+        Err(ao_client_core::ClientError::NotMember) => {}
+        other => panic!("expected NotMember, got {other:?}"),
+    }
+
+    // Only the owner may remove: b has no such right.
+    match b.remove_member(room_id, a.member(), NOW + 11) {
+        Err(ao_client_core::ClientError::Protocol(_)) => {}
+        other => panic!("expected a protocol refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn room_pull_drains_the_richest_source_first() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 30);
+    let (mut b, _) = new_client(&rig, 31);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xa7; 32]);
+    let aps = [AP1.to_vec(), AP2.to_vec()];
+    let room_id = a.create_room(treaty, &aps, NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    // AP2 is down when a sends, so its copy falls behind.
+    rig.transport.down(AP2);
+    assert_eq!(
+        a.room_send(room_id, 0, b"only ap1".to_vec(), NOW + 1)
+            .unwrap()
+            .accepted,
+        1
+    );
+    rig.transport.up(AP2);
+
+    let pulled = b.room_pull(room_id, NOW + 2).unwrap();
+    assert_eq!(pulled.primary.as_deref(), Some(AP1));
+    assert_eq!(pulled.decrypted, 1);
+
+    // Now the other way round: AP1 misses two events, so AP2 becomes the
+    // primary source and the pull still converges.
+    rig.transport.down(AP1);
+    for (i, text) in [b"only ap2 a".to_vec(), b"only ap2 b".to_vec()]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            a.room_send(room_id, 0, text, NOW + 3 + i as u64)
+                .unwrap()
+                .accepted,
+            1
+        );
+    }
+    rig.transport.up(AP1);
+
+    let pulled = b.room_pull(room_id, NOW + 6).unwrap();
+    assert_eq!(pulled.primary.as_deref(), Some(AP2));
+    assert_eq!(pulled.decrypted, 2);
+}
+
 #[test]
 fn identity_and_device_are_stable_across_reopen() {
     let rig = Rig::new();

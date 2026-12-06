@@ -24,11 +24,11 @@ use sha2::{Digest, Sha256};
 use crate::iroh::IrohAp;
 use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_room_ack, PushOutcome, RoomAck, Wire,
+    parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    Challenge, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomPull, RoomPush, Ticket, CHALLENGE,
-    REF_NONCE, REF_TICKET, TICKET,
+    Challenge, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush, Ticket, CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
 };
 
 /// Start the HTTP entry and return the address it bound (port 0 gets a real
@@ -358,6 +358,18 @@ impl Wire for HttpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer query"))?;
         parse_peer_reply(&self.exchange(endpoint, cert, &frame)?)
     }
+
+    fn room_head(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> io::Result<RoomHeadReply> {
+        let frame = head
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head"))?;
+        parse_room_head_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
 }
 /// Routes each request by endpoint form: a text URL goes to the HTTP entry
 /// (§2.2), anything else to the QUIC wire. A client that holds both hint forms
@@ -443,6 +455,19 @@ impl Wire for RoutingWire {
             self.http.peer_query(endpoint, cert, query)
         } else {
             self.iroh.peer_query(endpoint, cert, query)
+        }
+    }
+
+    fn room_head(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> io::Result<RoomHeadReply> {
+        if Self::is_http(endpoint) {
+            self.http.room_head(endpoint, cert, head)
+        } else {
+            self.iroh.room_head(endpoint, cert, head)
         }
     }
 }

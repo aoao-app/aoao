@@ -11,7 +11,9 @@ use std::time::Duration;
 use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
-use crate::wire::{self, Frame, Hello, PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use crate::wire::{
+    self, Frame, Hello, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+};
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
 pub type RoomAck = (Vec<([u8; 32], u64)>, Vec<u64>);
@@ -55,6 +57,14 @@ pub trait Wire: Send + Sync {
         cert: &DeviceCert,
         pull: &RoomPull,
     ) -> io::Result<Vec<Vec<u8>>>;
+
+    /// Room checkpoint (tree_size, root, epoch) without pulling events (§11.3).
+    fn room_head(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> io::Result<RoomHeadReply>;
 
     /// Ask an access point whether it is a peer of `ap_id` (§10.7).
     fn peer_query(&self, endpoint: &[u8], cert: &DeviceCert, query: &PeerQuery)
@@ -171,6 +181,23 @@ impl Wire for TcpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_peer_reply(&reply)
     }
+
+    fn room_head(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> io::Result<RoomHeadReply> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = head
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_room_head_reply(&reply)
+    }
 }
 
 /// One hello frame over an already-established stream.
@@ -267,6 +294,18 @@ pub fn parse_peer_reply(reply: &Frame) -> io::Result<bool> {
     wire::PeerReply::from_frame(reply)
         .map(|r| r.peer)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer reply"))
+}
+
+/// Room checkpoint reply (§11.3).
+pub fn parse_room_head_reply(reply: &Frame) -> io::Result<RoomHeadReply> {
+    if reply.kind != wire::ROOM_HEAD_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    RoomHeadReply::from_frame(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head reply"))
 }
 
 fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {

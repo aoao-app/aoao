@@ -172,6 +172,21 @@ fn removal_revises_the_treaty_and_cuts_off_the_member() {
     let pulled = bob_client.room_pull(&endpoints, room_id, NOW).unwrap();
     assert_eq!(pulled.sources, 0, "removed member must not pull");
 
+    // 4b. Nor does he get a checkpoint to rank sources by (§11.3).
+    let heads = bob_client.room_heads(&endpoints, room_id, NOW).unwrap();
+    assert!(
+        heads.iter().all(|(_, h)| h.is_none()),
+        "removed member must not read room checkpoints"
+    );
+    // The owner sees a consistent checkpoint on every access point.
+    let heads = owner_client.room_heads(&endpoints, room_id, NOW).unwrap();
+    assert_eq!(heads.len(), 3);
+    for (_, head) in &heads {
+        let head = head.as_ref().expect("owner checkpoint");
+        assert!(head.tree_size > 0);
+        assert_eq!(head.epoch, 1);
+    }
+
     // 5. Bob cannot decrypt what the owner sends after the removal.
     let after = group
         .encrypt(&owner_provider, &owner, b"after removal")

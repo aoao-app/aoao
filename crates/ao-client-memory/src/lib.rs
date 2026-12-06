@@ -15,7 +15,7 @@ use ao_client_core::host::{
 };
 use ao_core::event;
 use ao_core::identity::DeviceCert;
-use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
 
 pub type Key32 = [u8; 32];
 
@@ -585,6 +585,33 @@ impl Transport for MemTransport {
             .get(&ep.bytes)
             .map(|a| a.peers.contains(&q.ap_id))
             .unwrap_or(false))
+    }
+
+    /// Test double for ROOM_HEAD (§11.3): tree_size is the number of stored
+    /// events; root and epoch are placeholders because the core only ranks
+    /// sources by size.
+    fn room_head(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> TransportResult<RoomHeadReply> {
+        let s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let Some(room) = s
+            .aps
+            .get(&ep.bytes)
+            .and_then(|a| a.rooms.get(&head.room_id))
+        else {
+            return Err(TransportError::Fatal("no such room".into()));
+        };
+        Ok(RoomHeadReply {
+            tree_size: room.order.len() as u64,
+            root: [0; 32],
+            epoch: 0,
+        })
     }
 }
 

@@ -7,7 +7,7 @@
 use std::fmt;
 
 use ao_core::identity::DeviceCert;
-use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
 
 pub type Key32 = [u8; 32];
 
@@ -274,6 +274,13 @@ pub trait Transport: Send + Sync {
         pull: &RoomPull,
     ) -> TransportResult<Vec<Vec<u8>>>;
     fn peer_query(&self, ep: &Endpoint, cert: &DeviceCert, q: &PeerQuery) -> TransportResult<bool>;
+    /// Room checkpoint, so the core can pick one source before pulling (§11.3).
+    fn room_head(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        head: &RoomHead,
+    ) -> TransportResult<RoomHeadReply>;
 }
 
 /// Unix seconds. Tests use a settable clock; the core never calls `SystemTime`.

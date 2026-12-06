@@ -399,13 +399,24 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
             report_send(&out);
             Ok(())
         }
+        Some("remove-member") => {
+            let room = unhex(args.get(1).ok_or("room remove-member needs ROOM")?)?;
+            let room: [u8; 32] = room.try_into().map_err(|_| "room id must be 32 bytes")?;
+            let addr = args.get(2).ok_or("room remove-member needs ADDRESS")?;
+            let member = identity::parse_address(addr).map_err(err)?;
+            let out = client
+                .remove_member(room, member, client.now())
+                .map_err(err)?;
+            report_send(&out);
+            Ok(())
+        }
         Some("pull") => {
             let room = unhex(args.get(1).ok_or("room pull needs ROOM")?)?;
             let room: [u8; 32] = room.try_into().map_err(|_| "room id must be 32 bytes")?;
             let out = client.room_pull(room, client.now()).map_err(err)?;
             println!(
-                "applied={} sources={} decrypted={}",
-                out.applied, out.sources, out.decrypted
+                "applied={} sources={} decrypted={} treaty_updates={}",
+                out.applied, out.sources, out.decrypted, out.treaty_updates
             );
             for ev in client.room_events(room, 50).map_err(err)? {
                 print_event(&ev);
@@ -413,7 +424,7 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some(other) => Err(format!(
-            "room {other}: expected create|ls|show|import|send|pull|messages|add-member"
+            "room {other}: expected create|ls|show|import|send|pull|messages|add-member|remove-member"
         )),
     }
 }

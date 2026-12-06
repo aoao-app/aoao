@@ -18,7 +18,7 @@ use ao_core::session::ContactCard;
 use ed25519_dalek::SigningKey;
 
 use crate::transport::Wire;
-use crate::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use crate::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
 
 pub use crate::transport::endpoint_bytes;
 
@@ -42,6 +42,10 @@ pub struct PullReport {
     pub applied: usize,
     pub sources: usize,
 }
+
+/// One source's checkpoint answer, or `None` when it refused (down, not a
+/// member, or no such room).
+pub type RoomHeads = Vec<(Vec<u8>, Option<RoomHeadReply>)>;
 
 /// Outcome of pushing one room event to the ap_set.
 #[derive(Clone, Debug, Default)]
@@ -447,6 +451,25 @@ impl Client {
             }
         }
         Ok(report)
+    }
+
+    /// Ask every source for its room checkpoint (§11.3), in the given order.
+    /// A source that refuses (down, not a member, no such room) yields None so
+    /// callers can still rank the ones that answered.
+    pub fn room_heads(
+        &self,
+        endpoints: &[Vec<u8>],
+        room_id: [u8; 32],
+        now: u64,
+    ) -> Result<RoomHeads, Error> {
+        let cert = self.device_cert(now)?;
+        Ok(endpoints
+            .iter()
+            .map(|ep| {
+                let head = self.wire.room_head(ep, &cert, &RoomHead { room_id }).ok();
+                (ep.clone(), head)
+            })
+            .collect())
     }
 
     /// Pull room events from every access point, merge by (writer, seq), and
