@@ -9,7 +9,9 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 COPY --from=planner /src/recipe.json ./
-RUN cargo chef cook --release --recipe-path recipe.json
+# cook 的包选择与 --locked 必须与下面的 build 完全一致：resolver=2 下不同的
+# 包/feature 集合会改变 cargo 指纹，cook 编好的依赖会全部作废重编。
+RUN cargo chef cook --release --locked -p ao-ap -p ao-check --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release --locked -p ao-ap -p ao-check

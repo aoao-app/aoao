@@ -58,7 +58,7 @@ jobs:
       - name: 测试
         run: cargo test --workspace --locked
 
-  # 只做构建并暖 GHA 层缓存，推 staging 标签；正式标签由 publish 在测试通过后打
+  # 只做构建并暖 registry 层缓存，推 staging 标签；正式标签由 publish 在测试通过后打
   build:
     name: 构建（暖缓存）
     needs: lint
@@ -124,8 +124,10 @@ jobs:
           push: ${{ steps.push-decision.outputs.should-push }}
           tags: ${{ steps.image-path.outputs.full-image }}:staging-${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ steps.image-path.outputs.full-image }}:buildcache
+          # 只有会推送的 run（push 事件或手动强制）才写缓存：PR 未登录，写会失败。
+          # registry 缓存不受 GHA 10GB 配额约束，cook 层不会被挤出。
+          cache-to: ${{ steps.push-decision.outputs.should-push == 'true' && format('type=registry,ref={0}:buildcache,mode=max', steps.image-path.outputs.full-image) || '' }}
           # 单 manifest index，publish 用 imagetools 复制 manifests 时不会歧义
           provenance: false
 
