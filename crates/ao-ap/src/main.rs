@@ -38,6 +38,10 @@ use ed25519_dalek::SigningKey;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct Config {
     transport: String,
     listen: SocketAddr,
@@ -138,6 +142,9 @@ fn main() {
             println!("ao-ap transport iroh listening on {}", config.iroh_listen);
             println!("ao-ap endpoint_id {}", handle.endpoint_id_hex());
             println!("ao-ap address {}", address(&handle.ap_id));
+            if let Some(hint) = handle.own_hint_bytes() {
+                println!("ao-ap hint {}", hex(&hint));
+            }
             for a in handle.direct_addrs() {
                 println!("ao-ap direct {a}");
             }

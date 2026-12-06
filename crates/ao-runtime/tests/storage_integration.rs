@@ -31,6 +31,7 @@ fn hint(ap_id: [u8; 32], signer: &SigningKey) -> EndpointHint {
         http: vec!["https://ap.example.com".into()],
         issued_at: NOW,
         expires_at: NOW + 30 * 86_400,
+        retention: None,
         sig: [0; 64],
     };
     h.sign(signer).unwrap();

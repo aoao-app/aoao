@@ -1,0 +1,88 @@
+:root {
+  color-scheme: dark;
+  --bg: #14161a;
+  --panel: #1b1e24;
+  --line: #2a2f38;
+  --text: #e7e9ee;
+  --muted: #8b93a1;
+  --accent: #5b8cff;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+}
+
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.id { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.label { color: var(--muted); font-size: 12px; }
+code { color: var(--accent); overflow: hidden; text-overflow: ellipsis; }
+.status { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+
+main { flex: 1; display: flex; min-height: 0; }
+
+aside {
+  width: 300px;
+  border-right: 1px solid var(--line);
+  padding: 12px;
+  overflow-y: auto;
+}
+
+aside h2 { font-size: 12px; color: var(--muted); text-transform: uppercase; margin: 16px 0 8px; }
+aside ul { list-style: none; margin: 0; padding: 0; }
+aside li { padding: 6px 8px; border-radius: 6px; cursor: pointer; word-break: break-all; }
+aside li:hover, aside li.active { background: #232833; }
+
+form { display: flex; gap: 6px; margin-top: 8px; }
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #12141a;
+  color: var(--text);
+}
+button {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--accent);
+  color: white;
+  cursor: pointer;
+}
+button.ghost { background: transparent; color: var(--muted); }
+button:hover { filter: brightness(1.1); }
+
+.chat { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.peer { padding: 12px 16px; border-bottom: 1px solid var(--line); color: var(--muted); }
+#messages { flex: 1; overflow-y: auto; list-style: none; margin: 0; padding: 16px; }
+#messages li { margin-bottom: 10px; max-width: 72%; }
+#messages .who { font-size: 11px; color: var(--muted); }
+#messages .bubble {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #232833;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+#messages li.mine { margin-left: auto; text-align: right; }
+#messages li.mine .bubble { background: #2b3f66; }
+#send { padding: 12px 16px; border-top: 1px solid var(--line); }
+.notice { min-height: 20px; padding: 0 16px 10px; color: var(--muted); font-size: 12px; }

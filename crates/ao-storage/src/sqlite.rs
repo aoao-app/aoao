@@ -183,9 +183,7 @@ impl Storage for SqliteStorage {
             }
             Some(next) => {
                 let next = seq(next)?;
-                if seq_no > next {
-                    AppendEvent::Gap
-                } else if seq_no < next {
+                if seq_no < next {
                     let existing: Option<Vec<u8>> = tx
                         .query_row(
                             "SELECT event_id FROM events WHERE writer = ?1 AND seq = ?2",
@@ -210,7 +208,19 @@ impl Storage for SqliteStorage {
                             AppendEvent::Duplicate
                         }
                         Some(_) => AppendEvent::Fork,
-                        None => AppendEvent::Fork,
+                        None => {
+                            // A late arrival filling a hole: it is new, not a fork.
+                            insert_event(
+                                &tx,
+                                recipient,
+                                writer,
+                                seq_no,
+                                event_id,
+                                raw,
+                                received_at,
+                            )?;
+                            AppendEvent::Accepted
+                        }
                     }
                 } else {
                     insert_event(&tx, recipient, writer, seq_no, event_id, raw, received_at)?;
@@ -360,7 +370,9 @@ impl Storage for SqliteStorage {
         raw: &[u8],
         received_at: u64,
     ) -> Result<bool> {
-        let n = self.write().execute(
+        let mut conn = self.write();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "INSERT OR IGNORE INTO room_events \
              (room_id, writer, seq, kind, raw, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -372,6 +384,19 @@ impl Storage for SqliteStorage {
                 received_at as i64
             ],
         )?;
+        if n == 1 {
+            // The writer's seq space is device-wide: a room event advances the
+            // same watermark that direct-message appends consult, otherwise a
+            // later direct message would look like a gap to this AP.
+            tx.execute(
+                "INSERT INTO writers (writer, next_seq, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (writer) DO UPDATE SET \
+                 next_seq = MAX(writers.next_seq, excluded.next_seq), \
+                 updated_at = excluded.updated_at",
+                params![writer.as_slice(), (seq_no + 1) as i64, received_at as i64],
+            )?;
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -790,7 +815,8 @@ fn insert_event(
     )?;
     tx.execute(
         "INSERT INTO writers (writer, next_seq, updated_at) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (writer) DO UPDATE SET next_seq = excluded.next_seq, \
+         ON CONFLICT (writer) DO UPDATE SET \
+         next_seq = MAX(writers.next_seq, excluded.next_seq), \
          updated_at = excluded.updated_at",
         params![writer.as_slice(), (seq_no + 1) as i64, received_at as i64],
     )?;

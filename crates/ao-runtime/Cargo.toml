@@ -19,6 +19,8 @@ iroh = "1.6"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "net"] }
 hyper = { version = "1", features = ["server", "http1", "http2", "client"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "client-legacy", "http1", "http2"] }
+hyper-rustls = { version = "0.27", features = ["http1", "webpki-roots", "aws-lc-rs"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
 http-body-util = "0.1"
 
 [dev-dependencies]

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <title>aoao</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <div class="id">
+      <span class="label">地址</span>
+      <code id="address">…</code>
+      <button id="copy-address" class="ghost" title="复制地址">复制</button>
+    </div>
+    <div class="status">
+      <span id="queue">0 待投递</span>
+      <button id="pull">拉取</button>
+      <button id="tick" class="ghost">补投</button>
+    </div>
+  </header>
+
+  <main>
+    <aside>
+      <section>
+        <h2>联系人</h2>
+        <ul id="contacts"></ul>
+        <form id="add-contact">
+          <input id="card-hex" placeholder="粘贴对方名片(hex)" />
+          <button>添加</button>
+        </form>
+      </section>
+      <section>
+        <h2>接入点</h2>
+        <form id="add-aps">
+          <input id="aps-hex" placeholder="AP hint(hex)，逗号分隔" />
+          <button>设置</button>
+        </form>
+      </section>
+      <section>
+        <h2>房间</h2>
+        <ul id="rooms"></ul>
+        <form id="create-room">
+          <input id="room-name" placeholder="房间名" />
+          <input id="room-members" placeholder="成员地址，逗号分隔" />
+          <button>建群</button>
+        </form>
+      </section>
+    </aside>
+
+    <section class="chat">
+      <div id="peer" class="peer">未选择联系人</div>
+      <ol id="messages"></ol>
+      <form id="send">
+        <input id="text" placeholder="输入消息" autocomplete="off" />
+        <button>发送</button>
+      </form>
+      <div id="notice" class="notice"></div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

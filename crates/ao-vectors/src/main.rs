@@ -410,6 +410,7 @@ fn session_vectors() {
         push_endpoint: None,
         version: 1,
         updated_at: 1_767_225_600,
+        key_package: None,
         sig: [0; 64],
     };
     card.sign(&SigningKey::from_bytes(&[0x41u8; 32])).unwrap();

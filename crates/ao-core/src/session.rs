@@ -160,6 +160,9 @@ pub struct ContactCard {
     pub push_endpoint: Option<Vec<u8>>,
     pub version: u64,
     pub updated_at: u64,
+    /// MLS KeyPackage (§8.3), so a peer can add this device to a room without
+    /// a separate out-of-band exchange. Absent before MLS is set up.
+    pub key_package: Option<Vec<u8>>,
     pub sig: [u8; 64],
 }
 
@@ -182,6 +185,9 @@ impl ContactCard {
         ];
         if let Some(p) = &self.push_endpoint {
             entries.push((2, Value::Bytes(p.clone())));
+        }
+        if let Some(kp) = &self.key_package {
+            entries.push((8, Value::Bytes(kp.clone())));
         }
         Value::int_map(entries)
     }
@@ -229,6 +235,10 @@ impl ContactCard {
                 .get(4)
                 .and_then(Value::as_uint)
                 .ok_or(Error::BadField("updated_at"))?,
+            key_package: match v.get(8) {
+                None => None,
+                Some(x) => Some(x.as_bytes().ok_or(Error::BadField("key_package"))?.to_vec()),
+            },
             sig: fixed64(v.get(5).ok_or(Error::BadField("sig"))?)?,
         })
     }
@@ -335,6 +345,7 @@ mod tests {
             push_endpoint: None,
             version: 1,
             updated_at: 100,
+            key_package: None,
             sig: [0; 64],
         };
         card.sign(&key(1)).unwrap();

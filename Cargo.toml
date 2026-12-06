@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/ao-core", "crates/ao-vectors", "crates/ao-runtime", "crates/ao-ap", "crates/ao-transport", "crates/ao-netcheck", "crates/ao-check", "crates/ao-mls", "crates/ao-storage"]
+# The Tauri shell builds for Windows only (cross-compiled) and needs system
+# libraries on the host target; keep it out of the library workspace.
+exclude = ["crates/ao-client-desktop"]
+members = ["crates/ao-core", "crates/ao-vectors", "crates/ao-runtime", "crates/ao-ap", "crates/ao-transport", "crates/ao-netcheck", "crates/ao-check", "crates/ao-mls", "crates/ao-storage", "crates/ao-client-core", "crates/ao-client-memory", "crates/ao-client-native", "crates/ao-client-cli"]
 
 [workspace.package]
 version = "0.0.0"

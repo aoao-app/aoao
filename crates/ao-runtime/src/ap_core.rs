@@ -665,6 +665,17 @@ impl ApCore {
             }
         }
 
+        eprintln!(
+            "ao-ap: push accepted={:?} rejected={:?}",
+            accepted
+                .iter()
+                .map(|(w, s)| format!(
+                    "{}:{s}",
+                    w.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                ))
+                .collect::<Vec<_>>(),
+            rejected
+        );
         PushAck {
             accepted,
             rejected,

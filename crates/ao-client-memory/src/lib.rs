@@ -1,0 +1,595 @@
+//! In-memory host implementations: storage, keystore, transport, clock, random.
+//!
+//! Test infrastructure, not product code: scenario tests drive `ao-client-core`
+//! with these, and the transport simulates any number of access points with
+//! per-endpoint outage injection, so delivery, retry and AP switching all run
+//! without sockets or disks.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use ao_client_core::host::{
+    Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, OutboxRow, PushReply, Random,
+    RoomAck, RoomRow, Storage, Transport, TransportError, TransportResult,
+};
+use ao_core::event;
+use ao_core::identity::DeviceCert;
+use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+
+pub type Key32 = [u8; 32];
+
+// ---------------------------------------------------------------- storage
+
+#[derive(Default)]
+struct State {
+    meta: HashMap<String, Vec<u8>>,
+    events: Vec<EventRow>,
+    contacts: HashMap<Key32, ContactRow>,
+    sessions: HashMap<Key32, (Vec<Vec<u8>>, u64)>,
+    rooms: HashMap<Key32, RoomRow>,
+    outbox: HashMap<u64, OutboxRow>,
+    next_outbox: u64,
+    credentials: HashMap<(String, Key32), (Vec<u8>, u64)>,
+}
+
+#[derive(Default)]
+pub struct MemStorage {
+    state: Mutex<State>,
+}
+
+impl MemStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Storage for MemStorage {
+    fn schema_version(&self) -> Result<u32, Error> {
+        Ok(1)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.lock().meta.get(key).cloned())
+    }
+
+    fn set_meta(&self, key: &str, value: &[u8]) -> Result<(), Error> {
+        self.lock().meta.insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    fn head(&self, writer: &Key32) -> Result<u64, Error> {
+        let s = self.lock();
+        Ok(s.events
+            .iter()
+            .filter(|e| &e.writer == writer)
+            .map(|e| e.seq + 1)
+            .max()
+            .unwrap_or(0))
+    }
+
+    fn put_event(&self, row: &EventRow) -> Result<Append, Error> {
+        let mut s = self.lock();
+        if let Some(existing) = s
+            .events
+            .iter()
+            .find(|e| e.writer == row.writer && e.seq == row.seq)
+        {
+            return Ok(if existing.id == row.id {
+                Append::Duplicate
+            } else {
+                Append::Fork
+            });
+        }
+        // seq is device-wide across direct messages and room events, so a hole
+        // is a seq used on another channel, not corruption. Accept it.
+        s.events.push(row.clone());
+        Ok(Append::Applied)
+    }
+
+    fn events(&self, writer: &Key32, from_seq: u64, limit: usize) -> Result<Vec<EventRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<EventRow> = s
+            .events
+            .iter()
+            .filter(|e| &e.writer == writer && e.seq >= from_seq)
+            .cloned()
+            .collect();
+        out.sort_by_key(|e| e.seq);
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn writers(&self) -> Result<Vec<(Key32, u64)>, Error> {
+        let s = self.lock();
+        let mut map: HashMap<Key32, u64> = HashMap::new();
+        for e in &s.events {
+            let entry = map.entry(e.writer).or_insert(0);
+            *entry = (*entry).max(e.seq + 1);
+        }
+        let mut out: Vec<(Key32, u64)> = map.into_iter().collect();
+        out.sort_by_key(|a| a.0);
+        Ok(out)
+    }
+
+    fn recent_events(&self, limit: usize) -> Result<Vec<EventRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<EventRow> = s.events.iter().filter(|e| e.room.is_none()).cloned().collect();
+        out.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn put_contact(&self, row: &ContactRow) -> Result<(), Error> {
+        self.lock().contacts.insert(row.member, row.clone());
+        Ok(())
+    }
+
+    fn contact(&self, member: &Key32) -> Result<Option<ContactRow>, Error> {
+        Ok(self.lock().contacts.get(member).cloned())
+    }
+
+    fn contacts(&self) -> Result<Vec<ContactRow>, Error> {
+        Ok(self.lock().contacts.values().cloned().collect())
+    }
+
+    fn put_session(&self, peer: &Key32, ap_set: &[Vec<u8>], epoch: u64) -> Result<(), Error> {
+        self.lock().sessions.insert(*peer, (ap_set.to_vec(), epoch));
+        Ok(())
+    }
+
+    fn session(&self, peer: &Key32) -> Result<Option<(Vec<Vec<u8>>, u64)>, Error> {
+        Ok(self.lock().sessions.get(peer).cloned())
+    }
+
+    fn put_room(&self, row: &RoomRow) -> Result<(), Error> {
+        self.lock().rooms.insert(row.room_id, row.clone());
+        Ok(())
+    }
+
+    fn room(&self, room_id: &Key32) -> Result<Option<RoomRow>, Error> {
+        Ok(self.lock().rooms.get(room_id).cloned())
+    }
+
+    fn rooms(&self) -> Result<Vec<RoomRow>, Error> {
+        Ok(self.lock().rooms.values().cloned().collect())
+    }
+
+    fn room_events(&self, room_id: &Key32, limit: usize) -> Result<Vec<EventRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<EventRow> = s
+            .events
+            .iter()
+            .filter(|e| e.room.as_ref() == Some(room_id))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.writer.cmp(&b.writer).then(a.seq.cmp(&b.seq)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn room_writers(&self, room_id: &Key32) -> Result<Vec<(Key32, u64)>, Error> {
+        let s = self.lock();
+        let mut map: HashMap<Key32, u64> = HashMap::new();
+        for e in &s.events {
+            if e.room.as_ref() != Some(room_id) {
+                continue;
+            }
+            let entry = map.entry(e.writer).or_insert(0);
+            *entry = (*entry).max(e.seq + 1);
+        }
+        let mut out: Vec<(Key32, u64)> = map.into_iter().collect();
+        out.sort_by_key(|a| a.0);
+        Ok(out)
+    }
+
+    fn enqueue(
+        &self,
+        event_raw: &[u8],
+        recipient: &Key32,
+        targets: &[Vec<u8>],
+        now: u64,
+        room: Option<&Key32>,
+    ) -> Result<u64, Error> {
+        let mut s = self.lock();
+        s.next_outbox += 1;
+        let id = s.next_outbox;
+        s.outbox.insert(
+            id,
+            OutboxRow {
+                id,
+                event_raw: event_raw.to_vec(),
+                recipient: *recipient,
+                targets: targets.to_vec(),
+                attempts: 0,
+                next_try_at: now,
+                room: room.copied(),
+            },
+        );
+        Ok(id)
+    }
+
+    fn due(&self, now: u64, limit: usize) -> Result<Vec<OutboxRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<OutboxRow> = s
+            .outbox
+            .values()
+            .filter(|r| r.next_try_at <= now)
+            .cloned()
+            .collect();
+        out.sort_by_key(|r| r.id);
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn reschedule(&self, id: u64, attempts: u32, next_try_at: u64) -> Result<(), Error> {
+        if let Some(row) = self.lock().outbox.get_mut(&id) {
+            row.attempts = attempts;
+            row.next_try_at = next_try_at;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, id: u64) -> Result<(), Error> {
+        self.lock().outbox.remove(&id);
+        Ok(())
+    }
+
+    fn outbox_len(&self) -> Result<u64, Error> {
+        Ok(self.lock().outbox.len() as u64)
+    }
+
+    fn outbox_rows(&self, limit: usize) -> Result<Vec<OutboxRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<OutboxRow> = s.outbox.values().cloned().collect();
+        out.sort_by_key(|r| r.id);
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn put_credential(
+        &self,
+        kind: &str,
+        member: &Key32,
+        _ap_id: &Key32,
+        raw: &[u8],
+        expires_at: u64,
+    ) -> Result<(), Error> {
+        self.lock()
+            .credentials
+            .insert((kind.to_owned(), *member), (raw.to_vec(), expires_at));
+        Ok(())
+    }
+
+    fn credential(&self, kind: &str, member: &Key32) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        Ok(self
+            .lock()
+            .credentials
+            .get(&(kind.to_owned(), *member))
+            .cloned())
+    }
+}
+
+// ---------------------------------------------------------------- keystore
+
+#[derive(Default)]
+pub struct MemKeystore {
+    secrets: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl MemKeystore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seed a secret before the client opens (tests only).
+    pub fn preload(&self, name: &str, secret: &[u8]) {
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), secret.to_vec());
+    }
+}
+
+impl Keystore for MemKeystore {
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned())
+    }
+
+    fn store(&self, name: &str, secret: &[u8]) -> Result<(), Error> {
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), secret.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<(), Error> {
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------------- clocks
+
+#[derive(Default)]
+pub struct FixedClock {
+    now: AtomicU64,
+}
+
+impl FixedClock {
+    pub fn new(now: u64) -> Self {
+        Self {
+            now: AtomicU64::new(now),
+        }
+    }
+
+    pub fn set(&self, now: u64) {
+        self.now.store(now, Ordering::SeqCst);
+    }
+
+    pub fn advance(&self, secs: u64) {
+        self.now.fetch_add(secs, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+/// Deterministic filler: a counter mixed into every byte. Good enough for
+/// seeds in tests; never use it in production.
+#[derive(Default)]
+pub struct CounterRandom {
+    counter: AtomicU64,
+}
+
+impl CounterRandom {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Random for CounterRandom {
+    fn fill(&self, buf: &mut [u8]) {
+        let n = self.counter.fetch_add(1, Ordering::SeqCst);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((n as usize).wrapping_mul(31).wrapping_add(i) & 0xff) as u8;
+        }
+    }
+}
+
+// -------------------------------------------------------------- transport
+
+#[derive(Default)]
+struct RoomAp {
+    treaty: Option<Vec<u8>>,
+    /// (writer, seq) -> raw
+    events: HashMap<(Key32, u64), Vec<u8>>,
+    order: Vec<(Key32, u64)>,
+}
+
+#[derive(Default)]
+struct Ap {
+    /// recipient -> (writer, seq) -> raw
+    inbox: HashMap<Key32, HashMap<(Key32, u64), Vec<u8>>>,
+    rooms: HashMap<Key32, RoomAp>,
+    peers: HashSet<Key32>,
+}
+
+#[derive(Default)]
+struct MemState {
+    aps: HashMap<Vec<u8>, Ap>,
+    down: HashSet<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub struct MemTransport {
+    state: Mutex<MemState>,
+}
+
+impl MemTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Make an endpoint unreachable (network outage, node down).
+    pub fn down(&self, endpoint: &[u8]) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .down
+            .insert(endpoint.to_vec());
+    }
+
+    pub fn up(&self, endpoint: &[u8]) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .down
+            .remove(endpoint);
+    }
+
+    /// Number of events one access point holds for one recipient.
+    pub fn inbox_len(&self, endpoint: &[u8], recipient: &Key32) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aps
+            .get(endpoint)
+            .and_then(|a| a.inbox.get(recipient))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    pub fn room_len(&self, endpoint: &[u8], room_id: &Key32) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aps
+            .get(endpoint)
+            .and_then(|a| a.rooms.get(room_id))
+            .map(|r| r.order.len())
+            .unwrap_or(0)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Transport for MemTransport {
+    fn push(&self, ep: &Endpoint, _cert: &DeviceCert, push: &Push) -> TransportResult<PushReply> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let ap = s.aps.entry(ep.bytes.clone()).or_default();
+        let inbox = ap.inbox.entry(push.recipient).or_default();
+        let mut reply = PushReply::default();
+        for raw in &push.events {
+            let Ok(d) = event::decode_and_verify(raw) else {
+                return Err(TransportError::Fatal("bad event".into()));
+            };
+            inbox.insert((d.event.writer, d.event.seq), raw.clone());
+            reply.accepted.push((d.event.writer, d.event.seq));
+        }
+        reply.delivered = true;
+        Ok(reply)
+    }
+
+    fn pull(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        pull: &Pull,
+    ) -> TransportResult<Vec<Vec<u8>>> {
+        let s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let Some(ap) = s.aps.get(&ep.bytes) else {
+            return Ok(Vec::new());
+        };
+        let Some(inbox) = ap.inbox.get(&pull.recipient) else {
+            return Ok(Vec::new());
+        };
+        let cursors: HashMap<Key32, u64> = pull.cursors.iter().copied().collect();
+        let mut out: Vec<((Key32, u64), Vec<u8>)> = inbox
+            .iter()
+            .filter(|((w, seq), _)| *seq >= cursors.get(w).copied().unwrap_or(0))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        out.sort_by_key(|a| a.0);
+        Ok(out.into_iter().map(|(_, raw)| raw).collect())
+    }
+
+    fn pull_ack(&self, ep: &Endpoint, _cert: &DeviceCert, ack: &PullAck) -> TransportResult<u64> {
+        if self.lock().down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        // The in-memory access point keeps everything; the acknowledgement is
+        // recorded nowhere because nothing is deleted in tests.
+        let _ = ack;
+        Ok(0)
+    }
+
+    fn room_push(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        push: &RoomPush,
+    ) -> TransportResult<RoomAck> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let ap = s.aps.entry(ep.bytes.clone()).or_default();
+        let room = ap.rooms.entry(push.room_id).or_default();
+        if let Some(t) = &push.treaty {
+            room.treaty = Some(t.clone());
+        }
+        let mut ack = RoomAck::default();
+        for raw in &push.events {
+            let Ok(d) = event::decode_and_verify(raw) else {
+                return Err(TransportError::Fatal("bad room event".into()));
+            };
+            let key = (d.event.writer, d.event.seq);
+            if room.events.insert(key, raw.clone()).is_none() {
+                room.order.push(key);
+            }
+            ack.accepted.push(key);
+        }
+        Ok(ack)
+    }
+
+    fn room_pull(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        pull: &RoomPull,
+    ) -> TransportResult<Vec<Vec<u8>>> {
+        let s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let Some(room) = s
+            .aps
+            .get(&ep.bytes)
+            .and_then(|a| a.rooms.get(&pull.room_id))
+        else {
+            return Ok(Vec::new());
+        };
+        let cursors: HashMap<Key32, u64> = pull.cursors.iter().copied().collect();
+        let mut out = Vec::new();
+        for (w, seq) in &room.order {
+            if *seq >= cursors.get(w).copied().unwrap_or(0) {
+                if let Some(raw) = room.events.get(&(*w, *seq)) {
+                    out.push(raw.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn peer_query(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        q: &PeerQuery,
+    ) -> TransportResult<bool> {
+        let s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        Ok(s.aps
+            .get(&ep.bytes)
+            .map(|a| a.peers.contains(&q.ap_id))
+            .unwrap_or(false))
+    }
+}
+
+/// Mark two in-memory access points as peers (§10.7); test setup only.
+pub fn set_peer(transport: &MemTransport, a: &[u8], b: Key32) {
+    transport
+        .lock()
+        .aps
+        .entry(a.to_vec())
+        .or_default()
+        .peers
+        .insert(b);
+}

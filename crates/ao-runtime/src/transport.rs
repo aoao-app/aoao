@@ -18,6 +18,21 @@ pub type RoomAck = (Vec<([u8; 32], u64)>, Vec<u64>);
 
 /// Synchronous transport surface. It carries already-built frames, so the
 /// protocol logic in [`crate::Client`] is identical on both transports.
+/// Result of one push attempt, including the access point's reject codes so the
+/// client can show "unreachable / refused / retry" instead of a bare failure.
+#[derive(Clone, Debug, Default)]
+pub struct PushOutcome {
+    /// Any event was accepted, or the access point already had it.
+    pub delivered: bool,
+    /// Migration pointer returned with a NotAttached rejection.
+    pub redirect: Option<Vec<u8>>,
+    /// Per-event reject codes from the PushAck (0x04 seq gap, 0x02 bad
+    /// signature, ...).
+    pub rejected: Vec<u64>,
+    /// Connection-level error frame code (0x17 NotAttached, 0x18 blocked, ...).
+    pub code: Option<u64>,
+}
+
 pub trait Wire: Send + Sync {
     /// `(delivered, redirect)` exactly as the client counts it.
     fn push(
@@ -25,7 +40,7 @@ pub trait Wire: Send + Sync {
         endpoint: &[u8],
         cert: &DeviceCert,
         push: &Push,
-    ) -> io::Result<(bool, Option<Vec<u8>>)>;
+    ) -> io::Result<PushOutcome>;
 
     /// Events returned for the caller's cursors.
     fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>>;
@@ -80,7 +95,7 @@ impl Wire for TcpWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         push: &Push,
-    ) -> io::Result<(bool, Option<Vec<u8>>)> {
+    ) -> io::Result<PushOutcome> {
         let mut stream = connect(endpoint, cert)?;
         let bytes = push
             .to_frame()
@@ -181,26 +196,29 @@ pub fn hello_bytes(cert: &DeviceCert) -> io::Result<Vec<u8>> {
 }
 
 /// Reply semantics shared by both transports.
-pub fn parse_push_reply(reply: &Frame) -> io::Result<(bool, Option<Vec<u8>>)> {
+pub fn parse_push_reply(reply: &Frame) -> io::Result<PushOutcome> {
     match reply.kind {
         wire::PUSH_ACK => {
             let ack = wire::PushAck::from_frame(reply)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ack"))?;
             // An ACK with nothing accepted and nothing rejected means the
             // access point already had this exact event: idempotent success.
-            Ok((
-                !ack.accepted.is_empty() || ack.rejected.is_empty(),
-                ack.redirect,
-            ))
+            Ok(PushOutcome {
+                delivered: !ack.accepted.is_empty() || ack.rejected.is_empty(),
+                redirect: ack.redirect,
+                rejected: ack.rejected,
+                code: None,
+            })
         }
         wire::ERROR => {
             let err = wire::ErrorReply::from_frame(reply)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "error reply"))?;
-            if err.code == ao_core::ErrorCode::NotAttached.as_u8() as u64 {
-                Ok((false, err.redirect))
-            } else {
-                Err(io::Error::other("rejected"))
-            }
+            Ok(PushOutcome {
+                delivered: false,
+                redirect: err.redirect,
+                rejected: vec![err.code],
+                code: Some(err.code),
+            })
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,

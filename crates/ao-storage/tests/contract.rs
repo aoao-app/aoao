@@ -83,12 +83,13 @@ fn events_are_append_only_and_deduplicated() {
             .unwrap(),
         AppendEvent::Fork
     );
-    // A jump leaves a gap that the runtime must reject.
+    // A jump is accepted: seq is device-wide, so the hole belongs to another
+    // channel (room events share the number space). The hole fills on pull.
     assert_eq!(
         store
             .append_event(&recipient, &writer, 9, &key(11), b"later", 103)
             .unwrap(),
-        AppendEvent::Gap
+        AppendEvent::Accepted
     );
     assert_eq!(
         store

@@ -1,0 +1,587 @@
+//! SQLite implementation of the client-side `Storage` contract.
+//!
+//! Raw CBOR in BLOB columns; verification never reads a column. `events` is
+//! append-only and a trigger enforces it. Schema version lives in
+//! `PRAGMA user_version`; migrations run in order inside one transaction.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use ao_client_core::host::{
+    Append, ContactRow, Error, EventRow, OutboxRow, Result, RoomRow, Storage,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub type Key32 = [u8; 32];
+
+const MIGRATIONS: &[&str] = &[
+    // v1
+    r#"
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+
+    CREATE TABLE events(
+        writer      BLOB    NOT NULL,
+        seq         INTEGER NOT NULL,
+        id          BLOB    NOT NULL,
+        kind        INTEGER NOT NULL,
+        scope       BLOB    NOT NULL, -- empty = direct log, else room_id
+        raw         BLOB    NOT NULL,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY(writer, seq, scope)
+    );
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+
+    CREATE TABLE contacts(
+        member     BLOB PRIMARY KEY,
+        card_raw   BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE sessions(
+        peer   BLOB PRIMARY KEY,
+        ap_set BLOB NOT NULL,
+        epoch  INTEGER NOT NULL
+    );
+
+    CREATE TABLE rooms(
+        room_id    BLOB PRIMARY KEY,
+        treaty_raw BLOB NOT NULL,
+        epoch      INTEGER NOT NULL,
+        archived   INTEGER
+    );
+
+    CREATE TABLE outbox(
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_raw   BLOB    NOT NULL,
+        recipient   BLOB    NOT NULL,
+        targets     BLOB    NOT NULL,
+        attempts    INTEGER NOT NULL,
+        next_try_at INTEGER NOT NULL,
+        scope       BLOB
+    );
+    CREATE INDEX outbox_due ON outbox(next_try_at);
+
+    CREATE TABLE credentials(
+        kind       TEXT NOT NULL,
+        member     BLOB NOT NULL,
+        ap_id      BLOB NOT NULL,
+        raw        BLOB NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY(kind, member)
+    );
+    "#,
+];
+
+pub struct SqliteClientStorage {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteClientStorage {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).map_err(db)?;
+        Self::init(conn)
+    }
+
+    pub fn open_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(db)?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(db)?;
+        let mut conn = conn;
+        let current: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db)?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+            let tx = conn.transaction().map_err(db)?;
+            tx.execute_batch(sql).map_err(db)?;
+            tx.pragma_update(None, "user_version", (i + 1) as u32)
+                .map_err(db)?;
+            tx.commit().map_err(db)?;
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn db(e: rusqlite::Error) -> Error {
+    Error::Backend(e.to_string())
+}
+
+fn scope(room: Option<&Key32>) -> Vec<u8> {
+    room.map(|r| r.to_vec()).unwrap_or_default()
+}
+
+impl Storage for SqliteClientStorage {
+    fn schema_version(&self) -> Result<u32> {
+        self.lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.lock()
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db)
+    }
+
+    fn set_meta(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn head(&self, writer: &Key32) -> Result<u64> {
+        let next: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE writer = ?1",
+                params![writer.as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        Ok(next.map(|n| n as u64 + 1).unwrap_or(0))
+    }
+
+    fn put_event(&self, row: &EventRow) -> Result<Append> {
+        let conn = self.lock();
+        let existing: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT id FROM events WHERE writer = ?1 AND seq = ?2",
+                params![row.writer.as_slice(), row.seq as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some(id) = existing {
+            return Ok(if id == row.id {
+                Append::Duplicate
+            } else {
+                Append::Fork
+            });
+        }
+        // seq is device-wide and shared by direct messages and room events, so
+        // a hole here means a seq consumed on another channel, not corruption.
+        // Accept out-of-order delivery; duplicates are caught above by
+        // (writer, seq) + id, and the hole is filled by a later pull.
+        conn.execute(
+            "INSERT INTO events(writer, seq, id, kind, scope, raw, received_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.writer.as_slice(),
+                row.seq as i64,
+                row.id.as_slice(),
+                row.kind as i64,
+                scope(row.room.as_ref()),
+                row.raw,
+                row.received_at as i64,
+            ],
+        )
+        .map_err(db)?;
+        Ok(Append::Applied)
+    }
+
+    fn events(&self, writer: &Key32, from_seq: u64, limit: usize) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer, seq, id, kind, scope, raw, received_at
+                 FROM events WHERE writer = ?1 AND seq >= ?2
+                 ORDER BY seq LIMIT ?3",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(
+                params![writer.as_slice(), from_seq as i64, limit as i64],
+                event_from_row,
+            )
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn writers(&self) -> Result<Vec<(Key32, u64)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT writer, MAX(seq) FROM events GROUP BY writer")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let w: Vec<u8> = r.get(0)?;
+                let max: i64 = r.get(1)?;
+                Ok((fixed32(&w)?, max as u64 + 1))
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn recent_events(&self, limit: usize) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer, seq, id, kind, scope, raw, received_at
+                 FROM events WHERE scope = X'' ORDER BY received_at DESC LIMIT ?1",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![limit as i64], event_from_row)
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn put_contact(&self, row: &ContactRow) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO contacts(member, card_raw, updated_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(member) DO UPDATE SET
+                   card_raw = excluded.card_raw, updated_at = excluded.updated_at",
+                params![row.member.as_slice(), row.card_raw, row.updated_at as i64],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn contact(&self, member: &Key32) -> Result<Option<ContactRow>> {
+        self.lock()
+            .query_row(
+                "SELECT member, card_raw, updated_at FROM contacts WHERE member = ?1",
+                params![member.as_slice()],
+                |r| {
+                    Ok(ContactRow {
+                        member: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+                        card_raw: r.get(1)?,
+                        updated_at: r.get::<_, i64>(2)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    fn contacts(&self) -> Result<Vec<ContactRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT member, card_raw, updated_at FROM contacts ORDER BY updated_at DESC")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ContactRow {
+                    member: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+                    card_raw: r.get(1)?,
+                    updated_at: r.get::<_, i64>(2)? as u64,
+                })
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn put_session(&self, peer: &Key32, ap_set: &[Vec<u8>], epoch: u64) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO sessions(peer, ap_set, epoch) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(peer) DO UPDATE SET ap_set = excluded.ap_set, epoch = excluded.epoch",
+                params![
+                    peer.as_slice(),
+                    ao_client_core::host::encode_list(ap_set),
+                    epoch as i64
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn session(&self, peer: &Key32) -> Result<Option<(Vec<Vec<u8>>, u64)>> {
+        self.lock()
+            .query_row(
+                "SELECT ap_set, epoch FROM sessions WHERE peer = ?1",
+                params![peer.as_slice()],
+                |r| {
+                    let set: Vec<u8> = r.get(0)?;
+                    Ok((ao_client_core::host::decode_list(&set), r.get::<_, i64>(1)? as u64))
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    fn put_room(&self, row: &RoomRow) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO rooms(room_id, treaty_raw, epoch, archived) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(room_id) DO UPDATE SET
+                   treaty_raw = excluded.treaty_raw,
+                   epoch = excluded.epoch,
+                   archived = excluded.archived",
+                params![
+                    row.room_id.as_slice(),
+                    row.treaty_raw,
+                    row.epoch as i64,
+                    row.archived.map(|a| a as i64)
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn room(&self, room_id: &Key32) -> Result<Option<RoomRow>> {
+        self.lock()
+            .query_row(
+                "SELECT room_id, treaty_raw, epoch, archived FROM rooms WHERE room_id = ?1",
+                params![room_id.as_slice()],
+                |r| {
+                    Ok(RoomRow {
+                        room_id: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+                        treaty_raw: r.get(1)?,
+                        epoch: r.get::<_, i64>(2)? as u64,
+                        archived: r.get::<_, Option<i64>>(3)?.map(|a| a as u64),
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    fn rooms(&self) -> Result<Vec<RoomRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT room_id, treaty_raw, epoch, archived FROM rooms")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RoomRow {
+                    room_id: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+                    treaty_raw: r.get(1)?,
+                    epoch: r.get::<_, i64>(2)? as u64,
+                    archived: r.get::<_, Option<i64>>(3)?.map(|a| a as u64),
+                })
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn room_events(&self, room_id: &Key32, limit: usize) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer, seq, id, kind, scope, raw, received_at
+                 FROM events WHERE scope = ?1 ORDER BY writer, seq LIMIT ?2",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![room_id.as_slice(), limit as i64], event_from_row)
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn room_writers(&self, room_id: &Key32) -> Result<Vec<(Key32, u64)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT writer, MAX(seq) FROM events WHERE scope = ?1 GROUP BY writer")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![room_id.as_slice()], |r| {
+                let w: Vec<u8> = r.get(0)?;
+                let max: i64 = r.get(1)?;
+                Ok((fixed32(&w)?, max as u64 + 1))
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn enqueue(
+        &self,
+        event_raw: &[u8],
+        recipient: &Key32,
+        targets: &[Vec<u8>],
+        now: u64,
+        room: Option<&Key32>,
+    ) -> Result<u64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO outbox(event_raw, recipient, targets, attempts, next_try_at, scope)
+             VALUES(?1, ?2, ?3, 0, ?4, ?5)",
+            params![
+                event_raw,
+                recipient.as_slice(),
+                ao_client_core::host::encode_list(targets),
+                now as i64,
+                room.map(|r| r.to_vec())
+            ],
+        )
+        .map_err(db)?;
+        Ok(conn.last_insert_rowid() as u64)
+    }
+
+    fn due(&self, now: u64, limit: usize) -> Result<Vec<OutboxRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, event_raw, recipient, targets, attempts, next_try_at, scope
+                 FROM outbox WHERE next_try_at <= ?1 ORDER BY id LIMIT ?2",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![now as i64, limit as i64], |r| {
+                let targets: Vec<u8> = r.get(3)?;
+                let scope: Option<Vec<u8>> = r.get(6)?;
+                Ok(OutboxRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    event_raw: r.get(1)?,
+                    recipient: fixed32(&r.get::<_, Vec<u8>>(2)?)?,
+                    targets: ao_client_core::host::decode_list(&targets),
+                    attempts: r.get::<_, i64>(4)? as u32,
+                    next_try_at: r.get::<_, i64>(5)? as u64,
+                    room: scope.and_then(|s| fixed32(&s).ok()),
+                })
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn reschedule(&self, id: u64, attempts: u32, next_try_at: u64) -> Result<()> {
+        self.lock()
+            .execute(
+                "UPDATE outbox SET attempts = ?2, next_try_at = ?3 WHERE id = ?1",
+                params![id as i64, attempts as i64, next_try_at as i64],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn remove(&self, id: u64) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM outbox WHERE id = ?1", params![id as i64])
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn outbox_len(&self) -> Result<u64> {
+        let n: i64 = self
+            .lock()
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
+            .map_err(db)?;
+        Ok(n as u64)
+    }
+
+    fn outbox_rows(&self, limit: usize) -> Result<Vec<OutboxRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, event_raw, recipient, targets, attempts, next_try_at, scope
+                 FROM outbox ORDER BY id LIMIT ?1",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let targets: Vec<u8> = r.get(3)?;
+                let scope: Option<Vec<u8>> = r.get(6)?;
+                Ok(OutboxRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    event_raw: r.get(1)?,
+                    recipient: fixed32(&r.get::<_, Vec<u8>>(2)?)?,
+                    targets: ao_client_core::host::decode_list(&targets),
+                    attempts: r.get::<_, i64>(4)? as u32,
+                    next_try_at: r.get::<_, i64>(5)? as u64,
+                    room: scope.and_then(|s| fixed32(&s).ok()),
+                })
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn put_credential(
+        &self,
+        kind: &str,
+        member: &Key32,
+        ap_id: &Key32,
+        raw: &[u8],
+        expires_at: u64,
+    ) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO credentials(kind, member, ap_id, raw, expires_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(kind, member) DO UPDATE SET
+                   ap_id = excluded.ap_id, raw = excluded.raw, expires_at = excluded.expires_at",
+                params![
+                    kind,
+                    member.as_slice(),
+                    ap_id.as_slice(),
+                    raw,
+                    expires_at as i64
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn credential(&self, kind: &str, member: &Key32) -> Result<Option<(Vec<u8>, u64)>> {
+        self.lock()
+            .query_row(
+                "SELECT raw, expires_at FROM credentials WHERE kind = ?1 AND member = ?2",
+                params![kind, member.as_slice()],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .map_err(db)
+    }
+}
+
+fn event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    let scope: Vec<u8> = r.get(4)?;
+    Ok(EventRow {
+        writer: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+        seq: r.get::<_, i64>(1)? as u64,
+        id: fixed32(&r.get::<_, Vec<u8>>(2)?)?,
+        kind: r.get::<_, i64>(3)? as u64,
+        room: if scope.is_empty() {
+            None
+        } else {
+            Some(fixed32(&scope)?)
+        },
+        raw: r.get(5)?,
+        received_at: r.get::<_, i64>(6)? as u64,
+    })
+}
+
+fn fixed32(bytes: &[u8]) -> rusqlite::Result<Key32> {
+    bytes.try_into().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected 32 bytes",
+            )),
+        )
+    })
+}
+
+fn collect<T>(
+    rows: rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(db)?);
+    }
+    Ok(out)
+}

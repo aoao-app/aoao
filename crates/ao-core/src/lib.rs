@@ -28,6 +28,7 @@ pub mod rotation;
 pub mod session;
 pub mod token;
 pub mod treaty;
+pub mod wire;
 
 pub use cbor::Value;
 pub use event::{Decoded, Event, EventRef};

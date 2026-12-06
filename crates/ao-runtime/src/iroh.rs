@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_room_ack, RoomAck, Wire,
+    parse_room_ack, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
     self, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push, RoomPull, RoomPush, Ticket,
@@ -116,7 +116,10 @@ impl IrohAp {
                         let c = Arc::clone(&accept_core);
                         tokio::spawn(handle_conn(conn, c));
                     }
-                    Err(_) => continue,
+                    Err(e) => {
+                        eprintln!("ao-ap: accept error {e}");
+                        continue;
+                    }
                 }
             }
         });
@@ -140,6 +143,13 @@ impl IrohAp {
     /// addresses (external plus non-wildcard bound sockets).
     pub fn endpoint_bytes(&self) -> Vec<u8> {
         self.advertised.clone()
+    }
+
+    /// The signed endpoint hint this access point hands out (id, direct
+    /// addresses, HTTP entries), as CBOR bytes.
+    pub fn own_hint_bytes(&self) -> Option<Vec<u8>> {
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.own_hint().and_then(|h| h.to_bytes().ok())
     }
 
     /// Endpoint id as 64 hex chars (what `ao-netcheck` and pod manifests use).
@@ -483,6 +493,8 @@ fn own_hint(
         http: http.to_vec(),
         issued_at: now,
         expires_at: now + HINT_TTL,
+        // Announce the same window the retention job uses for deliveries.
+        retention: Some(ao_storage::Retention::default().deliveries_days * 86_400),
         sig: [0; 64],
     };
     hint.sign(identity)
@@ -510,12 +522,15 @@ async fn handle_stream(
     conn: Connection,
 ) {
     let now = core.lock().unwrap_or_else(|e| e.into_inner()).now();
+    eprintln!("ao-ap: stream opened");
     let Ok(first) = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await else {
+        eprintln!("ao-ap: hello frame read failed");
         return;
     };
     let auth = match ap_core::verify_hello(now, &first) {
         Ok(a) => a,
         Err(code) => {
+            eprintln!("ao-ap: hello rejected code 0x{code:02x}");
             if let Ok(bytes) = ap_core::error_frame(code, None) {
                 let _ = ao_transport::write_frame(&mut send, &bytes).await;
             }
@@ -561,10 +576,13 @@ async fn handle_stream(
             .handle_request(&auth, &bytes);
         let (payload, close) = match reply {
             RequestReply::Frame(b) => (b, false),
-            RequestReply::Error(code) => match ap_core::error_frame(code, None) {
-                Ok(b) => (b, true),
-                Err(_) => return,
-            },
+            RequestReply::Error(code) => {
+                eprintln!("ao-ap: request rejected code 0x{code:02x}");
+                match ap_core::error_frame(code, None) {
+                    Ok(b) => (b, true),
+                    Err(_) => return,
+                }
+            }
         };
         if ao_transport::write_frame(&mut send, &payload)
             .await
@@ -733,7 +751,7 @@ impl Wire for IrohWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         push: &Push,
-    ) -> io::Result<(bool, Option<Vec<u8>>)> {
+    ) -> io::Result<PushOutcome> {
         let request = push
             .to_frame()
             .and_then(|f| f.encode())

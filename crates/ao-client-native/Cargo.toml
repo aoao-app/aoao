@@ -1,0 +1,20 @@
+[package]
+name = "ao-client-native"
+description = "Native host for ao-client-core: SQLite client store, iroh/HTTP transport, file keystore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ao-core = { path = "../ao-core" }
+ao-client-core = { path = "../ao-client-core" }
+ao-runtime = { path = "../ao-runtime" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+getrandom = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"

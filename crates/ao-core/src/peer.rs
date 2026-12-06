@@ -326,6 +326,7 @@ mod tests {
             http: vec!["https://ap.example".into()],
             issued_at: 100,
             expires_at: 1000,
+            retention: None,
             sig: [0; 64],
         };
         h.sign(key).unwrap();

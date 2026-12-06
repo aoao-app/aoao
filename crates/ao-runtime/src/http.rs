@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::iroh::IrohAp;
 use crate::transport::{
     hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_room_ack, RoomAck, Wire,
+    parse_room_ack, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
     Challenge, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomPull, RoomPush, Ticket, CHALLENGE,
@@ -102,8 +102,11 @@ async fn handle_http(
 
 /// Client-side HTTP wire. `endpoint` is the access point's HTTP URL (the
 /// `http` field of its endpoint hint), not an iroh endpoint id.
+///
+/// The connector handles both `http://` and `https://`: production entries sit
+/// behind an HTTPS reverse proxy, and the AP itself only speaks plaintext.
 type HttpClient = hyper_util::client::legacy::Client<
-    hyper_util::client::legacy::connect::HttpConnector,
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
     Full<Bytes>,
 >;
 
@@ -119,9 +122,18 @@ pub struct HttpWire {
 impl HttpWire {
     /// `device` is the key whose public half the certificate names.
     pub fn new(device: &SigningKey) -> io::Result<Self> {
+        // iroh and hyper-rustls may enable different crypto backends; pick one
+        // process-wide provider before any TLS client is built.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .build();
         Ok(Self {
             rt: tokio::runtime::Runtime::new()?,
-            client: hyper_util::client::legacy::Client::builder(TokioExecutor::new()).build_http(),
+            client: hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+                .build(connector),
             device: device.clone(),
             ticket: Mutex::new(None),
             skew: Mutex::new(0),
@@ -295,7 +307,7 @@ impl Wire for HttpWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         push: &Push,
-    ) -> io::Result<(bool, Option<Vec<u8>>)> {
+    ) -> io::Result<PushOutcome> {
         let frame = push
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "push"))?;
@@ -381,7 +393,7 @@ impl Wire for RoutingWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         push: &Push,
-    ) -> io::Result<(bool, Option<Vec<u8>>)> {
+    ) -> io::Result<PushOutcome> {
         if Self::is_http(endpoint) {
             self.http.push(endpoint, cert, push)
         } else {

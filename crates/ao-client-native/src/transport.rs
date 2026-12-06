@@ -1,0 +1,135 @@
+//! Native transport: adapts `RoutingWire` (iroh QUIC, HTTP fallback) to the
+//! core's `Transport` trait, with carrier selection and error classification
+//! in one place.
+//!
+//! Routing order is fixed by the protocol (§11.3): QUIC direct first, then the
+//! HTTP entry. `RoutingWire` picks a carrier from the endpoint bytes, so this
+//! adapter tries the QUIC form and the HTTP URLs explicitly.
+
+use std::io;
+
+use ao_client_core::host::{
+    Endpoint, PushReply, RoomAck, Transport, TransportError, TransportResult,
+};
+use ao_core::identity::DeviceCert;
+use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomPull, RoomPush};
+use ao_runtime::{RoutingWire, Wire};
+use ed25519_dalek::SigningKey;
+
+pub struct NativeTransport {
+    wire: RoutingWire,
+}
+
+impl NativeTransport {
+    /// `device` is the same key the client puts in its `DeviceCert` (§3.2).
+    pub fn new(device: &SigningKey) -> io::Result<Self> {
+        Ok(Self {
+            wire: RoutingWire::new(device)?,
+        })
+    }
+
+    /// QUIC dial bytes: 32-byte id, or `id@ip:port,...` when the hint carried
+    /// direct addresses. `None` when the hint has no identity to dial.
+    fn iroh_bytes(ep: &Endpoint) -> Option<Vec<u8>> {
+        let id = ep.ap_id?;
+        let mut out = id.to_vec();
+        let addrs: Vec<&str> = ep.addrs.iter().map(String::as_str).collect();
+        if !addrs.is_empty() {
+            out.push(b'@');
+            out.extend_from_slice(addrs.join(",").as_bytes());
+        }
+        Some(out)
+    }
+
+    fn carriers(ep: &Endpoint) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Some(bytes) = Self::iroh_bytes(ep) {
+            out.push(bytes);
+        }
+        for url in &ep.http {
+            out.push(url.as_bytes().to_vec());
+        }
+        out
+    }
+
+    fn with_carriers<T>(
+        &self,
+        ep: &Endpoint,
+        f: impl Fn(&[u8]) -> io::Result<T>,
+    ) -> TransportResult<T> {
+        let carriers = Self::carriers(ep);
+        if carriers.is_empty() {
+            return Err(TransportError::Unreachable);
+        }
+        let mut last = TransportError::Unreachable;
+        for carrier in carriers {
+            match f(&carrier) {
+                Ok(value) => return Ok(value),
+                Err(e) => {
+                    // A malformed reply will not be fixed by the other carrier.
+                    let classified = classify(e);
+                    if matches!(classified, TransportError::Fatal(_)) {
+                        return Err(classified);
+                    }
+                    last = classified;
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+fn classify(e: io::Error) -> TransportError {
+    match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+            TransportError::Fatal(e.to_string())
+        }
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
+            TransportError::Transient
+        }
+        _ => TransportError::Unreachable,
+    }
+}
+
+impl Transport for NativeTransport {
+    fn push(&self, ep: &Endpoint, cert: &DeviceCert, push: &Push) -> TransportResult<PushReply> {
+        self.with_carriers(ep, |bytes| self.wire.push(bytes, cert, push))
+            .map(|out| PushReply {
+                delivered: out.delivered,
+                accepted: Vec::new(),
+                rejected: out.rejected,
+                redirect: out.redirect,
+            })
+    }
+
+    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<Vec<Vec<u8>>> {
+        self.with_carriers(ep, |bytes| self.wire.pull(bytes, cert, pull))
+    }
+
+    fn pull_ack(&self, ep: &Endpoint, cert: &DeviceCert, ack: &PullAck) -> TransportResult<u64> {
+        self.with_carriers(ep, |bytes| self.wire.pull_ack(bytes, cert, ack))
+    }
+
+    fn room_push(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        push: &RoomPush,
+    ) -> TransportResult<RoomAck> {
+        self.with_carriers(ep, |bytes| self.wire.room_push(bytes, cert, push))
+            .map(|(accepted, rejected)| RoomAck { accepted, rejected })
+    }
+
+    fn room_pull(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        pull: &RoomPull,
+    ) -> TransportResult<Vec<Vec<u8>>> {
+        self.with_carriers(ep, |bytes| self.wire.room_pull(bytes, cert, pull))
+    }
+
+    fn peer_query(&self, ep: &Endpoint, cert: &DeviceCert, q: &PeerQuery) -> TransportResult<bool> {
+        self.with_carriers(ep, |bytes| self.wire.peer_query(bytes, cert, q))
+    }
+}

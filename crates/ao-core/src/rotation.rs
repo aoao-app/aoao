@@ -16,6 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::cbor::{self, Value};
+
 /// Joint phase timeout: past this, the room falls back to the old set.
 pub const JOINT_TIMEOUT_SECS: u64 = 72 * 3600;
 
@@ -130,6 +132,8 @@ pub enum Error {
     DeadlinePassed,
     /// New epoch must be strictly greater than the proposal epoch.
     EpochNotAdvanced,
+    /// kind=17 payload field is missing or malformed.
+    BadField(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -142,6 +146,7 @@ impl std::fmt::Display for Error {
             Error::RootMismatch => write!(f, "acknowledged root differs from readiness root"),
             Error::DeadlinePassed => write!(f, "proposal deadline passed"),
             Error::EpochNotAdvanced => write!(f, "new epoch does not advance the proposal epoch"),
+            Error::BadField(n) => write!(f, "bad or missing rotation field: {n}"),
         }
     }
 }
@@ -309,6 +314,162 @@ impl Rotation {
     }
 }
 
+/// kind=17 payload (§5.2): the wire carrier for a rotation round.
+///
+/// The phase machine above stays wire-agnostic; this is what a deployment
+/// puts into a `rotation` event. Encoding follows the same integer-keyed CBOR
+/// map convention as the rest of the protocol, so unknown fields can be
+/// forwarded untouched (前向兼容).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RotationEvent {
+    Proposal(RotationProposal),
+    Ready {
+        ap_id: [u8; 32],
+        info: ReadyInfo,
+        ready_at: u64,
+    },
+    Ack {
+        by: [u8; 32],
+        ready_ap: [u8; 32],
+        root: [u8; 32],
+    },
+    Switch {
+        new_epoch: u64,
+    },
+}
+
+impl RotationEvent {
+    pub fn to_value(&self) -> Value {
+        let (kind, body) = match self {
+            RotationEvent::Proposal(p) => (
+                0,
+                Value::int_map(vec![
+                    (0, Value::Bytes(p.room_id.to_vec())),
+                    (
+                        1,
+                        Value::Array(p.old_set.iter().map(|a| Value::Bytes(a.to_vec())).collect()),
+                    ),
+                    (
+                        2,
+                        Value::Array(p.new_set.iter().map(|a| Value::Bytes(a.to_vec())).collect()),
+                    ),
+                    (3, Value::Text(p.reason.clone())),
+                    (4, Value::Uint(p.deadline)),
+                ]),
+            ),
+            RotationEvent::Ready {
+                ap_id,
+                info,
+                ready_at,
+            } => (
+                1,
+                Value::int_map(vec![
+                    (0, Value::Bytes(ap_id.to_vec())),
+                    (1, Value::Uint(info.epoch)),
+                    (2, Value::Uint(info.tree_size)),
+                    (3, Value::Bytes(info.root.to_vec())),
+                    (4, Value::Uint(*ready_at)),
+                ]),
+            ),
+            RotationEvent::Ack {
+                by,
+                ready_ap,
+                root,
+            } => (
+                2,
+                Value::int_map(vec![
+                    (0, Value::Bytes(by.to_vec())),
+                    (1, Value::Bytes(ready_ap.to_vec())),
+                    (2, Value::Bytes(root.to_vec())),
+                ]),
+            ),
+            RotationEvent::Switch { new_epoch } => {
+                (3, Value::int_map(vec![(0, Value::Uint(*new_epoch))]))
+            }
+        };
+        Value::int_map(vec![
+            (0, Value::Uint(0)),
+            (1, Value::Uint(kind)),
+            (2, body),
+        ])
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        cbor::to_bytes(&self.to_value()).map_err(|_| Error::BadField("cbor"))
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let value = cbor::decode(bytes).map_err(|_| Error::BadField("cbor"))?;
+        Self::from_value(&value)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self, Error> {
+        let kind = v
+            .get(1)
+            .and_then(Value::as_uint)
+            .ok_or(Error::BadField("type"))?;
+        let body = v.get(2).ok_or(Error::BadField("body"))?;
+        Ok(match kind {
+            0 => RotationEvent::Proposal(RotationProposal {
+                version: 0,
+                room_id: fixed32(body.get(0).ok_or(Error::BadField("room_id"))?)?,
+                old_set: ap_list(body.get(1).ok_or(Error::BadField("old_set"))?)?,
+                new_set: ap_list(body.get(2).ok_or(Error::BadField("new_set"))?)?,
+                reason: body
+                    .get(3)
+                    .and_then(Value::as_text)
+                    .ok_or(Error::BadField("reason"))?
+                    .to_string(),
+                deadline: body
+                    .get(4)
+                    .and_then(Value::as_uint)
+                    .ok_or(Error::BadField("deadline"))?,
+            }),
+            1 => RotationEvent::Ready {
+                ap_id: fixed32(body.get(0).ok_or(Error::BadField("ap_id"))?)?,
+                info: ReadyInfo {
+                    epoch: body
+                        .get(1)
+                        .and_then(Value::as_uint)
+                        .ok_or(Error::BadField("epoch"))?,
+                    tree_size: body
+                        .get(2)
+                        .and_then(Value::as_uint)
+                        .ok_or(Error::BadField("tree_size"))?,
+                    root: fixed32(body.get(3).ok_or(Error::BadField("root"))?)?,
+                },
+                ready_at: body
+                    .get(4)
+                    .and_then(Value::as_uint)
+                    .ok_or(Error::BadField("ready_at"))?,
+            },
+            2 => RotationEvent::Ack {
+                by: fixed32(body.get(0).ok_or(Error::BadField("by"))?)?,
+                ready_ap: fixed32(body.get(1).ok_or(Error::BadField("ready_ap"))?)?,
+                root: fixed32(body.get(2).ok_or(Error::BadField("root"))?)?,
+            },
+            3 => RotationEvent::Switch {
+                new_epoch: body
+                    .get(0)
+                    .and_then(Value::as_uint)
+                    .ok_or(Error::BadField("new_epoch"))?,
+            },
+            _ => return Err(Error::BadField("type")),
+        })
+    }
+}
+
+fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
+    v.as_bytes()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(Error::BadField("fixed32"))
+}
+
+fn ap_list(v: &Value) -> Result<Vec<[u8; 32]>, Error> {
+    let arr = v.as_array().ok_or(Error::BadField("ap_set"))?;
+    arr.iter().map(fixed32).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +583,27 @@ mod tests {
             r.ready(&ap(5), ready_info()).unwrap_err(),
             Error::NotInNewSet
         );
+    }
+
+    #[test]
+    fn rotation_event_round_trips_all_four_bodies() {
+        let events = vec![
+            RotationEvent::Proposal(proposal()),
+            RotationEvent::Ready {
+                ap_id: ap(1),
+                info: ready_info(),
+                ready_at: 7,
+            },
+            RotationEvent::Ack {
+                by: ap(1),
+                ready_ap: ap(2),
+                root: [3; 32],
+            },
+            RotationEvent::Switch { new_epoch: 9 },
+        ];
+        for ev in events {
+            let bytes = ev.to_bytes().unwrap();
+            assert_eq!(RotationEvent::from_bytes(&bytes).unwrap(), ev);
+        }
     }
 }

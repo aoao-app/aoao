@@ -63,3 +63,23 @@ fn membership_tracks_credentials_not_devices() {
     assert_eq!(members, vec![[1; 32], [2; 32]]);
     assert_eq!(group.group_id(), b"room-2".to_vec());
 }
+
+#[test]
+fn provider_snapshot_keeps_a_group_usable_after_restore() {
+    let a_provider = Provider::new();
+    let b_provider = Provider::new();
+    let alice = identity(3, 33);
+    let bob = identity(4, 44);
+    let bob_kp = key_package(&b_provider, &bob).unwrap();
+    let mut a_group = Group::create(&a_provider, &alice, b"room-3").unwrap();
+    let commit = a_group.add(&a_provider, &alice, &bob_kp).unwrap();
+    let mut b_group = Group::join(&b_provider, &bob, &commit.welcome).unwrap();
+    let ct = a_group.encrypt(&a_provider, &alice, b"persist me").unwrap();
+
+    // A fresh provider seeded from Bob's snapshot must still decrypt: this is
+    // what persisting group state across restarts relies on.
+    let restored = Provider::new();
+    restored.restore(&b_provider.snapshot());
+    let (plain, _member) = b_group.decrypt(&restored, &ct).unwrap();
+    assert_eq!(plain, b"persist me");
+}

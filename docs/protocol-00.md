@@ -75,7 +75,9 @@
 ### 2.1 端点
 
   每个端点由一个 Ed25519 公钥标识（32 字节），称为 endpoint id。
-  地址来自端点提示（endpoint_hint）：{id, addrs, http, issued_at, expires_at, sig}，
+  地址来自端点提示（endpoint_hint）：{id, addrs, http, issued_at, expires_at, retention?, sig}，
+  retention 为接入点公告的投递保留期（秒），缺省表示未公告；客户端据此提示「消息可能在
+  AP 侧过期」。
   自签、可过期，只经关系渠道（名片、ap_peer、迁移指针）分发；不存在全局发现服务。
 
   MUST NOT 把 endpoint id 与任何域名或 IP 绑定为身份。域名与地址只出现在
@@ -319,13 +321,27 @@
   17  rotation          接入点换届提案 / 签名（见 §6.7）
   18  ap_peer           建交记录（可选写入接入点本地日志；信令本身见 §10.5）
   19  ap_unpeer         断交记录（同上）
+  20  contact_card      设备名片（payload 为签名的 ContactCard），接收方验签后更新
+                        联系人与其 ap_set；用于成员互加联系人与换 AP 后的地址同步
+  21  room_welcome      房间欢迎（直投）：{room_id, treaty, aps, welcome}；被加入者据此
+                        登记房间并加入 MLS 组（§8.3）
+  30  sealed            房间密文事件：payload 为 MLS PrivateMessage，明文是内层信封
+                        {kind, body}，外层 kind 隐去真实类型（§8）
+  31  commit            房间 MLS commit：现有成员拉取后合并，跟随 epoch 变更（§8.3）
 
   未知 kind MUST 被存储并转发（前向兼容），但 MUST NOT 被应用层解释。
 
 ### 5.3 日志
 
-  每个 writer 维护一条只追加日志，seq 严格 +1，不允许空洞。
-  收到 seq 跳跃的引用时，先补齐中间事件再应用。
+  每个 writer 只有一个设备级 seq 空间：单聊事件与房间事件共用，seq 严格 +1。
+  因此任一通道的可见日志允许出现空洞——洞里是另一通道占用过的 seq。
+
+  推送与存储 MUST 按 (writer, seq) 幂等接受，不因空洞拒收（SEQ_GAP 只作为
+  客户端补齐请求的状态报告，不是 AP 拒收理由）；接入点的 writer 水位表示
+  该 writer 已见到的最大 seq+1，单聊与房间事件都推进它。
+
+  收到 seq 跳跃的引用时，先缓存跳跃事件，再用引用（parents）或后续 PULL
+  补齐中间事件后应用；缺洞本身不阻断新事件。
 
   同一 (writer, seq) 出现不同内容的两个事件 = 该 writer 在分叉。
   检测到此情况的节点 MUST 停止应用该 writer 的新事件，并把证据广播给
@@ -632,6 +648,16 @@
 
   代价：新成员看不到加入前的内容。这是已定取舍，不是缺陷。
 
+  实现映射（房间事件加密）：
+    - 房间事件一律以 kind 30 sealed 投递，payload 是 MLS PrivateMessage，明文为
+      内层信封 {kind, body}；外层 kind 不泄露消息类型。无 MLS 组的房间按明文投递
+      （兼容旧数据与测试）。
+    - 成员变更：owner 用新成员名片里的 key_package 生成 commit，作为 kind 31 广播给
+      现有成员（拉取后合并、跟随 epoch），并用 kind 21 room_welcome 直投新成员，
+      携带最新条约、入口 AP 与 welcome。
+    - KeyPackage 随 contact_card 字段 8 分发；没有 KeyPackage 的联系人留在条约里、
+      暂不进 MLS 组，待后续 add。
+
 ### 8.4 不做
 
   - MUST NOT 全量拉取历史作为常规同步手段
@@ -926,6 +952,7 @@
     2: bstr,       ; push_endpoint（可选）
     3: uint,       ; version
     4: timestamp,  ; updated_at
+    8: bstr,       ; key_package（可选，MLS KeyPackage；随名片分发，§8.3）
     5: signature,
   }
 

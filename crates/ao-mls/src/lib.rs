@@ -51,6 +51,24 @@ impl Provider {
     fn inner(&self) -> &OpenMlsRustCrypto {
         &self.0
     }
+
+    /// Snapshot of every MLS storage entry, for persisting group state across
+    /// restarts. OpenMLS' memory provider keeps a flat key/value map, so a
+    /// host can store this blob (SQLite BLOB) and restore it on open — the
+    /// same shape a storage-backed provider would expose.
+    pub fn snapshot(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let values = self.0.storage().values.read().unwrap_or_else(|e| e.into_inner());
+        values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Load a snapshot produced by [`Provider::snapshot`]. Existing entries
+    /// are overwritten; the caller restores before doing any MLS work.
+    pub fn restore(&self, entries: &[(Vec<u8>, Vec<u8>)]) {
+        let mut values = self.0.storage().values.write().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in entries {
+            values.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 impl Default for Provider {
@@ -172,6 +190,36 @@ impl Group {
         .map_err(Error::new)?;
         let inner = staged.into_group(provider.inner()).map_err(Error::new)?;
         Ok(Self { inner })
+    }
+
+    /// Re-open a group from provider storage (§8.3 group state persists in
+    /// the provider, so a restored snapshot brings the group back).
+    pub fn load(provider: &Provider, group_id: &[u8]) -> Result<Self> {
+        let inner = MlsGroup::load(
+            provider.inner().storage(),
+            &GroupId::from_slice(group_id),
+        )
+        .map_err(Error::new)?
+        .ok_or_else(|| Error::new("no such group"))?;
+        Ok(Self { inner })
+    }
+
+    /// Apply an incoming MLS message (commit or proposal) so this member stays
+    /// in step with the group epoch after someone adds or removes members.
+    pub fn process(&mut self, provider: &Provider, message: &[u8]) -> Result<()> {
+        let mut cursor = message;
+        let message = MlsMessageIn::tls_deserialize(&mut cursor).map_err(Error::new)?;
+        let protocol = message.try_into_protocol_message().map_err(Error::new)?;
+        let processed = self
+            .inner
+            .process_message(provider.inner(), protocol)
+            .map_err(Error::new)?;
+        if let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() {
+            self.inner
+                .merge_staged_commit(provider.inner(), *staged)
+                .map_err(Error::new)?;
+        }
+        Ok(())
     }
 
     pub fn add(

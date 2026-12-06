@@ -158,6 +158,7 @@ impl Client {
             push_endpoint: None,
             version: 1,
             updated_at,
+            key_package: None,
             sig: [0; 64],
         };
         c.sign(&self.identity).map_err(Error::Session)?;
@@ -218,13 +219,13 @@ impl Client {
                 events: vec![raw.clone()],
             };
             match self.wire.push(ep, &cert, &push) {
-                Ok((accepted, redirect)) => {
-                    report.per_endpoint.push((label, accepted));
-                    if accepted {
+                Ok(out) => {
+                    report.per_endpoint.push((label, out.delivered));
+                    if out.delivered {
                         report.accepted += 1;
                         report.delivered = true;
                     }
-                    if let Some(r) = redirect {
+                    if let Some(r) = out.redirect {
                         report.redirects.push(r);
                     }
                 }
@@ -251,8 +252,8 @@ impl Client {
                     recipient: to,
                     events: vec![raw.clone()],
                 };
-                if let Ok((accepted, _)) = self.wire.push(ep, &cert, &push) {
-                    if accepted {
+                if let Ok(out) = self.wire.push(ep, &cert, &push) {
+                    if out.delivered {
                         report.accepted += 1;
                         report.delivered = true;
                         retry.push(ep.clone());
@@ -286,13 +287,13 @@ impl Client {
                 events: vec![raw.to_vec()],
             };
             match self.wire.push(ep, &cert, &push) {
-                Ok((accepted, redirect)) => {
-                    report.per_endpoint.push((label, accepted));
-                    if accepted {
+                Ok(out) => {
+                    report.per_endpoint.push((label, out.delivered));
+                    if out.delivered {
                         report.accepted += 1;
                         report.delivered = true;
                     }
-                    if let Some(r) = redirect {
+                    if let Some(r) = out.redirect {
                         report.redirects.push(r);
                     }
                 }

@@ -22,12 +22,15 @@ pub struct EndpointHint {
     pub http: Vec<String>,
     pub issued_at: u64,
     pub expires_at: u64,
+    /// Delivery retention this access point announces, in seconds (§6.2).
+    /// Absent means "not announced".
+    pub retention: Option<u64>,
     pub sig: [u8; 64],
 }
 
 impl EndpointHint {
     pub fn unsigned_value(&self) -> Value {
-        Value::int_map(vec![
+        let mut out = Value::int_map(vec![
             (0, Value::Uint(self.version)),
             (1, Value::Bytes(self.id.to_vec())),
             (
@@ -40,7 +43,13 @@ impl EndpointHint {
             ),
             (4, Value::Uint(self.issued_at)),
             (5, Value::Uint(self.expires_at)),
-        ])
+        ]);
+        if let Some(r) = self.retention {
+            if let Value::Map(ref mut entries) = out {
+                entries.push((Value::Uint(7), Value::Uint(r)));
+            }
+        }
+        out
     }
 
     pub fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
@@ -73,6 +82,7 @@ impl EndpointHint {
                 .get(5)
                 .and_then(Value::as_uint)
                 .ok_or(Error::BadField("expires_at"))?,
+            retention: v.get(7).and_then(Value::as_uint),
             sig: fixed64(v.get(6).ok_or(Error::BadField("sig"))?)?,
         })
     }
@@ -154,6 +164,7 @@ mod tests {
             http: vec!["https://ap.example.com".into()],
             issued_at: 100,
             expires_at: 200,
+            retention: None,
             sig: [0; 64],
         };
         hint.sign(&key(7)).unwrap();
@@ -174,6 +185,7 @@ mod tests {
             http: vec![],
             issued_at: 0,
             expires_at: 100,
+            retention: None,
             sig: [0; 64],
         };
         // A hint must be signed by the key it names.

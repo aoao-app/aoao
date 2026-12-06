@@ -1,0 +1,15 @@
+[package]
+name = "ao-client-core"
+description = "aoao client core: protocol behaviour and host traits, no IO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ao-core = { path = "../ao-core" }
+ao-mls = { path = "../ao-mls" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
