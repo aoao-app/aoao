@@ -15,7 +15,10 @@ use ao_client_core::host::{
 };
 use ao_core::event;
 use ao_core::identity::DeviceCert;
-use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
+use ao_core::wire::{
+    Credential, CredentialReply, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush,
+};
 
 pub type Key32 = [u8; 32];
 
@@ -394,6 +397,10 @@ struct Ap {
     inbox: HashMap<Key32, HashMap<(Key32, u64), Vec<u8>>>,
     rooms: HashMap<Key32, RoomAp>,
     peers: HashSet<Key32>,
+    /// member -> attachment expiry (§10.6), what this AP will answer for.
+    attachments: HashMap<Key32, u64>,
+    /// member -> (new endpoints, expiry) migration pointer (§10.6).
+    redirects: HashMap<Key32, (Vec<Vec<u8>>, u64)>,
 }
 
 #[derive(Default)]
@@ -427,6 +434,26 @@ impl MemTransport {
             .unwrap_or_else(|e| e.into_inner())
             .down
             .remove(endpoint);
+    }
+
+    /// Attachment expiry one access point recorded for `member` (§10.6).
+    pub fn attachment_expires(&self, endpoint: &[u8], member: &Key32) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aps
+            .get(endpoint)
+            .and_then(|a| a.attachments.get(member).copied())
+    }
+
+    /// Migration pointer one access point holds for `member` (§10.6).
+    pub fn redirect_of(&self, endpoint: &[u8], member: &Key32) -> Option<(Vec<Vec<u8>>, u64)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aps
+            .get(endpoint)
+            .and_then(|a| a.redirects.get(member).cloned())
     }
 
     /// Number of events one access point holds for one recipient.
@@ -612,6 +639,41 @@ impl Transport for MemTransport {
             root: [0; 32],
             epoch: 0,
         })
+    }
+
+    /// Test double for CREDENTIAL (§10.6): record what this access point was
+    /// told, so the client-side rotation flow can be asserted end to end.
+    fn credential(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        cred: &Credential,
+    ) -> TransportResult<CredentialReply> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let ap = s.aps.entry(ep.bytes.clone()).or_default();
+        match cred.kind {
+            0 => {
+                let att = ao_core::credentials::Attachment::from_bytes(&cred.body)
+                    .map_err(|_| TransportError::Fatal("attachment".into()))?;
+                ap.attachments.insert(att.member, att.expires_at);
+                Ok(CredentialReply {
+                    expires_at: att.expires_at,
+                })
+            }
+            1 => {
+                let red = ao_core::credentials::Redirect::from_bytes(&cred.body)
+                    .map_err(|_| TransportError::Fatal("redirect".into()))?;
+                ap.redirects
+                    .insert(red.member, (red.new_ap_endpoint.clone(), red.expires_at));
+                Ok(CredentialReply {
+                    expires_at: red.expires_at,
+                })
+            }
+            _ => Err(TransportError::Fatal("credential kind".into())),
+        }
     }
 }
 

@@ -18,7 +18,9 @@ use ao_core::session::ContactCard;
 use ed25519_dalek::SigningKey;
 
 use crate::transport::Wire;
-use crate::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
+use crate::wire::{
+    Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+};
 
 pub use crate::transport::endpoint_bytes;
 
@@ -68,6 +70,16 @@ pub struct RoomPullReport {
     pub applied: usize,
     pub sources: usize,
     pub finalized: Vec<([u8; 32], Vec<[u8; 32]>)>,
+}
+
+/// Outcome of submitting a credential (§10.6).
+#[derive(Clone, Debug, Default)]
+pub struct CredentialReport {
+    pub attempted: usize,
+    pub accepted: usize,
+    /// Expiry reported by the first accepting access point.
+    pub expires_at: Option<u64>,
+    pub errors: Vec<String>,
 }
 
 /// Failures before an event reaches the network.
@@ -149,6 +161,26 @@ impl Client {
         };
         a.sign(&self.identity).map_err(Error::Credential)?;
         Ok(a)
+    }
+
+    /// Migration pointer for an old access point (§10.6): signed by us, kept
+    /// only by that AP for the given window.
+    pub fn redirect(
+        &self,
+        new_ap_endpoint: Vec<Vec<u8>>,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> Result<Redirect, Error> {
+        let mut r = Redirect {
+            version: 0,
+            member: [0; 32],
+            new_ap_endpoint,
+            issued_at,
+            expires_at,
+            sig: [0; 64],
+        };
+        r.sign(&self.identity).map_err(Error::Credential)?;
+        Ok(r)
     }
 
     pub fn contact_card(
@@ -448,6 +480,32 @@ impl Client {
                     report.rejected.extend(rejected);
                 }
                 Err(_) => report.per_endpoint.push((label, false)),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Submit an attachment or migration pointer to each endpoint until one
+    /// accepts (§10.6).
+    pub fn credential(
+        &mut self,
+        endpoints: &[Vec<u8>],
+        cred: &Credential,
+        now: u64,
+    ) -> Result<CredentialReport, Error> {
+        let cert = self.device_cert(now)?;
+        let mut report = CredentialReport::default();
+        for ep in endpoints {
+            report.attempted += 1;
+            match self.wire.credential(ep, &cert, cred) {
+                Ok(reply) => {
+                    report.accepted += 1;
+                    report.expires_at = Some(reply.expires_at);
+                    return Ok(report);
+                }
+                Err(e) => report
+                    .errors
+                    .push(format!("{}: {e}", String::from_utf8_lossy(ep))),
             }
         }
         Ok(report)

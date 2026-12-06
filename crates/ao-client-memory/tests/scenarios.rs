@@ -4,11 +4,15 @@
 use std::sync::Arc;
 
 use ao_client_core::host::{Clock, Storage};
-use ao_client_core::{Client, CoreEvent, Deps, SendState};
-use ao_client_memory::{CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport};
+use ao_client_core::{Client, CoreEvent, Deps, SendState, SessionState};
+use ao_client_memory::{
+    set_peer, CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport,
+};
+use ao_core::hint::EndpointHint;
 use ao_core::treaty::{
     ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
 };
+use ed25519_dalek::SigningKey;
 
 const NOW: u64 = 1_700_000_000;
 const AP1: &[u8] = b"ap1";
@@ -489,6 +493,169 @@ fn room_pull_drains_the_richest_source_first() {
     let pulled = b.room_pull(room_id, NOW + 6).unwrap();
     assert_eq!(pulled.primary.as_deref(), Some(AP2));
     assert_eq!(pulled.decrypted, 2);
+}
+
+fn ap_id_of(hint: &[u8]) -> [u8; 32] {
+    EndpointHint::from_bytes(hint).unwrap().id
+}
+
+/// A signed, parseable endpoint hint: the rotation and negotiation paths read
+/// the AP id out of the hint, so bare byte tags are not enough there.
+fn hint_for(seed: u8) -> Vec<u8> {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let mut h = EndpointHint {
+        version: 0,
+        id: key.verifying_key().to_bytes(),
+        addrs: Vec::new(),
+        http: Vec::new(),
+        issued_at: NOW,
+        expires_at: NOW + 365 * 86_400,
+        retention: None,
+        sig: [0; 64],
+    };
+    h.sign(&key).unwrap();
+    h.to_bytes().unwrap()
+}
+
+#[test]
+fn attach_rotate_and_finish_home_rotation() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 40);
+    let (mut b, _) = new_client(&rig, 41);
+    let h1 = hint_for(1);
+    let h2 = hint_for(2);
+    a.set_home_aps(std::slice::from_ref(&h1)).unwrap();
+    b.set_home_aps(std::slice::from_ref(&h1)).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // The attachment reaches the new AP, and only then becomes a home AP.
+    let id2 = ap_id_of(&h2);
+    let id1 = ap_id_of(&h1);
+    let expires = a.attach_home_ap(&h2, NOW + 1).unwrap();
+    assert_eq!(
+        rig.transport.attachment_expires(&id2, &a.member()),
+        Some(expires)
+    );
+    assert_eq!(a.home_aps().unwrap().len(), 2);
+
+    // Step 1: announce the new address while the old AP still serves.
+    let up = a.rotate_home_ap(&h2, NOW + 2).unwrap();
+    assert_eq!(up.announced, 1);
+    assert_eq!(b.pull(a.member(), NOW + 2).unwrap().applied, 1);
+    let card = b.contact(&a.member()).unwrap().unwrap().card;
+    assert!(card.home_ap_endpoints.contains(&h2));
+
+    // Step 2: leave a migration pointer on the old AP, then drop it locally.
+    let down = a.finish_rotation(&h1, NOW + 3).unwrap();
+    assert!(down.redirect_sent);
+    let (new_eps, _) = rig.transport.redirect_of(&id1, &a.member()).unwrap();
+    assert_eq!(new_eps, vec![h2.clone()]);
+    assert_eq!(a.home_aps().unwrap(), vec![h2.clone()]);
+
+    // The final card carries only the new address.
+    assert_eq!(b.pull(a.member(), NOW + 3).unwrap().applied, 1);
+    let card = b.contact(&a.member()).unwrap().unwrap().card;
+    assert_eq!(card.home_ap_endpoints, vec![h2.clone()]);
+
+    // Mail to b keeps working through b's home AP.
+    assert_eq!(
+        a.send_text(b.member(), "after the move", NOW + 4)
+            .unwrap()
+            .state,
+        SendState::Delivered
+    );
+    assert_eq!(b.pull(a.member(), NOW + 4).unwrap().applied, 1);
+
+    // The last home AP cannot be removed: that would make us unreachable.
+    assert!(a.finish_rotation(&h2, NOW + 5).is_err());
+}
+
+#[test]
+fn accept_invite_cards_the_known_inviter() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 42);
+    let (mut b, _) = new_client(&rig, 43);
+    let h1 = hint_for(3);
+    a.set_home_aps(std::slice::from_ref(&h1)).unwrap();
+    b.set_home_aps(std::slice::from_ref(&h1)).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let link = a
+        .invite_link(3, None, std::slice::from_ref(&h1), 86_400, NOW)
+        .unwrap();
+    let accepted = b.accept_invite(&link, NOW + 1).unwrap();
+    assert_eq!(accepted.inviter, Some(a.member()));
+    assert!(accepted.card_sent);
+    assert_eq!(accepted.entry_aps, vec![h1.clone()]);
+
+    // a pulls the card with a fresh KeyPackage, ready for add_member.
+    assert_eq!(a.pull(b.member(), NOW + 1).unwrap().applied, 1);
+    assert!(a
+        .contact(&b.member())
+        .unwrap()
+        .unwrap()
+        .card
+        .key_package
+        .is_some());
+
+    // An expired link is refused, not silently accepted.
+    assert!(b.accept_invite(&link, NOW + 86_401).is_err());
+}
+
+#[test]
+fn session_offer_answer_agrees_on_three_access_points() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 44);
+    let (mut b, _) = new_client(&rig, 45);
+    let h1 = hint_for(4);
+    let h2 = hint_for(5);
+    let h3 = hint_for(6);
+    a.set_home_aps(std::slice::from_ref(&h1)).unwrap();
+    b.set_home_aps(std::slice::from_ref(&h2)).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // Both anchors peer with each other, which is the minimum reachable pair;
+    // the neutral third AP only has to be in the set.
+    set_peer(&rig.transport, &ap_id_of(&h1), ap_id_of(&h2));
+    set_peer(&rig.transport, &ap_id_of(&h2), ap_id_of(&h1));
+
+    let proposed = a.propose_session(b.member(), Some(&h3), NOW + 1).unwrap();
+    assert_eq!(proposed.state, SessionState::Proposed);
+    assert_eq!(proposed.ap_set, vec![h1.clone(), h2.clone(), h3.clone()]);
+
+    // b pulls the offer, checks every pair, stores the set and answers.
+    assert_eq!(b.pull(a.member(), NOW + 2).unwrap().applied, 1);
+    assert_eq!(
+        b.session_ap_set(a.member()).unwrap(),
+        Some(vec![h1.clone(), h2.clone(), h3.clone()])
+    );
+
+    // a applies the answer against its stored nonce: both sides agree.
+    assert_eq!(a.pull(b.member(), NOW + 3).unwrap().applied, 1);
+    assert_eq!(
+        a.session_ap_set(b.member()).unwrap(),
+        Some(vec![h1, h2, h3])
+    );
+}
+
+#[test]
+fn session_proposal_needs_a_reachable_pair() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 46);
+    let (mut b, _) = new_client(&rig, 47);
+    let h1 = hint_for(7);
+    let h2 = hint_for(8);
+    let h3 = hint_for(9);
+    a.set_home_aps(std::slice::from_ref(&h1)).unwrap();
+    b.set_home_aps(std::slice::from_ref(&h2)).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // No AP peers with any other: at least two of the three must be mutually
+    // reachable, so the proposal is refused before it is sent.
+    match a.propose_session(b.member(), Some(&h3), NOW + 1) {
+        Err(ao_client_core::ClientError::Protocol(_)) => {}
+        other => panic!("expected a protocol refusal, got {other:?}"),
+    }
 }
 
 #[test]

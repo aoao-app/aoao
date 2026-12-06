@@ -11,9 +11,12 @@ use ao_core::cbor::Value;
 use ao_core::credentials::Redirect;
 use ao_core::event::{self, Decoded, Event, EventRef};
 use ao_core::identity::{self, DeviceCert};
-use ao_core::session::ContactCard;
+use ao_core::session::{
+    session_id, ContactCard, SessionAnswer, SessionOffer, ANSWER_CONFLICT, ANSWER_OK, ANSWER_STALE,
+    ANSWER_UNREACHABLE, KIND_SESSION_ANSWER, KIND_SESSION_OFFER,
+};
 use ao_core::treaty::Treaty;
-use ao_core::wire::{Pull, PullAck, Push, RoomHead, RoomPull, RoomPush};
+use ao_core::wire::{Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomPull, RoomPush};
 use ed25519_dalek::SigningKey;
 
 use crate::host::{
@@ -50,6 +53,12 @@ const META_DISPLAY_NAME: &str = "own.display_name";
 /// Device certificate lifetime. Renewal is a host concern in P1 (re-sign with
 /// the identity key whenever the client starts).
 const DEVICE_CERT_SECS: u64 = 365 * 86_400;
+/// Home-AP attachment lifetime (§10.6); re-attach renews it.
+const ATTACHMENT_TTL: u64 = 30 * 86_400;
+/// Migration pointer window (§10.6): 30 days is the suggested value.
+const REDIRECT_TTL: u64 = 30 * 86_400;
+/// Outstanding session-offer nonce, keyed per peer.
+const META_SESSION_NONCE: &str = "session.nonce.";
 /// After this many attempts the outbox slows down to hourly retries instead of
 /// dropping the event: an unreachable peer is a terminal state, not data loss.
 const MAX_FAST_ATTEMPTS: u32 = 12;
@@ -74,6 +83,8 @@ pub enum ClientError {
     /// Room is frozen: every event kind is refused until the owner unfreezes.
     Archived,
     NotMember,
+    /// Carrier failure for an operation whose outcome is not an event push.
+    Transport(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -86,6 +97,7 @@ impl std::fmt::Display for ClientError {
             ClientError::NoRoom(id) => write!(f, "no room {}", hex(id)),
             ClientError::Archived => write!(f, "room archived"),
             ClientError::NotMember => write!(f, "not a member"),
+            ClientError::Transport(what) => write!(f, "transport: {what}"),
         }
     }
 }
@@ -166,6 +178,48 @@ pub struct RoomPullOutcome {
     pub primary: Option<Vec<u8>>,
     /// Finalize stamps per event id collected during this pull.
     pub finalized: Vec<(host::Key32, Vec<host::Key32>)>,
+}
+
+/// Outcome of one home-AP rotation step (§10.6).
+#[derive(Clone, Debug)]
+pub struct Rotation {
+    /// When the new attachment (or the pointer) stops being honoured.
+    pub expires_at: u64,
+    /// Home access points after the step.
+    pub home_aps: Vec<Vec<u8>>,
+    /// Contacts that accepted the new card.
+    pub announced: usize,
+    /// Whether the old AP took the migration pointer (step 2 only).
+    pub redirect_sent: bool,
+}
+
+/// What an invite link resolves to for this client (§10.1).
+#[derive(Clone, Debug)]
+pub struct InviteAccepted {
+    pub room_id: host::Key32,
+    pub entry_aps: Vec<Vec<u8>>,
+    /// Contact matching the link's 8-byte inviter prefix, when known.
+    pub inviter: Option<host::Key32>,
+    /// Whether our card (with a fresh KeyPackage) went out to them.
+    pub card_sent: bool,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    /// Offer sent; the answer has not been pulled yet.
+    Proposed,
+    /// Both sides stored the same set.
+    Agreed,
+    /// Refused with a §11.1 reason code.
+    Rejected(u64),
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionNegotiated {
+    pub session_id: host::Key32,
+    pub ap_set: Vec<Vec<u8>>,
+    pub state: SessionState,
 }
 
 /// Things the host should surface (UI events, logs, notifications).
@@ -633,6 +687,15 @@ impl Client {
                     // MLS group; no separate invite bootstrap needed.
                     if d.event.kind == KIND_ROOM_WELCOME {
                         let _ = self.accept_room_welcome(&d.event.payload);
+                    }
+                    // kind 22/23: session negotiation (§11.1). The responder
+                    // answers in one event; the proposer applies the answer
+                    // only against the nonce it stored.
+                    if d.event.kind == KIND_SESSION_OFFER {
+                        let _ = self.accept_session_offer(&d.event.payload, now);
+                    }
+                    if d.event.kind == KIND_SESSION_ANSWER {
+                        let _ = self.handle_session_answer(&d.event.payload, now);
                     }
                 }
             }
@@ -1287,6 +1350,334 @@ impl Client {
         Ok(self.storage.rooms()?)
     }
 
+    // ---- home access points: attach, rotate, invite (§10.6) -------------
+
+    /// Register this client's attachment on `hint` (§10.6). The hint becomes a
+    /// home AP only after the access point accepted it, so a failed rotation
+    /// never leaves an address nobody answers for.
+    pub fn attach_home_ap(&mut self, hint: &[u8], now: u64) -> Result<u64> {
+        let ap_id = hint_id(hint)?;
+        let att = self.attachment(ap_id, now, ATTACHMENT_TTL)?;
+        let cred = Credential {
+            kind: 0,
+            body: att.to_bytes().map_err(protocol)?,
+        };
+        let ep = Endpoint::from_hint(hint);
+        let cert = self.device_cert(now)?;
+        let reply = self
+            .transport
+            .credential(&ep, &cert, &cred)
+            .map_err(|e| ClientError::Transport(format!("{}: {e}", ep.label())))?;
+        let mut aps = self.home_aps()?;
+        if !aps.iter().any(|h| h.as_slice() == hint) {
+            aps.push(hint.to_vec());
+            self.set_home_aps(&aps)?;
+        }
+        Ok(reply.expires_at)
+    }
+
+    /// Rolling replacement, step 1 (§10.6): attach on the new AP, then start
+    /// announcing it while the old one keeps serving. Both remain home APs, so
+    /// there is never a moment with zero reachable addresses ("add first,
+    /// remove later").
+    pub fn rotate_home_ap(&mut self, new_hint: &[u8], now: u64) -> Result<Rotation> {
+        let expires_at = self.attach_home_ap(new_hint, now)?;
+        let announced = self.announce_card(now)?;
+        Ok(Rotation {
+            expires_at,
+            home_aps: self.home_aps()?,
+            announced,
+            redirect_sent: false,
+        })
+    }
+
+    /// Rolling replacement, step 2: leave a migration pointer on the old AP
+    /// (best effort — the reason for moving may be that it is down), drop it
+    /// from `home_aps`, and announce the final set.
+    pub fn finish_rotation(&mut self, old_hint: &[u8], now: u64) -> Result<Rotation> {
+        let mut aps = self.home_aps()?;
+        let before = aps.len();
+        aps.retain(|h| h.as_slice() != old_hint);
+        if aps.is_empty() || aps.len() == before {
+            return Err(protocol("not a current home access point"));
+        }
+        let mut pointer = Redirect {
+            version: 0,
+            member: [0; 32],
+            new_ap_endpoint: aps.clone(),
+            issued_at: now,
+            expires_at: now + REDIRECT_TTL,
+            sig: [0; 64],
+        };
+        pointer.sign(&self.identity).map_err(protocol)?;
+        let cred = Credential {
+            kind: 1,
+            body: pointer.to_bytes().map_err(protocol)?,
+        };
+        let ep = Endpoint::from_hint(old_hint);
+        let cert = self.device_cert(now)?;
+        let redirect_sent = self.transport.credential(&ep, &cert, &cred).is_ok();
+        self.set_home_aps(&aps)?;
+        let announced = self.announce_card(now)?;
+        Ok(Rotation {
+            expires_at: pointer.expires_at,
+            home_aps: aps,
+            announced,
+            redirect_sent,
+        })
+    }
+
+    /// Send a fresh card (with a new KeyPackage) to every known contact so they
+    /// learn the new address set (§11.1). Unreachable contacts keep the old
+    /// address and heal on the next card.
+    fn announce_card(&mut self, now: u64) -> Result<usize> {
+        let mut sent = 0;
+        let peers: Vec<host::Key32> = self
+            .storage
+            .contacts()?
+            .into_iter()
+            .map(|c| c.member)
+            .collect();
+        for peer in peers {
+            if self.send_contact_card(peer, now).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Resolve an invite link (§10.1). Joining itself is the owner's
+    /// `add_member` (kind 21 welcome); the invitee's part is to become known:
+    /// send a card carrying a fresh KeyPackage to the inviter. An 8-byte
+    /// prefix cannot be resolved without a global directory (by design), so an
+    /// unknown inviter comes back as `inviter: None` for the UI to handle.
+    pub fn accept_invite(&mut self, link: &str, now: u64) -> Result<InviteAccepted> {
+        let inv = ao_core::invite::Invite::from_link(link).map_err(protocol)?;
+        inv.validate().map_err(protocol)?;
+        if now > inv.expires_at {
+            return Err(protocol("invite expired"));
+        }
+        let inviter = self
+            .storage
+            .contacts()?
+            .into_iter()
+            .map(|c| c.member)
+            .find(|m| m[..8] == inv.inviter_hint);
+        let card_sent = match inviter {
+            Some(peer) => self.send_contact_card(peer, now).is_ok(),
+            None => false,
+        };
+        Ok(InviteAccepted {
+            room_id: inv.room_id,
+            entry_aps: inv.ap_endpoints.clone(),
+            inviter,
+            card_sent,
+            expires_at: inv.expires_at,
+        })
+    }
+
+    /// Session proposal, ICE-style (§11.1): gather both anchors plus a neutral
+    /// candidate, check every pair locally, then offer the fixed set. The
+    /// answer arrives as a direct event (kind 23) and is applied in `pull`.
+    pub fn propose_session(
+        &mut self,
+        peer: host::Key32,
+        neutral: Option<&[u8]>,
+        now: u64,
+    ) -> Result<SessionNegotiated> {
+        let row = self
+            .storage
+            .contact(&peer)?
+            .ok_or(ClientError::NoContact(peer))?;
+        let card = ContactCard::from_bytes(&row.card_raw).map_err(protocol)?;
+        let mine = self.home_aps()?;
+        let my_anchor = mine
+            .first()
+            .cloned()
+            .ok_or_else(|| protocol("no home AP"))?;
+        let peer_anchor = card
+            .home_ap_endpoints
+            .first()
+            .cloned()
+            .ok_or_else(|| protocol("peer has no home AP"))?;
+
+        // Fixed set: both anchors and one neutral AP, filled from advertised
+        // addresses when the caller did not name one.
+        let mut ap_set: Vec<Vec<u8>> = Vec::new();
+        for hint in [my_anchor, peer_anchor] {
+            if !ap_set.contains(&hint) {
+                ap_set.push(hint);
+            }
+        }
+        if let Some(n) = neutral {
+            if !ap_set.iter().any(|h| h.as_slice() == n) {
+                ap_set.push(n.to_vec());
+            }
+        }
+        for hint in card.home_ap_endpoints.iter().chain(mine.iter()) {
+            if ap_set.len() == 3 {
+                break;
+            }
+            if !ap_set.contains(hint) {
+                ap_set.push(hint.clone());
+            }
+        }
+        if ap_set.len() != 3 {
+            return Err(protocol("cannot form a three-access-point set"));
+        }
+        if !self.ap_set_reachable(&ap_set, now)? {
+            return Err(protocol("no reachable access point pair"));
+        }
+
+        let sid = session_id(&self.member, &peer);
+        let mut nonce = [0u8; 32];
+        self.random.fill(&mut nonce);
+        // Keep the nonce and whose session it belongs to: the answer only
+        // echoes the id, and the id is a hash of both keys, not reversible.
+        let mut record = Vec::with_capacity(64);
+        record.extend_from_slice(&nonce);
+        record.extend_from_slice(&peer);
+        self.storage.set_meta(&session_nonce_key(&sid), &record)?;
+        let offer = SessionOffer {
+            session_id: sid,
+            proposer: self.member,
+            responder: peer,
+            ap_set: ap_set.clone(),
+            nonce,
+            created_at: now,
+        };
+        self.send(
+            peer,
+            KIND_SESSION_OFFER,
+            offer.to_bytes().map_err(protocol)?,
+            now,
+        )?;
+        Ok(SessionNegotiated {
+            session_id: sid,
+            ap_set,
+            state: SessionState::Proposed,
+        })
+    }
+
+    /// Responder side: check the proposed set and answer with the same set or a
+    /// reason code. Called from `pull`; ignoring strangers is deliberate — a
+    /// session is only agreed between contacts.
+    fn accept_session_offer(&mut self, payload: &[u8], now: u64) -> Result<()> {
+        let offer = SessionOffer::from_bytes(payload).map_err(protocol)?;
+        if offer.responder != self.member {
+            return Ok(());
+        }
+        if self.storage.contact(&offer.proposer)?.is_none() {
+            return Ok(());
+        }
+        let (accepted, reason) = if offer.session_id != session_id(&self.member, &offer.proposer) {
+            (false, ANSWER_STALE)
+        } else {
+            match self.storage.session(&offer.proposer)? {
+                // A session already negotiated (epoch > 0): replaying the same
+                // set is idempotent, any other set conflicts. A bare delivery
+                // target from a contact card (epoch 0) is not a negotiation.
+                Some((existing, epoch)) if epoch > 0 => (
+                    existing == offer.ap_set,
+                    if existing == offer.ap_set {
+                        ANSWER_OK
+                    } else {
+                        ANSWER_CONFLICT
+                    },
+                ),
+                _ => {
+                    let my_anchor = self.home_aps()?.into_iter().next();
+                    let names_us = my_anchor
+                        .as_ref()
+                        .map(|a| offer.ap_set.iter().any(|h| h == a))
+                        .unwrap_or(false);
+                    if !names_us {
+                        (false, ANSWER_STALE)
+                    } else if !self.ap_set_reachable(&offer.ap_set, now)? {
+                        (false, ANSWER_UNREACHABLE)
+                    } else {
+                        (true, ANSWER_OK)
+                    }
+                }
+            }
+        };
+        if accepted {
+            self.storage
+                .put_session(&offer.proposer, &offer.ap_set, now)?;
+        }
+        let answer = SessionAnswer {
+            session_id: offer.session_id,
+            nonce: offer.nonce,
+            accepted,
+            reason,
+            ap_set: if accepted {
+                offer.ap_set.clone()
+            } else {
+                Vec::new()
+            },
+            created_at: now,
+        };
+        self.send(
+            offer.proposer,
+            KIND_SESSION_ANSWER,
+            answer.to_bytes().map_err(protocol)?,
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Proposer side: apply an answer only when it echoes the nonce we stored
+    /// for this session, so a stale or forged answer cannot rewrite the set.
+    fn handle_session_answer(&mut self, payload: &[u8], now: u64) -> Result<()> {
+        let answer = SessionAnswer::from_bytes(payload).map_err(protocol)?;
+        let Some(record) = self.storage.meta(&session_nonce_key(&answer.session_id))? else {
+            return Ok(());
+        };
+        if record.len() != 64 || record[..32] != answer.nonce {
+            return Ok(());
+        }
+        if answer.accepted && answer.ap_set.len() == 3 {
+            let peer: host::Key32 = record[32..]
+                .try_into()
+                .map_err(|_| protocol("session peer"))?;
+            self.storage.put_session(&peer, &answer.ap_set, now)?;
+        }
+        Ok(())
+    }
+
+    /// Session set currently in force for `peer`, if any.
+    pub fn session_ap_set(&self, peer: host::Key32) -> Result<Option<Vec<Vec<u8>>>> {
+        Ok(self.storage.session(&peer)?.map(|(aps, _)| aps))
+    }
+
+    /// At least one pair of the three endpoints must answer yes to a peer
+    /// query (§11.1). Every pair is checked before deciding — regular
+    /// nomination, not "first success wins" (RFC 8445 §8.1.1).
+    fn ap_set_reachable(&self, ap_set: &[Vec<u8>], now: u64) -> Result<bool> {
+        let cert = self.device_cert(now)?;
+        let mut ids = Vec::with_capacity(ap_set.len());
+        for hint in ap_set {
+            ids.push(hint_id(hint)?);
+        }
+        let mut pairs = 0usize;
+        for (i, hint) in ap_set.iter().enumerate() {
+            let ep = Endpoint::from_hint(hint);
+            for (j, id) in ids.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if self
+                    .transport
+                    .peer_query(&ep, &cert, &PeerQuery { ap_id: *id })
+                    .unwrap_or(false)
+                {
+                    pairs += 1;
+                }
+            }
+        }
+        Ok(pairs > 0)
+    }
+
     /// Newest received direct events, for the conversation view.
     pub fn recent(&self, limit: usize) -> Result<Vec<EventRow>> {
         Ok(self.storage.recent_events(limit)?)
@@ -1599,6 +1990,18 @@ fn list_of(v: &Value, key: u64) -> Result<Vec<Vec<u8>>> {
 
 fn room_aps_key(room_id: &host::Key32) -> String {
     format!("room.aps.{}", hex(room_id))
+}
+
+/// Where the outstanding offer for a session keeps `nonce || peer`.
+fn session_nonce_key(session_id: &host::Key32) -> String {
+    format!("{META_SESSION_NONCE}{}", hex(session_id))
+}
+
+/// Access point id carried by an endpoint hint.
+fn hint_id(hint: &[u8]) -> Result<host::Key32> {
+    ao_core::hint::EndpointHint::from_bytes(hint)
+        .map(|h| h.id)
+        .map_err(protocol)
 }
 
 fn hex(bytes: &[u8]) -> String {

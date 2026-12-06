@@ -11,3 +11,6 @@ publish.workspace = true
 [dependencies]
 ao-core = { path = "../ao-core" }
 ao-client-core = { path = "../ao-client-core" }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

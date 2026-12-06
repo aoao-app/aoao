@@ -62,6 +62,53 @@ struct SendView {
     errors: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct RotationView {
+    expires_at: u64,
+    home_aps: Vec<String>,
+    announced: usize,
+    redirect_sent: bool,
+}
+
+#[derive(Serialize)]
+struct InviteView {
+    room_id: String,
+    entry_aps: Vec<String>,
+    inviter: Option<String>,
+    card_sent: bool,
+    expires_at: u64,
+}
+
+#[derive(Serialize)]
+struct SessionView {
+    session_id: String,
+    ap_set: Vec<String>,
+    state: &'static str,
+}
+
+fn send_view(out: &ao_client_core::SendOutcome) -> SendView {
+    SendView {
+        event: hex(&out.event_id),
+        state: match out.state {
+            ao_client_core::SendState::Delivered => "delivered",
+            ao_client_core::SendState::Queued => "queued",
+        },
+        accepted: out.accepted,
+        attempted: out.attempted,
+        rejected: out.rejected.clone(),
+        errors: out.errors.clone(),
+    }
+}
+
+fn rotation_view(r: &ao_client_core::Rotation) -> RotationView {
+    RotationView {
+        expires_at: r.expires_at,
+        home_aps: r.home_aps.iter().map(|h| hex(h)).collect(),
+        announced: r.announced,
+        redirect_sent: r.redirect_sent,
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -156,17 +203,7 @@ fn send_message(
     let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
     let now = c.now();
     let out = c.send_text(member, &text, now).map_err(|e| e.to_string())?;
-    Ok(SendView {
-        event: hex(&out.event_id),
-        state: match out.state {
-            ao_client_core::SendState::Delivered => "delivered",
-            ao_client_core::SendState::Queued => "queued",
-        },
-        accepted: out.accepted,
-        attempted: out.attempted,
-        rejected: out.rejected,
-        errors: out.errors,
-    })
+    Ok(send_view(&out))
 }
 
 #[tauri::command]
@@ -175,17 +212,116 @@ fn send_card(state: State<'_, AppState>, to: String) -> Result<SendView, String>
     let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
     let now = c.now();
     let out = c.send_contact_card(member, now).map_err(|e| e.to_string())?;
-    Ok(SendView {
-        event: hex(&out.event_id),
-        state: match out.state {
-            ao_client_core::SendState::Delivered => "delivered",
-            ao_client_core::SendState::Queued => "queued",
-        },
-        accepted: out.accepted,
-        attempted: out.attempted,
-        rejected: out.rejected,
-        errors: out.errors,
+    Ok(send_view(&out))
+}
+
+#[tauri::command]
+fn add_member(
+    state: State<'_, AppState>,
+    room_id: String,
+    address: String,
+) -> Result<SendView, String> {
+    let mut c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
+    let now = c.now();
+    let out = c.add_member(room, member, now).map_err(|e| e.to_string())?;
+    Ok(send_view(&out))
+}
+
+#[tauri::command]
+fn remove_member(
+    state: State<'_, AppState>,
+    room_id: String,
+    address: String,
+) -> Result<SendView, String> {
+    let mut c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
+    let now = c.now();
+    let out = c
+        .remove_member(room, member, now)
+        .map_err(|e| e.to_string())?;
+    Ok(send_view(&out))
+}
+
+#[tauri::command]
+fn accept_invite(state: State<'_, AppState>, link: String) -> Result<InviteView, String> {
+    let mut c = lock(&state)?;
+    let now = c.now();
+    let out = c.accept_invite(&link, now).map_err(|e| e.to_string())?;
+    Ok(InviteView {
+        room_id: hex(&out.room_id),
+        entry_aps: out.entry_aps.iter().map(|h| hex(h)).collect(),
+        inviter: out.inviter.map(|m| ao_core::identity::address(&m)),
+        card_sent: out.card_sent,
+        expires_at: out.expires_at,
     })
+}
+
+#[tauri::command]
+fn attach_home_ap(state: State<'_, AppState>, hint: String) -> Result<u64, String> {
+    let mut c = lock(&state)?;
+    let raw = unhex(&hint)?;
+    let now = c.now();
+    c.attach_home_ap(&raw, now).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rotate_home_ap(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
+    let mut c = lock(&state)?;
+    let raw = unhex(&hint)?;
+    let now = c.now();
+    let out = c.rotate_home_ap(&raw, now).map_err(|e| e.to_string())?;
+    Ok(rotation_view(&out))
+}
+
+#[tauri::command]
+fn finish_rotation(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
+    let mut c = lock(&state)?;
+    let raw = unhex(&hint)?;
+    let now = c.now();
+    let out = c.finish_rotation(&raw, now).map_err(|e| e.to_string())?;
+    Ok(rotation_view(&out))
+}
+
+#[tauri::command]
+fn propose_session(
+    state: State<'_, AppState>,
+    peer: String,
+    neutral: Option<String>,
+) -> Result<SessionView, String> {
+    let mut c = lock(&state)?;
+    let member = ao_core::identity::parse_address(&peer).map_err(|e| e.to_string())?;
+    let neutral = match neutral {
+        Some(h) => Some(unhex(&h)?),
+        None => None,
+    };
+    let now = c.now();
+    let out = c
+        .propose_session(member, neutral.as_deref(), now)
+        .map_err(|e| e.to_string())?;
+    Ok(SessionView {
+        session_id: hex(&out.session_id),
+        ap_set: out.ap_set.iter().map(|h| hex(h)).collect(),
+        state: match out.state {
+            ao_client_core::SessionState::Proposed => "proposed",
+            ao_client_core::SessionState::Agreed => "agreed",
+            ao_client_core::SessionState::Rejected(_) => "rejected",
+        },
+    })
+}
+
+#[tauri::command]
+fn session_state(
+    state: State<'_, AppState>,
+    peer: String,
+) -> Result<Option<Vec<String>>, String> {
+    let c = lock(&state)?;
+    let member = ao_core::identity::parse_address(&peer).map_err(|e| e.to_string())?;
+    c.session_ap_set(member)
+        .map(|set| set.map(|aps| aps.iter().map(|h| hex(h)).collect()))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -433,6 +569,14 @@ fn main() {
             list_contacts,
             send_message,
             send_card,
+            add_member,
+            remove_member,
+            accept_invite,
+            attach_home_ap,
+            rotate_home_ap,
+            finish_rotation,
+            propose_session,
+            session_state,
             pull_now,
             tick_now,
             recent_messages,

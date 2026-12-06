@@ -44,6 +44,8 @@ fn run() -> Result<(), String> {
         "outbox" => cmd_outbox(&client),
         "room" => cmd_room(&mut client, &ctx.rest[1..]),
         "invite" => cmd_invite(&mut client, &ctx.rest[1..]),
+        "home" => cmd_home(&mut client, &ctx.rest[1..]),
+        "session" => cmd_session(&mut client, &ctx.rest[1..]),
         other => Err(usage(other)),
     }
 }
@@ -81,7 +83,10 @@ fn usage(cmd: &str) -> String {
                    send ADDRESS TEXT [--ap HEX] | pull | tick | outbox |\n\
                    room create NAME ADDRESS.. [--ap HEX] | room ls |
                    room show ROOM | room import TREATY --ap HEX.. |\n\
-                   room send ROOM TID | room pull ROOM"
+                   room send ROOM TID | room pull ROOM |\n\
+         invite contact|room|one-time [ROOM] [--ap HEX..] | invite accept LINK |\n\
+         home ls | home attach HINT | home rotate HINT | home finish HINT |\n\
+         session propose ADDRESS [--neutral HINT] | session show ADDRESS"
     )
 }
 
@@ -470,6 +475,20 @@ fn ap_id_of(hint: &[u8]) -> [u8; 32] {
 /// Entry APs default to this client's home APs; `http_hint` is filled from
 /// their published HTTP URL.
 fn cmd_invite(client: &mut Client, args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("accept") {
+        let link = args.get(1).ok_or("invite accept needs LINK")?;
+        let out = client.accept_invite(link, client.now()).map_err(err)?;
+        println!(
+            "room {} entry_aps={} inviter={} card_sent={}",
+            hex(&out.room_id),
+            out.entry_aps.len(),
+            out.inviter
+                .map(|m| identity::address(&m))
+                .unwrap_or_else(|| "-".into()),
+            out.card_sent
+        );
+        return Ok(());
+    }
     let kind = match args.first().map(String::as_str) {
         Some("contact") => 3,
         Some("room") => 2,
@@ -504,6 +523,87 @@ fn cmd_invite(client: &mut Client, args: &[String]) -> Result<(), String> {
         .map_err(err)?;
     println!("{link}");
     Ok(())
+}
+
+fn cmd_home(client: &mut Client, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("ls") => {
+            for hint in client.home_aps().map_err(err)? {
+                println!("{}", hex(&hint));
+            }
+            Ok(())
+        }
+        Some("attach") => {
+            let hint = unhex(args.get(1).ok_or("home attach needs HINT")?)?;
+            let expires = client.attach_home_ap(&hint, client.now()).map_err(err)?;
+            println!("attached until {expires}");
+            Ok(())
+        }
+        Some("rotate") => {
+            let hint = unhex(args.get(1).ok_or("home rotate needs HINT")?)?;
+            let out = client.rotate_home_ap(&hint, client.now()).map_err(err)?;
+            print_rotation(&out);
+            Ok(())
+        }
+        Some("finish") => {
+            let hint = unhex(args.get(1).ok_or("home finish needs HINT")?)?;
+            let out = client.finish_rotation(&hint, client.now()).map_err(err)?;
+            print_rotation(&out);
+            Ok(())
+        }
+        _ => Err("home needs ls|attach|rotate|finish".into()),
+    }
+}
+
+fn print_rotation(r: &ao_client_core::Rotation) {
+    println!(
+        "expires={} aps={} announced={} redirect_sent={}",
+        r.expires_at,
+        r.home_aps.len(),
+        r.announced,
+        r.redirect_sent
+    );
+    for hint in &r.home_aps {
+        println!("ap {}", hex(hint));
+    }
+}
+
+fn cmd_session(client: &mut Client, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("propose") => {
+            let peer = identity::parse_address(args.get(1).ok_or("session propose needs ADDRESS")?)
+                .map_err(err)?;
+            let neutral = match args.iter().position(|a| a == "--neutral") {
+                Some(i) => Some(unhex(args.get(i + 1).ok_or("--neutral needs HINT")?)?),
+                None => None,
+            };
+            let out = client
+                .propose_session(peer, neutral.as_deref(), client.now())
+                .map_err(err)?;
+            println!(
+                "session {} state={:?} aps={}",
+                hex(&out.session_id),
+                out.state,
+                out.ap_set.len()
+            );
+            Ok(())
+        }
+        Some("show") => {
+            let peer = identity::parse_address(args.get(1).ok_or("session show needs ADDRESS")?)
+                .map_err(err)?;
+            match client.session_ap_set(peer).map_err(err)? {
+                Some(aps) => {
+                    println!("aps={}", aps.len());
+                    for hint in aps {
+                        println!("ap {}", hex(&hint));
+                    }
+                }
+                None => println!("no session"),
+            }
+            Ok(())
+        }
+        _ => Err("session needs propose|show".into()),
+    }
 }
 
 fn err(e: impl std::fmt::Display) -> String {

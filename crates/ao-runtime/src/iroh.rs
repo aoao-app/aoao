@@ -29,12 +29,12 @@ use tokio::task::JoinHandle;
 
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
-    hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply,
+    parse_push_reply, parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    self, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply,
-    RoomPull, RoomPush, Ticket,
+    self, Credential, CredentialReply, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, Ticket,
 };
 
 /// Length-prefix one encoded frame for an HTTP response body.
@@ -421,6 +421,14 @@ impl IrohAp {
     pub fn leave_redirect(&self, r: &Redirect) -> Result<(), AttachmentError> {
         let mut c = self.core.lock().unwrap_or_else(|e| e.into_inner());
         c.leave_redirect(r)
+    }
+
+    /// Attachment expiry this access point holds for `member` (§10.6).
+    pub fn attachment_expires(&self, member: &[u8; 32]) -> Option<u64> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attachment_expires(member)
     }
 
     pub fn drop_attachment(&self, member: &[u8; 32]) {
@@ -842,5 +850,21 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_room_head_reply(&frame)
+    }
+
+    fn credential(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        cred: &Credential,
+    ) -> io::Result<CredentialReply> {
+        let request = cred
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_credential_reply(&frame)
     }
 }

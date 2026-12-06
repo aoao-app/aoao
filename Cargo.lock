@@ -105,6 +105,7 @@ version = "0.0.0"
 dependencies = [
  "ao-client-core",
  "ao-core",
+ "ed25519-dalek 2.2.0",
 ]
 
 [[package]]

@@ -134,6 +134,156 @@ impl Session {
     }
 }
 
+/// Negotiation events (§11.1): direct messages that agree on the session's
+/// three access points before either side stores a session.
+///
+/// The shape follows ICE's gather → exchange → check → nominate model
+/// (RFC 8445): the proposer fixes the candidate set in an offer, the responder
+/// runs reachability checks over every pair, and only then answers with the
+/// same set. Regular nomination, not "first successful check wins": all pairs
+/// are checked before the answer is decided, so the result does not depend on
+/// which query returned first.
+pub const KIND_SESSION_OFFER: u64 = 22;
+pub const KIND_SESSION_ANSWER: u64 = 23;
+
+/// Answer reasons: 0 ok, 1 no reachable pair, 2 set does not name us,
+/// 3 conflicting set already agreed.
+pub const ANSWER_OK: u64 = 0;
+pub const ANSWER_UNREACHABLE: u64 = 1;
+pub const ANSWER_STALE: u64 = 2;
+pub const ANSWER_CONFLICT: u64 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOffer {
+    pub session_id: [u8; 32],
+    pub proposer: [u8; 32],
+    pub responder: [u8; 32],
+    /// Exactly three endpoint hints, in preference order.
+    pub ap_set: Vec<Vec<u8>>,
+    /// Binds the answer to this offer; makes a replayed offer harmless.
+    pub nonce: [u8; 32],
+    pub created_at: u64,
+}
+
+impl SessionOffer {
+    pub fn to_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.session_id.to_vec())),
+            (1, Value::Bytes(self.proposer.to_vec())),
+            (2, Value::Bytes(self.responder.to_vec())),
+            (
+                3,
+                Value::Array(self.ap_set.iter().cloned().map(Value::Bytes).collect()),
+            ),
+            (4, Value::Bytes(self.nonce.to_vec())),
+            (5, Value::Uint(self.created_at)),
+        ])
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(cbor::to_bytes(&self.to_value())?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let v = cbor::decode(bytes)?;
+        let ap_set = v
+            .get(3)
+            .and_then(Value::as_array)
+            .ok_or(Error::BadField("ap_set"))?
+            .iter()
+            .map(|e| {
+                e.as_bytes()
+                    .map(|b| b.to_vec())
+                    .ok_or(Error::BadField("ap_set entry"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if ap_set.len() != AP_SET_LEN {
+            return Err(Error::ApSetLen(ap_set.len()));
+        }
+        let offer = Self {
+            session_id: fixed32(v.get(0).ok_or(Error::BadField("session_id"))?)?,
+            proposer: fixed32(v.get(1).ok_or(Error::BadField("proposer"))?)?,
+            responder: fixed32(v.get(2).ok_or(Error::BadField("responder"))?)?,
+            ap_set,
+            nonce: fixed32(v.get(4).ok_or(Error::BadField("nonce"))?)?,
+            created_at: v
+                .get(5)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("created_at"))?,
+        };
+        // The id must name exactly these two parties.
+        if offer.session_id != session_id(&offer.proposer, &offer.responder) {
+            return Err(Error::BadField("session_id mismatch"));
+        }
+        Ok(offer)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionAnswer {
+    pub session_id: [u8; 32],
+    pub nonce: [u8; 32],
+    pub accepted: bool,
+    /// `ANSWER_*`; 0 when accepted.
+    pub reason: u64,
+    /// The set the responder agreed to, when accepted.
+    pub ap_set: Vec<Vec<u8>>,
+    pub created_at: u64,
+}
+
+impl SessionAnswer {
+    pub fn to_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.session_id.to_vec())),
+            (1, Value::Bytes(self.nonce.to_vec())),
+            (2, Value::Uint(u64::from(self.accepted))),
+            (3, Value::Uint(self.reason)),
+            (
+                4,
+                Value::Array(self.ap_set.iter().cloned().map(Value::Bytes).collect()),
+            ),
+            (5, Value::Uint(self.created_at)),
+        ])
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(cbor::to_bytes(&self.to_value())?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let v = cbor::decode(bytes)?;
+        let ap_set = v
+            .get(4)
+            .and_then(Value::as_array)
+            .ok_or(Error::BadField("ap_set"))?
+            .iter()
+            .map(|e| {
+                e.as_bytes()
+                    .map(|b| b.to_vec())
+                    .ok_or(Error::BadField("ap_set entry"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            session_id: fixed32(v.get(0).ok_or(Error::BadField("session_id"))?)?,
+            nonce: fixed32(v.get(1).ok_or(Error::BadField("nonce"))?)?,
+            accepted: v
+                .get(2)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("accepted"))?
+                != 0,
+            reason: v
+                .get(3)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("reason"))?,
+            ap_set,
+            created_at: v
+                .get(5)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("created_at"))?,
+        })
+    }
+}
+
 /// True if at least two entries of `ap_set` are mutually reachable (§11.1).
 ///
 /// `reachable(x, y)` is whatever the transport layer can establish: direct

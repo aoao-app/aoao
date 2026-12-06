@@ -23,12 +23,12 @@ use sha2::{Digest, Sha256};
 
 use crate::iroh::IrohAp;
 use crate::transport::{
-    hello_bytes, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply,
+    parse_push_reply, parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    Challenge, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush, Ticket, CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
+    Challenge, Credential, CredentialReply, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomHead,
+    RoomHeadReply, RoomPull, RoomPush, Ticket, CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
 };
 
 /// Start the HTTP entry and return the address it bound (port 0 gets a real
@@ -370,6 +370,18 @@ impl Wire for HttpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head"))?;
         parse_room_head_reply(&self.exchange(endpoint, cert, &frame)?)
     }
+
+    fn credential(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        cred: &Credential,
+    ) -> io::Result<CredentialReply> {
+        let frame = cred
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential"))?;
+        parse_credential_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
 }
 /// Routes each request by endpoint form: a text URL goes to the HTTP entry
 /// (§2.2), anything else to the QUIC wire. A client that holds both hint forms
@@ -468,6 +480,19 @@ impl Wire for RoutingWire {
             self.http.room_head(endpoint, cert, head)
         } else {
             self.iroh.room_head(endpoint, cert, head)
+        }
+    }
+
+    fn credential(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        cred: &Credential,
+    ) -> io::Result<CredentialReply> {
+        if Self::is_http(endpoint) {
+            self.http.credential(endpoint, cert, cred)
+        } else {
+            self.iroh.credential(endpoint, cert, cred)
         }
     }
 }

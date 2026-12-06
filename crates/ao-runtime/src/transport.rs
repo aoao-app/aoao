@@ -12,7 +12,8 @@ use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
 use crate::wire::{
-    self, Frame, Hello, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    self, Credential, CredentialReply, Frame, Hello, PeerQuery, Pull, PullAck, Push, RoomHead,
+    RoomHeadReply, RoomPull, RoomPush,
 };
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
@@ -65,6 +66,14 @@ pub trait Wire: Send + Sync {
         cert: &DeviceCert,
         head: &RoomHead,
     ) -> io::Result<RoomHeadReply>;
+
+    /// Submit an attachment or migration pointer (§10.6).
+    fn credential(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        cred: &Credential,
+    ) -> io::Result<CredentialReply>;
 
     /// Ask an access point whether it is a peer of `ap_id` (§10.7).
     fn peer_query(&self, endpoint: &[u8], cert: &DeviceCert, query: &PeerQuery)
@@ -198,6 +207,23 @@ impl Wire for TcpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_room_head_reply(&reply)
     }
+
+    fn credential(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        cred: &Credential,
+    ) -> io::Result<CredentialReply> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = cred
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_credential_reply(&reply)
+    }
 }
 
 /// One hello frame over an already-established stream.
@@ -306,6 +332,18 @@ pub fn parse_room_head_reply(reply: &Frame) -> io::Result<RoomHeadReply> {
     }
     RoomHeadReply::from_frame(reply)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head reply"))
+}
+
+/// Credential submission reply (§10.6).
+pub fn parse_credential_reply(reply: &Frame) -> io::Result<CredentialReply> {
+    if reply.kind != wire::CREDENTIAL_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    CredentialReply::from_frame(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential reply"))
 }
 
 fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {

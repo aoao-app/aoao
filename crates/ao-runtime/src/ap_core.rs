@@ -20,9 +20,9 @@ use ao_storage::{AppendEvent, CleanupStats, Retention, Storage};
 
 use crate::room_store::RoomStore;
 use crate::wire::{
-    self, Challenge, ErrorReply, Frame, Hello, PeerEnvelope, PeerQuery, PeerReply, Proof, Pull,
-    PullAck, PullAckReply, PullReply, Push, PushAck, RoomHead, RoomHeadReply, RoomPull, RoomPush,
-    Ticket,
+    self, Challenge, Credential, CredentialReply, ErrorReply, Frame, Hello, PeerEnvelope,
+    PeerQuery, PeerReply, Proof, Pull, PullAck, PullAckReply, PullReply, Push, PushAck, RoomHead,
+    RoomHeadReply, RoomPull, RoomPush, Ticket,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -536,6 +536,39 @@ impl ApCore {
             .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
 
+    /// Credential submission (§10.6): an attachment ("this is my home AP") or
+    /// a migration pointer ("I moved"). The credential must be signed by the
+    /// identity on this connection — accepting someone else's would let a
+    /// third party attach a member without their key.
+    pub fn credential(&mut self, auth: &HelloAuth, cred: &Credential) -> Result<Vec<u8>, u8> {
+        let self_id = self.ap_id().ok_or(ErrorCode::NotAttached.as_u8())?;
+        let expires_at = match cred.kind {
+            0 => {
+                let att = Attachment::from_bytes(&cred.body)
+                    .map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+                if att.member != auth.identity {
+                    return Err(ErrorCode::BadSignature.as_u8());
+                }
+                self.attach(&att, &self_id).map_err(attachment_code)?;
+                att.expires_at
+            }
+            1 => {
+                let red =
+                    Redirect::from_bytes(&cred.body).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+                if red.member != auth.identity {
+                    return Err(ErrorCode::BadSignature.as_u8());
+                }
+                self.leave_redirect(&red).map_err(attachment_code)?;
+                red.expires_at
+            }
+            _ => return Err(ErrorCode::UnsupportedKind.as_u8()),
+        };
+        CredentialReply { expires_at }
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
     /// Room checkpoint (§11.3): how far this access point's copy of the room
     /// log has got, without returning any event. The client picks the largest
     /// source and drains cursors from it first.
@@ -633,6 +666,14 @@ impl ApCore {
             .as_ref()
             .and_then(|s| s.inbox_len(member).ok())
             .unwrap_or(0) as usize
+    }
+
+    /// Attachment expiry this access point holds for `member` (§10.6), if any.
+    /// Exposed for diagnostics and tests; there is no listing call on purpose.
+    pub fn attachment_expires(&self, member: &[u8; 32]) -> Option<u64> {
+        self.attachments
+            .lookup(member, self.now())
+            .map(|e| e.expires_at)
     }
 
     /// Handle a PUSH frame body and return the encoded reply frame.
@@ -796,6 +837,15 @@ pub fn spawn_cleanup(core: &Arc<std::sync::Mutex<ApCore>>) {
     });
 }
 
+/// Map a credential error onto the §13 codes.
+fn attachment_code(e: AttachmentError) -> u8 {
+    match e {
+        AttachmentError::BadCredential => ErrorCode::BadSignature.as_u8(),
+        AttachmentError::WrongAp => ErrorCode::RoleDenied.as_u8(),
+        AttachmentError::Internal(_) => ErrorCode::NotAttached.as_u8(),
+    }
+}
+
 pub fn error_frame(code: u8, redirect: Option<Vec<u8>>) -> Result<Vec<u8>, ao_core::cbor::Error> {
     ErrorReply {
         code: code as u64,
@@ -916,6 +966,13 @@ impl ApCore {
             },
             wire::ROOM_HEAD => match RoomHead::from_frame(&frame) {
                 Ok(h) => match self.room_head(auth, &h) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::CREDENTIAL => match Credential::from_frame(&frame) {
+                Ok(c) => match self.credential(auth, &c) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

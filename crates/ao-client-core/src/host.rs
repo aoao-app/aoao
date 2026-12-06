@@ -7,7 +7,10 @@
 use std::fmt;
 
 use ao_core::identity::DeviceCert;
-use ao_core::wire::{PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush};
+use ao_core::wire::{
+    Credential, CredentialReply, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush,
+};
 
 pub type Key32 = [u8; 32];
 
@@ -281,6 +284,13 @@ pub trait Transport: Send + Sync {
         cert: &DeviceCert,
         head: &RoomHead,
     ) -> TransportResult<RoomHeadReply>;
+    /// Submit an attachment or migration pointer to an access point (§10.6).
+    fn credential(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        cred: &Credential,
+    ) -> TransportResult<CredentialReply>;
 }
 
 /// Unix seconds. Tests use a settable clock; the core never calls `SystemTime`.

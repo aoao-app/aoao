@@ -528,6 +528,71 @@ impl RoomHeadReply {
     }
 }
 
+/// Hand an attachment or a migration pointer to an access point (§10.6).
+/// Both are credentials: private to the member–AP pair, never logged, never
+/// synced. `kind` 0 = attachment, 1 = redirect.
+pub const CREDENTIAL: u64 = 22;
+pub const CREDENTIAL_REPLY: u64 = 23;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    pub kind: u64,
+    /// Canonical bytes of the credential object.
+    pub body: Vec<u8>,
+}
+
+impl Credential {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            CREDENTIAL,
+            Value::int_map(vec![
+                (0, Value::Uint(self.kind)),
+                (1, Value::Bytes(self.body.clone())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            kind: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("credential kind"))?,
+            body: v
+                .get(1)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("credential body"))?
+                .to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialReply {
+    /// How long the access point will honour the credential.
+    pub expires_at: u64,
+}
+
+impl CredentialReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            CREDENTIAL_REPLY,
+            Value::int_map(vec![(0, Value::Uint(self.expires_at))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            expires_at: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("expires_at"))?,
+        })
+    }
+}
+
 /// Is this access point a peer of `ap_id`? Answered only to peers (§10.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerQuery {
