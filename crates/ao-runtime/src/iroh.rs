@@ -746,12 +746,7 @@ impl IrohWire {
 }
 
 impl Wire for IrohWire {
-    fn push(
-        &self,
-        endpoint: &[u8],
-        cert: &DeviceCert,
-        push: &Push,
-    ) -> io::Result<PushOutcome> {
+    fn push(&self, endpoint: &[u8], cert: &DeviceCert, push: &Push) -> io::Result<PushOutcome> {
         let request = push
             .to_frame()
             .and_then(|f| f.encode())

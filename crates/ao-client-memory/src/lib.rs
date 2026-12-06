@@ -118,8 +118,13 @@ impl Storage for MemStorage {
 
     fn recent_events(&self, limit: usize) -> Result<Vec<EventRow>, Error> {
         let s = self.lock();
-        let mut out: Vec<EventRow> = s.events.iter().filter(|e| e.room.is_none()).cloned().collect();
-        out.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        let mut out: Vec<EventRow> = s
+            .events
+            .iter()
+            .filter(|e| e.room.is_none())
+            .cloned()
+            .collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.received_at));
         out.truncate(limit);
         Ok(out)
     }

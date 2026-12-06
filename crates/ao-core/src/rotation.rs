@@ -371,11 +371,7 @@ impl RotationEvent {
                     (4, Value::Uint(*ready_at)),
                 ]),
             ),
-            RotationEvent::Ack {
-                by,
-                ready_ap,
-                root,
-            } => (
+            RotationEvent::Ack { by, ready_ap, root } => (
                 2,
                 Value::int_map(vec![
                     (0, Value::Bytes(by.to_vec())),
@@ -387,11 +383,7 @@ impl RotationEvent {
                 (3, Value::int_map(vec![(0, Value::Uint(*new_epoch))]))
             }
         };
-        Value::int_map(vec![
-            (0, Value::Uint(0)),
-            (1, Value::Uint(kind)),
-            (2, body),
-        ])
+        Value::int_map(vec![(0, Value::Uint(0)), (1, Value::Uint(kind)), (2, body)])
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {

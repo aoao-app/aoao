@@ -302,12 +302,7 @@ impl HttpWire {
 }
 
 impl Wire for HttpWire {
-    fn push(
-        &self,
-        endpoint: &[u8],
-        cert: &DeviceCert,
-        push: &Push,
-    ) -> io::Result<PushOutcome> {
+    fn push(&self, endpoint: &[u8], cert: &DeviceCert, push: &Push) -> io::Result<PushOutcome> {
         let frame = push
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "push"))?;
@@ -388,12 +383,7 @@ impl RoutingWire {
 }
 
 impl Wire for RoutingWire {
-    fn push(
-        &self,
-        endpoint: &[u8],
-        cert: &DeviceCert,
-        push: &Push,
-    ) -> io::Result<PushOutcome> {
+    fn push(&self, endpoint: &[u8], cert: &DeviceCert, push: &Push) -> io::Result<PushOutcome> {
         if Self::is_http(endpoint) {
             self.http.push(endpoint, cert, push)
         } else {

@@ -792,7 +792,11 @@ impl Client {
         let (outer_kind, outer_payload) = if self.has_group(&room_id) {
             let mut group = self.group_take(room_id)?;
             let sealed = group
-                .encrypt(&self.mls.provider, &self.mls.identity, &inner_envelope(kind, &payload))
+                .encrypt(
+                    &self.mls.provider,
+                    &self.mls.identity,
+                    &inner_envelope(kind, &payload),
+                )
                 .map_err(protocol);
             self.group_put(room_id, group)?;
             (KIND_SEALED, sealed?)
@@ -1317,7 +1321,9 @@ fn decode_mls_snapshot(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let arr = v.as_array().ok_or_else(|| protocol("mls snapshot"))?;
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
-        let pair = entry.as_array().ok_or_else(|| protocol("mls snapshot entry"))?;
+        let pair = entry
+            .as_array()
+            .ok_or_else(|| protocol("mls snapshot entry"))?;
         if pair.len() != 2 {
             return Err(protocol("mls snapshot entry"));
         }

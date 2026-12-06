@@ -25,10 +25,19 @@ fn schema_version_is_one() {
 #[test]
 fn events_are_append_only_and_ordered() {
     let s = SqliteClientStorage::open_memory().unwrap();
-    assert_eq!(s.put_event(&row(1, 0, 0xa0, None)).unwrap(), Append::Applied);
-    assert_eq!(s.put_event(&row(1, 1, 0xa1, None)).unwrap(), Append::Applied);
+    assert_eq!(
+        s.put_event(&row(1, 0, 0xa0, None)).unwrap(),
+        Append::Applied
+    );
+    assert_eq!(
+        s.put_event(&row(1, 1, 0xa1, None)).unwrap(),
+        Append::Applied
+    );
     // Same (writer, seq, scope) with same id: duplicate, not an error.
-    assert_eq!(s.put_event(&row(1, 1, 0xa1, None)).unwrap(), Append::Duplicate);
+    assert_eq!(
+        s.put_event(&row(1, 1, 0xa1, None)).unwrap(),
+        Append::Duplicate
+    );
     // Same slot, different id: fork.
     assert_eq!(s.put_event(&row(1, 1, 0xa2, None)).unwrap(), Append::Fork);
     assert_eq!(s.head(&[1; 32]).unwrap(), 2);
@@ -42,8 +51,14 @@ fn events_are_append_only_and_ordered() {
 fn a_hole_is_accepted_and_filled_later() {
     let s = SqliteClientStorage::open_memory().unwrap();
     // seq 1 arrives before seq 0: accept it (the hole is another channel's seq).
-    assert_eq!(s.put_event(&row(2, 1, 0xb1, None)).unwrap(), Append::Applied);
-    assert_eq!(s.put_event(&row(2, 0, 0xb0, None)).unwrap(), Append::Applied);
+    assert_eq!(
+        s.put_event(&row(2, 1, 0xb1, None)).unwrap(),
+        Append::Applied
+    );
+    assert_eq!(
+        s.put_event(&row(2, 0, 0xb0, None)).unwrap(),
+        Append::Applied
+    );
     // The same event again is a duplicate, not a second application.
     assert_eq!(
         s.put_event(&row(2, 1, 0xb1, None)).unwrap(),
@@ -70,10 +85,7 @@ fn rooms_are_scoped_separately() {
     assert_eq!(s.room_events(&room, 10).unwrap().len(), 1);
     assert_eq!(s.room_writers(&room).unwrap(), vec![([4; 32], 2)]);
     // Direct and room events share per-writer seq but not the dedupe slot.
-    assert_eq!(
-        s.put_event(&row(4, 1, 0xd2, None)).unwrap(),
-        Append::Fork
-    );
+    assert_eq!(s.put_event(&row(4, 1, 0xd2, None)).unwrap(), Append::Fork);
 }
 
 #[test]

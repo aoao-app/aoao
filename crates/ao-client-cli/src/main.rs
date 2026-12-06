@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use ao_client_core::{Client, SendState};
 use ao_core::identity;
-use ao_core::treaty::{ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER};
+use ao_core::treaty::{
+    ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
+};
 
 const DEFAULT_DB: &str = "ao-client.db";
 const DEFAULT_KEYS: &str = "keys";
@@ -67,11 +69,7 @@ fn parse_args() -> Result<Ctx, String> {
         i += 1;
     }
     args.clear();
-    Ok(Ctx {
-        db,
-        keys,
-        rest,
-    })
+    Ok(Ctx { db, keys, rest })
 }
 
 fn usage(cmd: &str) -> String {
@@ -102,7 +100,8 @@ fn cmd_card(client: &mut Client) -> Result<(), String> {
 
 /// Send this device's contact card to a peer (kind 20).
 fn cmd_card_send(client: &mut Client, args: &[String]) -> Result<(), String> {
-    let to = identity::parse_address(args.first().ok_or("card-send needs ADDRESS")?).map_err(err)?;
+    let to =
+        identity::parse_address(args.first().ok_or("card-send needs ADDRESS")?).map_err(err)?;
     let out = client.send_contact_card(to, client.now()).map_err(err)?;
     report_send(&out);
     Ok(())
@@ -174,7 +173,12 @@ fn cmd_contact(client: &mut Client, args: &[String]) -> Result<(), String> {
                     "{}  aps={}  name={}",
                     identity::address(&c.member),
                     c.card.home_ap_endpoints.len(),
-                    c.card.member.iter().map(|b| format!("{b:02x}")).take(2).collect::<String>()
+                    c.card
+                        .member
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .take(2)
+                        .collect::<String>()
                 );
             }
             Ok(())
@@ -196,13 +200,12 @@ fn cmd_send(client: &mut Client, args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let to = identity::parse_address(positional.first().ok_or("send needs ADDRESS")?).map_err(err)?;
+    let to =
+        identity::parse_address(positional.first().ok_or("send needs ADDRESS")?).map_err(err)?;
     let text = positional.get(1).ok_or("send needs TEXT")?;
     if !ap_override.is_empty() {
         // Temporary session override so `send` works before a contact exists.
-        client
-            .set_session(to, &ap_override)
-            .map_err(err)?;
+        client.set_session(to, &ap_override).map_err(err)?;
     }
     let out = client.send_text(to, text, client.now()).map_err(err)?;
     report_send(&out);
@@ -361,7 +364,12 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
             let room: [u8; 32] = room.try_into().map_err(|_| "room id must be 32 bytes")?;
             let text = args.get(2).ok_or("room send needs TEXT")?;
             let out = client
-                .room_send(room, ao_client_core::client::KIND_MESSAGE, text.as_bytes().to_vec(), client.now())
+                .room_send(
+                    room,
+                    ao_client_core::client::KIND_MESSAGE,
+                    text.as_bytes().to_vec(),
+                    client.now(),
+                )
                 .map_err(err)?;
             report_send(&out);
             Ok(())
@@ -497,7 +505,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("hex string has odd length".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);

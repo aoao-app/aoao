@@ -35,12 +35,7 @@ pub struct PushOutcome {
 
 pub trait Wire: Send + Sync {
     /// `(delivered, redirect)` exactly as the client counts it.
-    fn push(
-        &self,
-        endpoint: &[u8],
-        cert: &DeviceCert,
-        push: &Push,
-    ) -> io::Result<PushOutcome>;
+    fn push(&self, endpoint: &[u8], cert: &DeviceCert, push: &Push) -> io::Result<PushOutcome>;
 
     /// Events returned for the caller's cursors.
     fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>>;
@@ -90,12 +85,7 @@ impl Default for TcpWire {
 }
 
 impl Wire for TcpWire {
-    fn push(
-        &self,
-        endpoint: &[u8],
-        cert: &DeviceCert,
-        push: &Push,
-    ) -> io::Result<PushOutcome> {
+    fn push(&self, endpoint: &[u8], cert: &DeviceCert, push: &Push) -> io::Result<PushOutcome> {
         let mut stream = connect(endpoint, cert)?;
         let bytes = push
             .to_frame()

@@ -57,14 +57,24 @@ impl Provider {
     /// host can store this blob (SQLite BLOB) and restore it on open — the
     /// same shape a storage-backed provider would expose.
     pub fn snapshot(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let values = self.0.storage().values.read().unwrap_or_else(|e| e.into_inner());
+        let values = self
+            .0
+            .storage()
+            .values
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     /// Load a snapshot produced by [`Provider::snapshot`]. Existing entries
     /// are overwritten; the caller restores before doing any MLS work.
     pub fn restore(&self, entries: &[(Vec<u8>, Vec<u8>)]) {
-        let mut values = self.0.storage().values.write().unwrap_or_else(|e| e.into_inner());
+        let mut values = self
+            .0
+            .storage()
+            .values
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         for (k, v) in entries {
             values.insert(k.clone(), v.clone());
         }
@@ -195,12 +205,9 @@ impl Group {
     /// Re-open a group from provider storage (§8.3 group state persists in
     /// the provider, so a restored snapshot brings the group back).
     pub fn load(provider: &Provider, group_id: &[u8]) -> Result<Self> {
-        let inner = MlsGroup::load(
-            provider.inner().storage(),
-            &GroupId::from_slice(group_id),
-        )
-        .map_err(Error::new)?
-        .ok_or_else(|| Error::new("no such group"))?;
+        let inner = MlsGroup::load(provider.inner().storage(), &GroupId::from_slice(group_id))
+            .map_err(Error::new)?
+            .ok_or_else(|| Error::new("no such group"))?;
         Ok(Self { inner })
     }
 

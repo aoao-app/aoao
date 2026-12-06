@@ -316,7 +316,10 @@ impl Storage for SqliteClientStorage {
                 params![peer.as_slice()],
                 |r| {
                     let set: Vec<u8> = r.get(0)?;
-                    Ok((ao_client_core::host::decode_list(&set), r.get::<_, i64>(1)? as u64))
+                    Ok((
+                        ao_client_core::host::decode_list(&set),
+                        r.get::<_, i64>(1)? as u64,
+                    ))
                 },
             )
             .optional()
