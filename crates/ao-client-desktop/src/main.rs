@@ -26,13 +26,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ao_client_core::Client;
 use ao_client_native::worker::{Backoff, Maintenance, Worker};
 use serde::{Deserialize, Serialize};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 
 struct AppState {
     worker: Arc<Worker>,
@@ -1368,8 +1372,254 @@ fn core_event_json(event: &ao_client_core::CoreEvent) -> serde_json::Value {
     }
 }
 
+// ── shell integration ───────────────────────────────────────────────────────
+//
+// Everything below is the difference between "a web page in a frame" and "an
+// app": the window is created hidden and only shown once the frontend has
+// painted, WebView2's browser affordances are switched off at the host level,
+// the process is single-instance, the window remembers its place, and the
+// notification area carries an icon.
+
+/// Label of the one window (`tauri.conf.json` → `app.windows[0].label`).
+const MAIN_WINDOW: &str = "main";
+
+/// Set once the window has been shown by anyone — `ui_ready`, the fallback
+/// timer, the tray, a second launch. The fallback reads it so a slow boot does
+/// not get its window re-shown (and re-focused) under the user five seconds in.
+static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Show and focus the main window. Safe from any thread: Tauri marshals window
+/// calls onto the UI thread.
+fn reveal_main(app: &tauri::AppHandle) {
+    WINDOW_SHOWN.store(true, Ordering::SeqCst);
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        // A tray click on a minimised window must un-minimise; `show` alone
+        // leaves it in the taskbar.
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// `ui_ready`: the frontend's first frame is on screen.
+///
+/// The window exists from launch but is hidden (`visible: false`), so WebView2's
+/// white first paint never reaches the display — the user sees the dark window
+/// background from `backgroundColor`, then the app. This is the only way the UI
+/// asks to be shown; the 5 s fallback in `main` covers a frontend that never
+/// gets this far.
+#[tauri::command]
+fn ui_ready(app: tauri::AppHandle) {
+    reveal_main(&app);
+}
+
+/// Switch off the browser tells at the WebView2 host level.
+///
+/// A JS `contextmenu` handler only hides the menu *after* the page has loaded
+/// and leaves F5 / Ctrl+R / Ctrl+P / Ctrl+F / Ctrl+wheel zoom working; these are
+/// `ICoreWebView2Settings` flags, so the WebView2 host itself stops handling
+/// them and the page never sees the keystroke. The frontend implements whatever
+/// shortcuts it wants.
+#[cfg(windows)]
+fn harden_webview(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Settings3, ICoreWebView2Settings6,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|webview| {
+        // Called on the UI thread; WebView2 COM must be driven from there.
+        let controller = webview.controller();
+        unsafe {
+            // `Settings` hangs off the webview, not the controller.
+            let core = match controller.CoreWebView2() {
+                Ok(core) => core,
+                Err(e) => {
+                    eprintln!("webview2: ICoreWebView2Controller::CoreWebView2 failed: {e}");
+                    return;
+                }
+            };
+            let settings = match core.Settings() {
+                Ok(settings) => settings,
+                Err(e) => {
+                    eprintln!("webview2: ICoreWebView2::Settings failed: {e}");
+                    return;
+                }
+            };
+            let apply = |name: &str, result: windows_core::Result<()>| {
+                if let Err(e) = result {
+                    eprintln!("webview2: {name} failed: {e}");
+                }
+            };
+
+            // Right click: no "back / reload / save image as / inspect" menu.
+            apply(
+                "AreDefaultContextMenusEnabled",
+                settings.SetAreDefaultContextMenusEnabled(false),
+            );
+            // Ctrl+wheel / pinch zoom: this is a desktop layout, it must not
+            // scale like a page.
+            apply(
+                "IsZoomControlEnabled",
+                settings.SetIsZoomControlEnabled(false),
+            );
+            // No link target / loading URL in the bottom-left corner.
+            apply("IsStatusBarEnabled", settings.SetIsStatusBarEnabled(false));
+            // F5, Ctrl+R, Ctrl+P, Ctrl+F, Ctrl+Shift+I… are browser keys. This
+            // lives on Settings3 (every runtime since WebView2 1.0.864); if a
+            // machine has an older runtime the cast fails and only this switch
+            // is skipped instead of the whole block.
+            if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                apply(
+                    "AreBrowserAcceleratorKeysEnabled",
+                    s3.SetAreBrowserAcceleratorKeysEnabled(false),
+                );
+            }
+            // Touchpad two-finger "back" is the last browser gesture left
+            // (Settings6; skipped on a runtime older than 1.0.1518).
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                apply(
+                    "IsSwipeNavigationEnabled",
+                    s6.SetIsSwipeNavigationEnabled(false),
+                );
+            }
+            // DevTools: off in release, on in debug — a dev build without an
+            // inspector is worse than a browser.
+            apply(
+                "AreDevToolsEnabled",
+                settings.SetAreDevToolsEnabled(cfg!(debug_assertions)),
+            );
+        }
+    });
+}
+
+/// Non-Windows builds (the Linux `cargo check` type gate) have no WebView2; the
+/// call site stays identical.
+#[cfg(not(windows))]
+fn harden_webview(_window: &tauri::WebviewWindow) {}
+
+/// Notification-area icon: 「打开 aoao」 and 「退出」, nothing else.
+///
+/// Closing the window still closes the app — the tray is a shortcut back, not a
+/// place for the process to hide in.
+fn install_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "打开 aoao", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+
+    // The ICO is embedded: the tray stays correct when the exe is copied out of
+    // its bundle directory.
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))?;
+
+    TrayIconBuilder::with_id("aoao-tray")
+        .icon(icon)
+        .tooltip("aoao")
+        .menu(&menu)
+        // Windows would otherwise open the menu on a left click; here the left
+        // click means "show me the app" and the right click opens the menu.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => reveal_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                reveal_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+/// One OS toast for an inbound message — only when the window is not already in
+/// front of the user.
+///
+/// Privacy default: the title is the sender's verified nickname (「群聊消息」 for
+/// a room event, 「新消息」 for a sender that is not a known contact) and the body
+/// is one fixed line. No message text and no sender address: a lock-screen peek
+/// must not leak a conversation.
+fn notify_inbound(app: &tauri::AppHandle, worker: &Worker, event: &ao_client_core::CoreEvent) {
+    use ao_client_core::CoreEvent;
+
+    // `Received` is the only CoreEvent that means "a message arrived": `tick`
+    // emits it per accepted inbound event. `Delivered`/`OutboxRetry`/
+    // `OutboxFailed` are about mail we sent, `RoomFinalized` is a membership
+    // change.
+    let CoreEvent::Received { writer, room, .. } = event else {
+        return;
+    };
+
+    // A focused window means the user is already looking at the conversation.
+    let focused = app
+        .get_webview_window(MAIN_WINDOW)
+        .and_then(|window| window.is_focused().ok())
+        .unwrap_or(false);
+    if focused {
+        return;
+    }
+
+    // Rooms carry no name in the protocol view (`RoomSnapshot` has none), so a
+    // room event gets a neutral title. A direct event is named from the
+    // published snapshot, which costs no worker round-trip — the maintenance
+    // thread must never queue behind a network pull.
+    let title = if room.is_some() {
+        "群聊消息".to_string()
+    } else {
+        let writer_hex = hex(writer);
+        worker
+            .snapshot()
+            .contacts
+            .iter()
+            .find(|c| hex(&c.member) == writer_hex)
+            .map(|c| c.display_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "新消息".to_string())
+    };
+
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title(title)
+        .body("收到一条新消息，打开 aoao 查看")
+        .show()
+    {
+        // A refused toast (do-not-disturb, an old Windows build) must not break
+        // the maintenance loop.
+        eprintln!("notification: {e}");
+    }
+}
+
 fn main() {
     tauri::Builder::default()
+        // Single instance first, as the plugin requires: a second launch reaches
+        // the running process through this callback (which focuses the existing
+        // window) and then exits, instead of opening a second client over the
+        // same SQLite file.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            reveal_main(app);
+        }))
+        // Window size / position / maximised state, restored per label.
+        // Flags are explicit on purpose: `StateFlags::all()` also restores
+        // VISIBLE, which would put the window on screen before `ui_ready` and
+        // bring the white flash back.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .build(),
+        )
+        // Windows toasts. Desktop needs no permission prompt; the capability
+        // still carries `notification:default` for the web-facing commands.
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let dir = app
                 .path()
@@ -1385,6 +1635,30 @@ fn main() {
                 worker: worker.clone(),
             });
 
+            // The window was created hidden so WebView2's white first paint
+            // never reaches the screen; `ui_ready` (or the fallback below) is
+            // what puts it on screen.
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                harden_webview(&window);
+            }
+            // A missing tray (odd shell, locked-down desktop) must not stop the
+            // client from starting; the window is still the primary surface.
+            if let Err(e) = install_tray(app.handle()) {
+                eprintln!("tray: {e}");
+            }
+
+            // Fallback: a frontend that throws before it calls `ui_ready` would
+            // leave a hidden process that looks exactly like a hung one. Show
+            // the window after 5 s regardless. `WINDOW_SHOWN` keeps this from
+            // re-focusing a window the user already has.
+            let fallback = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                if !WINDOW_SHOWN.load(Ordering::SeqCst) {
+                    reveal_main(&fallback);
+                }
+            });
+
             // §4: the core owns no timers. This loop is the only network
             // cadence. It waits on the backoff delay, never overlaps a pass, and
             // the worker's serialisation means a queued write runs between
@@ -1397,6 +1671,11 @@ fn main() {
             std::thread::spawn(move || {
                 let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
                 let maintenance = Maintenance::new();
+                // The first completed pass is catch-up: it drains whatever
+                // arrived while the app was closed. Toasting that backlog is
+                // exactly the "12 notifications at launch" behaviour users mute
+                // apps for, so notifications only start after it.
+                let mut catch_up = true;
                 loop {
                     std::thread::sleep(backoff.current());
                     let pass = maintenance.run_once(&worker, |c| {
@@ -1410,6 +1689,9 @@ fn main() {
                         Ok(Some((events, pulled_ok))) => {
                             for event in &events {
                                 let _ = handle.emit("aoao://core-event", core_event_json(event));
+                                if !catch_up {
+                                    notify_inbound(&handle, &worker, event);
+                                }
                             }
                             backoff.settle(pulled_ok);
                         }
@@ -1422,6 +1704,7 @@ fn main() {
                             backoff.settle(false);
                         }
                     }
+                    catch_up = false;
                 }
             });
             Ok(())
@@ -1467,7 +1750,9 @@ fn main() {
             pending_joins,
             approve_join,
             reject_join,
-            snapshot
+            snapshot,
+            // Shell: the window is hidden until the frontend says it has painted.
+            ui_ready
         ])
         .run(tauri::generate_context!())
         .expect("tauri run");

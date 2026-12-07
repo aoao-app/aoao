@@ -2,5 +2,9 @@
   "identifier": "default",
   "description": "Main window: semantic client commands only",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "window-state:default",
+    "notification:default"
+  ]
 }

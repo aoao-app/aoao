@@ -12,13 +12,28 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# `tray-icon` + `image-ico` are what turn this from a web page in a frame into a
+# desktop app: a notification-area icon built from icons/icon.ico, and the ICO
+# decoder `tauri::image::Image` needs to read it.
+tauri = { version = "2", features = ["tray-icon", "image-ico"] }
+tauri-plugin-window-state = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ao-client-core = { path = "../ao-client-core" }
 ao-client-native = { path = "../ao-client-native" }
 ao-core = { path = "../ao-core" }
 
+# WebView2 COM surface, used to switch off the browser affordances (context
+# menu, F5/Ctrl+R, Ctrl+wheel zoom, status bar, DevTools). These are the exact
+# crates `tauri`/`wry` already resolve to on Windows (webview2-com 0.39,
+# windows-core 0.62), so this adds no new compile unit to the tree — it only
+# makes the types nameable from this crate.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [features]
-# Tauri's default feature set pulls a tray icon and updater we do not ship yet.
+# Tauri's default feature set pulls an updater we do not ship yet.
 default = []
