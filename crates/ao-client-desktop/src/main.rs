@@ -3,23 +3,51 @@
 //! IPC surface is deliberately semantic: the WebView can ask to send a message,
 //! pull, list rooms or pair a contact — never to sign, decrypt or export a key.
 //! Keys, SQLite and QUIC live in this Rust process.
+//!
+//! ## Execution model
+//!
+//! `Client` is synchronous and performs network I/O inside `pull`/`send`. The
+//! shell therefore never calls it from a UI path:
+//!
+//! * **one worker thread owns the client** (`ao_client_native::Worker`); every
+//!   command that mutates state or touches the network is a job on that
+//!   thread's channel, and a Tauri command awaits it from the blocking pool;
+//! * **reads are served from a published `RwLock<Snapshot>`** — identity,
+//!   contacts, rooms, outbox length and home access points. A 5-second UI poll
+//!   never waits for a pull, because it never touches the client;
+//! * **one background maintenance loop** runs `tick` + `pull` with an
+//!   in-flight guard and exponential backoff (2 s → 30 s, reset on success), so
+//!   a black-holed connection slows retries instead of piling up.
+//!
+//! The IPC field names did not change: the window still sees
+//! `identity_status`/`set_profile`/`list_contacts`/`pending_joins`/
+//! `approve_join`/`reject_join` with the same shapes.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
+use std::time::Duration;
 
 use ao_client_core::Client;
-use serde::Serialize;
-use tauri::{Manager, State};
+use ao_client_native::worker::{Backoff, Maintenance, Worker};
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager, State};
 
-struct AppState(Mutex<Client>);
+struct AppState {
+    worker: Arc<Worker>,
+}
 
-fn lock<'a>(state: &'a State<'a, AppState>) -> Result<MutexGuard<'a, Client>, String> {
-    state
-        .0
-        .lock()
-        .map_err(|_| "client lock poisoned".to_string())
+/// One command on the owner thread. Callers are Tauri commands running on the
+/// blocking pool, so waiting here never blocks the async runtime or the WebView.
+async fn submit<T, F>(worker: Arc<Worker>, job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Client) -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || worker.submit(job))
+        .await
+        .map_err(|e| format!("worker join: {e}"))?
 }
 
 #[derive(Serialize)]
@@ -28,11 +56,14 @@ struct Identity {
     member: String,
     device: String,
     display_name: String,
+    avatar: Option<AvatarView>,
 }
 
 #[derive(Serialize)]
 struct ContactView {
     address: String,
+    display_name: String,
+    avatar: Option<AvatarView>,
     endpoints: usize,
 }
 
@@ -97,6 +128,8 @@ struct SessionView {
 #[derive(Serialize)]
 struct MemberView {
     address: String,
+    display_name: String,
+    avatar: Option<AvatarView>,
     role: &'static str,
     is_owner: bool,
     is_me: bool,
@@ -120,6 +153,8 @@ struct TreatyView {
 #[derive(Serialize)]
 struct DeviceView {
     member: String,
+    display_name: String,
+    avatar: Option<AvatarView>,
     device: String,
     /// Endpoint hint the device announced, hex; `None` when it announced none.
     hint: Option<String>,
@@ -157,6 +192,71 @@ struct ContactDetail {
     endpoints: Vec<String>,
     has_key_package: bool,
     updated_at: u64,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct AvatarView {
+    object_hash_hex: String,
+    mime: String,
+    size: u64,
+}
+
+/// The avatar a caller may set: the media object is uploaded elsewhere and the
+/// profile only carries its reference (§3.5).
+#[derive(Deserialize)]
+struct AvatarInput {
+    object_hash_hex: String,
+    mime: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct PendingJoinView {
+    request_id: String,
+    room_id: String,
+    requester: String,
+    display_name: String,
+    avatar: Option<AvatarView>,
+    created_at: u64,
+    inviter: Option<String>,
+    /// `pending` | `approved` | `rejected` (string, like every other UI state).
+    state: &'static str,
+}
+
+#[derive(Serialize)]
+struct JoinDecisionView {
+    accepted: usize,
+    attempted: usize,
+    rejected: Vec<u64>,
+    /// `approved` for approve_join, `rejected` for reject_join.
+    state: &'static str,
+}
+
+fn avatar_view(avatar: Option<&ao_core::profile::Avatar>) -> Option<AvatarView> {
+    avatar.map(|a| AvatarView {
+        object_hash_hex: hex(&a.object_hash),
+        mime: a.mime.clone(),
+        size: a.size,
+    })
+}
+
+fn avatar_from(input: Option<AvatarInput>) -> Result<Option<ao_core::profile::Avatar>, String> {
+    match input {
+        None => Ok(None),
+        Some(a) => Ok(Some(ao_core::profile::Avatar {
+            object_hash: key32(&a.object_hash_hex)?,
+            mime: a.mime,
+            size: a.size,
+        })),
+    }
+}
+
+fn join_state_name(state: u64) -> &'static str {
+    match state {
+        ao_core::wire::JOIN_APPROVED => "approved",
+        ao_core::wire::JOIN_REJECTED => "rejected",
+        _ => "pending",
+    }
 }
 
 fn send_view(out: &ao_client_core::SendOutcome) -> SendView {
@@ -206,281 +306,340 @@ fn key32(hex_str: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "expected 32 bytes".to_string())
 }
 
-#[tauri::command]
-fn identity_status(state: State<'_, AppState>) -> Result<Identity, String> {
-    let c = lock(&state)?;
-    Ok(Identity {
-        address: c.address(),
-        member: hex(&c.member()),
-        device: hex(&c.device_id()),
-        display_name: c.display_name().to_owned(),
-    })
-}
-
-#[tauri::command]
-fn set_display_name(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    lock(&state)?.set_display_name(&name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn my_card(state: State<'_, AppState>) -> Result<String, String> {
-    let mut c = lock(&state)?;
-    let now = c.now();
-    let card = c.my_contact_card(now).map_err(|e| e.to_string())?;
-    Ok(hex(&card.to_bytes().map_err(|e| e.to_string())?))
-}
-
-#[tauri::command]
-fn add_contact(state: State<'_, AppState>, card_hex: String) -> Result<String, String> {
-    let mut c = lock(&state)?;
-    let raw = unhex(&card_hex)?;
-    let card = ao_core::session::ContactCard::from_bytes(&raw).map_err(|e| e.to_string())?;
-    let now = c.now();
-    c.add_contact(&card, now).map_err(|e| e.to_string())?;
-    Ok(ao_core::identity::address(&card.member))
-}
-
-#[tauri::command]
-fn set_home_aps(state: State<'_, AppState>, hints: Vec<String>) -> Result<usize, String> {
-    let mut c = lock(&state)?;
-    let mut aps = Vec::new();
-    for hint in hints {
-        aps.push(unhex(&hint)?);
-    }
-    c.set_home_aps(&aps).map_err(|e| e.to_string())?;
-    Ok(aps.len())
-}
-
-#[tauri::command]
-fn list_contacts(state: State<'_, AppState>) -> Result<Vec<ContactView>, String> {
-    let c = lock(&state)?;
-    c.contacts()
-        .map(|list| {
-            list.into_iter()
-                .map(|item| ContactView {
-                    address: ao_core::identity::address(&item.member),
-                    endpoints: item.card.home_ap_endpoints.len(),
-                })
-                .collect()
-        })
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn send_message(
-    state: State<'_, AppState>,
-    to: String,
-    text: String,
-) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
-    let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
-    let now = c.now();
-    let out = c.send_text(member, &text, now).map_err(|e| e.to_string())?;
-    Ok(send_view(&out))
-}
-
-#[tauri::command]
-fn send_card(state: State<'_, AppState>, to: String) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
-    let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
-    let now = c.now();
-    let out = c.send_contact_card(member, now).map_err(|e| e.to_string())?;
-    Ok(send_view(&out))
-}
-
-#[tauri::command]
-fn add_member(
-    state: State<'_, AppState>,
-    room_id: String,
-    address: String,
-) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
-    let room = key32(&room_id)?;
-    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
-    let now = c.now();
-    let out = c.add_member(room, member, now).map_err(|e| e.to_string())?;
-    Ok(send_view(&out))
-}
-
-#[tauri::command]
-fn remove_member(
-    state: State<'_, AppState>,
-    room_id: String,
-    address: String,
-) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
-    let room = key32(&room_id)?;
-    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
-    let now = c.now();
-    let out = c
-        .remove_member(room, member, now)
-        .map_err(|e| e.to_string())?;
-    Ok(send_view(&out))
-}
-
-#[tauri::command]
-fn accept_invite(state: State<'_, AppState>, link: String) -> Result<InviteView, String> {
-    let mut c = lock(&state)?;
-    let now = c.now();
-    let out = c.accept_invite(&link, now).map_err(|e| e.to_string())?;
-    Ok(InviteView {
-        room_id: hex(&out.room_id),
-        entry_aps: out.entry_aps.iter().map(|h| hex(h)).collect(),
-        inviter: out.inviter.map(|m| ao_core::identity::address(&m)),
-        card_sent: out.card_sent,
-        expires_at: out.expires_at,
-    })
-}
-
-#[tauri::command]
-fn attach_home_ap(state: State<'_, AppState>, hint: String) -> Result<u64, String> {
-    let mut c = lock(&state)?;
-    let raw = unhex(&hint)?;
-    let now = c.now();
-    c.attach_home_ap(&raw, now).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn rotate_home_ap(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
-    let mut c = lock(&state)?;
-    let raw = unhex(&hint)?;
-    let now = c.now();
-    let out = c.rotate_home_ap(&raw, now).map_err(|e| e.to_string())?;
-    Ok(rotation_view(&out))
-}
-
-#[tauri::command]
-fn finish_rotation(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
-    let mut c = lock(&state)?;
-    let raw = unhex(&hint)?;
-    let now = c.now();
-    let out = c.finish_rotation(&raw, now).map_err(|e| e.to_string())?;
-    Ok(rotation_view(&out))
-}
-
-#[tauri::command]
-fn propose_session(
-    state: State<'_, AppState>,
-    peer: String,
-    neutral: Option<String>,
-) -> Result<SessionView, String> {
-    let mut c = lock(&state)?;
-    let member = ao_core::identity::parse_address(&peer).map_err(|e| e.to_string())?;
-    let neutral = match neutral {
-        Some(h) => Some(unhex(&h)?),
-        None => None,
-    };
-    let now = c.now();
-    let out = c
-        .propose_session(member, neutral.as_deref(), now)
-        .map_err(|e| e.to_string())?;
-    Ok(SessionView {
-        session_id: hex(&out.session_id),
-        ap_set: out.ap_set.iter().map(|h| hex(h)).collect(),
-        state: match out.state {
-            ao_client_core::SessionState::Proposed => "proposed",
-            ao_client_core::SessionState::Agreed => "agreed",
-            ao_client_core::SessionState::Rejected(_) => "rejected",
-        },
-    })
-}
-
-#[tauri::command]
-fn session_state(
-    state: State<'_, AppState>,
-    peer: String,
-) -> Result<Option<Vec<String>>, String> {
-    let c = lock(&state)?;
-    let member = ao_core::identity::parse_address(&peer).map_err(|e| e.to_string())?;
-    c.session_ap_set(member)
-        .map(|set| set.map(|aps| aps.iter().map(|h| hex(h)).collect()))
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn pull_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let mut c = lock(&state)?;
-    let member = c.member();
-    let now = c.now();
-    let out = c.pull(member, now).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "applied": out.applied,
-        "sources": out.sources,
-        "acked": out.acked,
-    }))
-}
-
-#[tauri::command]
-fn tick_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let mut c = lock(&state)?;
-    let now = c.now();
-    let events = c.tick(now).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "events": events.len(),
-        "queued": c.outbox_len().map_err(|e| e.to_string())?,
-    }))
-}
-
-#[tauri::command]
-fn recent_messages(state: State<'_, AppState>, limit: usize) -> Result<Vec<MessageView>, String> {
-    let c = lock(&state)?;
-    let rows = c.recent(limit.min(200)).map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
-        .filter_map(|row| {
-            let decoded = ao_core::event::decode(&row.raw).ok()?;
-            Some(MessageView {
-                writer: ao_core::identity::address(&row.writer),
-                seq: row.seq,
-                kind: row.kind,
-                text: String::from_utf8_lossy(&decoded.event.payload).into_owned(),
-                room: row.room.map(|r| hex(&r)),
-                received_at: row.received_at,
-                event_id: hex(&decoded.id),
-                confirmed: 0,
-            })
-        })
-        .collect())
-}
-
-#[tauri::command]
-fn list_rooms(state: State<'_, AppState>) -> Result<Vec<RoomView>, String> {
-    let c = lock(&state)?;
-    let me = c.member();
-    c.rooms()
-        .map(|rows| {
-            rows.into_iter()
-                .map(|r| {
-                    let treaty = ao_core::treaty::Treaty::from_bytes(&r.treaty_raw).ok();
-                    RoomView {
-                        room_id: hex(&r.room_id),
-                        epoch: r.epoch,
-                        archived: r.archived.is_some(),
-                        owner: treaty
-                            .as_ref()
-                            .map(|t| ao_core::identity::address(&t.owner))
-                            .unwrap_or_default(),
-                        owner_is_me: treaty.as_ref().is_some_and(|t| t.owner == me),
-                        members: treaty.as_ref().map(|t| t.members.len()).unwrap_or(0),
-                    }
-                })
-                .collect()
-        })
-        .map_err(|e| e.to_string())
-}
-
 fn ap_id_of(hint: &[u8]) -> [u8; 32] {
     ao_core::hint::EndpointHint::from_bytes(hint)
         .map(|h| h.id)
         .unwrap_or([0; 32])
 }
 
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+async fn identity_status(state: State<'_, AppState>) -> Result<Identity, String> {
+    let snap = state.worker.snapshot();
+    Ok(Identity {
+        address: snap.identity.address,
+        member: hex(&snap.identity.member),
+        device: hex(&snap.identity.device),
+        display_name: snap.identity.display_name,
+        avatar: snap.identity.avatar.map(|a| AvatarView {
+            object_hash_hex: hex(&a.object_hash),
+            mime: a.mime,
+            size: a.size,
+        }),
+    })
+}
+
+#[tauri::command]
+async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    submit(state.worker.clone(), move |c| {
+        c.set_display_name(&name).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Replace the profile (name + optional avatar reference) and re-send the card
+/// to every contact, so peers see the change without asking (§3.5).
+#[tauri::command]
+async fn set_profile(
+    state: State<'_, AppState>,
+    display_name: String,
+    avatar: Option<AvatarInput>,
+) -> Result<(), String> {
+    let avatar = avatar_from(avatar)?;
+    submit(state.worker.clone(), move |c| {
+        c.set_profile(&display_name, avatar)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn my_card(state: State<'_, AppState>) -> Result<String, String> {
+    submit(state.worker.clone(), |c| {
+        let now = c.now();
+        let card = c.my_contact_card(now).map_err(|e| e.to_string())?;
+        Ok(hex(&card.to_bytes().map_err(|e| e.to_string())?))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn add_contact(state: State<'_, AppState>, card_hex: String) -> Result<String, String> {
+    let raw = unhex(&card_hex)?;
+    submit(state.worker.clone(), move |c| {
+        let card = ao_core::session::ContactCard::from_bytes(&raw).map_err(|e| e.to_string())?;
+        let now = c.now();
+        c.add_contact(&card, now).map_err(|e| e.to_string())?;
+        Ok(ao_core::identity::address(&card.member))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_home_aps(state: State<'_, AppState>, hints: Vec<String>) -> Result<usize, String> {
+    let mut aps = Vec::new();
+    for hint in hints {
+        aps.push(unhex(&hint)?);
+    }
+    let count = aps.len();
+    submit(state.worker.clone(), move |c| {
+        c.set_home_aps(&aps).map_err(|e| e.to_string())
+    })
+    .await?;
+    Ok(count)
+}
+
+#[tauri::command]
+async fn list_contacts(state: State<'_, AppState>) -> Result<Vec<ContactView>, String> {
+    let snap = state.worker.snapshot();
+    Ok(snap
+        .contacts
+        .into_iter()
+        .map(|item| ContactView {
+            address: ao_core::identity::address(&item.member),
+            display_name: item.display_name,
+            avatar: item.avatar.map(|a| AvatarView {
+                object_hash_hex: hex(&a.object_hash),
+                mime: a.mime,
+                size: a.size,
+            }),
+            endpoints: item.endpoints,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn send_message(
+    state: State<'_, AppState>,
+    to: String,
+    text: String,
+) -> Result<SendView, String> {
+    let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.send_text(member, &text, now).map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn send_card(state: State<'_, AppState>, to: String) -> Result<SendView, String> {
+    let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .send_contact_card(member, now)
+            .map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn add_member(
+    state: State<'_, AppState>,
+    room_id: String,
+    address: String,
+) -> Result<SendView, String> {
+    let room = key32(&room_id)?;
+    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.add_member(room, member, now).map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_member(
+    state: State<'_, AppState>,
+    room_id: String,
+    address: String,
+) -> Result<SendView, String> {
+    let room = key32(&room_id)?;
+    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .remove_member(room, member, now)
+            .map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn accept_invite(state: State<'_, AppState>, link: String) -> Result<InviteView, String> {
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.accept_invite(&link, now).map_err(|e| e.to_string())?;
+        Ok(InviteView {
+            room_id: hex(&out.room_id),
+            entry_aps: out.entry_aps.iter().map(|h| hex(h)).collect(),
+            inviter: out.inviter.map(|m| ao_core::identity::address(&m)),
+            card_sent: out.card_sent,
+            expires_at: out.expires_at,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn attach_home_ap(state: State<'_, AppState>, hint: String) -> Result<u64, String> {
+    let raw = unhex(&hint)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        c.attach_home_ap(&raw, now).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rotate_home_ap(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
+    let raw = unhex(&hint)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.rotate_home_ap(&raw, now).map_err(|e| e.to_string())?;
+        Ok(rotation_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn finish_rotation(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
+    let raw = unhex(&hint)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.finish_rotation(&raw, now).map_err(|e| e.to_string())?;
+        Ok(rotation_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn propose_session(
+    state: State<'_, AppState>,
+    peer: String,
+    neutral: Option<String>,
+) -> Result<SessionView, String> {
+    let member = ao_core::identity::parse_address(&peer).map_err(|e| e.to_string())?;
+    let neutral = match neutral {
+        Some(h) => Some(unhex(&h)?),
+        None => None,
+    };
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .propose_session(member, neutral.as_deref(), now)
+            .map_err(|e| e.to_string())?;
+        Ok(SessionView {
+            session_id: hex(&out.session_id),
+            ap_set: out.ap_set.iter().map(|h| hex(h)).collect(),
+            state: match out.state {
+                ao_client_core::SessionState::Proposed => "proposed",
+                ao_client_core::SessionState::Agreed => "agreed",
+                ao_client_core::SessionState::Rejected(_) => "rejected",
+            },
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn session_state(
+    state: State<'_, AppState>,
+    peer: String,
+) -> Result<Option<Vec<String>>, String> {
+    let member = ao_core::identity::parse_address(&peer).map_err(|e| e.to_string())?;
+    submit(state.worker.clone(), move |c| {
+        c.session_ap_set(member)
+            .map(|set| set.map(|aps| aps.iter().map(|h| hex(h)).collect()))
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pull_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    submit(state.worker.clone(), |c| {
+        let member = c.member();
+        let now = c.now();
+        let out = c.pull(member, now).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "applied": out.applied,
+            "sources": out.sources,
+            "acked": out.acked,
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn tick_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    submit(state.worker.clone(), |c| {
+        let now = c.now();
+        let events = c.tick(now).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "events": events.len(),
+            "queued": c.outbox_len().map_err(|e| e.to_string())?,
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn recent_messages(
+    state: State<'_, AppState>,
+    limit: usize,
+) -> Result<Vec<MessageView>, String> {
+    submit(state.worker.clone(), move |c| {
+        let rows = c.recent(limit.min(200)).map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
+            .filter_map(|row| {
+                let decoded = ao_core::event::decode(&row.raw).ok()?;
+                Some(MessageView {
+                    writer: ao_core::identity::address(&row.writer),
+                    seq: row.seq,
+                    kind: row.kind,
+                    text: String::from_utf8_lossy(&decoded.event.payload).into_owned(),
+                    room: row.room.map(|r| hex(&r)),
+                    received_at: row.received_at,
+                    event_id: hex(&decoded.id),
+                    confirmed: 0,
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_rooms(state: State<'_, AppState>) -> Result<Vec<RoomView>, String> {
+    let snap = state.worker.snapshot();
+    Ok(snap
+        .rooms
+        .into_iter()
+        .map(|r| RoomView {
+            room_id: hex(&r.room_id),
+            epoch: r.epoch,
+            archived: r.archived,
+            owner: ao_core::identity::address(&r.owner),
+            owner_is_me: r.owner_is_me,
+            members: r.members,
+        })
+        .collect())
+}
+
 /// Create a room owned by this device with `members` (addresses) as members.
 /// The room's access points are the client's current home APs, which the user
 /// sets once in the UI.
 #[tauri::command]
-fn create_room(
+async fn create_room(
     state: State<'_, AppState>,
     name: String,
     members: Vec<String>,
@@ -489,139 +648,157 @@ fn create_room(
         ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
     };
 
-    let mut c = lock(&state)?;
-    let now = c.now();
-    let me = c.member();
-    let mut list = vec![Member {
-        identity: me,
-        role: ROLE_OWNER,
-        joined_at: now,
-        invited_by: me,
-    }];
-    for addr in &members {
-        let addr = addr.trim();
-        if addr.is_empty() {
-            continue;
-        }
-        list.push(Member {
-            identity: ao_core::identity::parse_address(addr).map_err(|e| e.to_string())?,
-            role: ROLE_MEMBER,
+    let _ = name;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let me = c.member();
+        let mut list = vec![Member {
+            identity: me,
+            role: ROLE_OWNER,
             joined_at: now,
             invited_by: me,
-        });
-    }
-    let hints = c.home_aps().map_err(|e| e.to_string())?;
-    if hints.is_empty() {
-        return Err("先设置接入点".into());
-    }
-    let access_points = hints
-        .iter()
-        .map(|h| ApDecl {
-            ap_id: ap_id_of(h),
-            announcement_id: [0; 32],
+        }];
+        for addr in &members {
+            let addr = addr.trim();
+            if addr.is_empty() {
+                continue;
+            }
+            list.push(Member {
+                identity: ao_core::identity::parse_address(addr).map_err(|e| e.to_string())?,
+                role: ROLE_MEMBER,
+                joined_at: now,
+                invited_by: me,
+            });
+        }
+        let hints = c.home_aps().map_err(|e| e.to_string())?;
+        if hints.is_empty() {
+            return Err("先设置接入点".into());
+        }
+        let access_points = hints
+            .iter()
+            .map(|h| ApDecl {
+                ap_id: ap_id_of(h),
+                announcement_id: [0; 32],
+            })
+            .collect();
+        let treaty = Treaty {
+            version: 0,
+            room_id: [0; 32],
+            owner: me,
+            epoch: 0,
+            members: list,
+            access_points,
+            join_policy: JoinPolicy {
+                mode: JOIN_OPEN,
+                approvers: vec![],
+                link_ttl: 86_400,
+                max_pending: 100,
+                apply_ttl: 7 * 86_400,
+                on_close: 0,
+            },
+            orgs: vec![],
+            misc: Misc {
+                media_threshold_bytes: 65_536,
+                report_recipients: vec![],
+            },
+            sig: [0; 64],
+        };
+        let created = c
+            .create_room(treaty, &hints, now)
+            .map_err(|e| e.to_string())?;
+        Ok(RoomView {
+            room_id: hex(&created.room_id),
+            epoch: 0,
+            archived: false,
+            owner: c.address(),
+            owner_is_me: true,
+            members: 1,
         })
-        .collect();
-    let treaty = Treaty {
-        version: 0,
-        room_id: [0; 32],
-        owner: me,
-        epoch: 0,
-        members: list,
-        access_points,
-        join_policy: JoinPolicy {
-            mode: JOIN_OPEN,
-            approvers: vec![],
-            link_ttl: 86_400,
-            max_pending: 100,
-            apply_ttl: 7 * 86_400,
-            on_close: 0,
-        },
-        orgs: vec![],
-        misc: Misc {
-            media_threshold_bytes: 65_536,
-            report_recipients: vec![],
-        },
-        sig: [0; 64],
-    };
-    let created = c.create_room(treaty, &hints, now).map_err(|e| e.to_string())?;
-    let _ = name;
-    Ok(RoomView {
-        room_id: hex(&created.room_id),
-        epoch: 0,
-        archived: false,
-        owner: c.address(),
-        owner_is_me: true,
-        members: 1,
     })
+    .await
 }
 
 #[tauri::command]
-fn room_send(
+async fn room_send(
     state: State<'_, AppState>,
     room_id: String,
     text: String,
 ) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
     let room = key32(&room_id)?;
-    let now = c.now();
-    let out = c
-        .room_send(room, ao_client_core::client::KIND_MESSAGE, text.into_bytes(), now)
-        .map_err(|e| e.to_string())?;
-    Ok(SendView {
-        event: hex(&out.event_id),
-        state: match out.state {
-            ao_client_core::SendState::Delivered => "delivered",
-            ao_client_core::SendState::Queued => "queued",
-        },
-        accepted: out.accepted,
-        attempted: out.attempted,
-        rejected: out.rejected,
-        errors: out.errors,
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .room_send(
+                room,
+                ao_client_core::client::KIND_MESSAGE,
+                text.into_bytes(),
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(SendView {
+            event: hex(&out.event_id),
+            state: match out.state {
+                ao_client_core::SendState::Delivered => "delivered",
+                ao_client_core::SendState::Queued => "queued",
+            },
+            accepted: out.accepted,
+            attempted: out.attempted,
+            rejected: out.rejected,
+            errors: out.errors,
+        })
     })
+    .await
 }
 
 #[tauri::command]
-fn room_pull(state: State<'_, AppState>, room_id: String) -> Result<serde_json::Value, String> {
-    let mut c = lock(&state)?;
+async fn room_pull(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<serde_json::Value, String> {
     let room = key32(&room_id)?;
-    let now = c.now();
-    let out = c.room_pull(room, now).map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({
-        "applied": out.applied,
-        "sources": out.sources,
-    }))
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.room_pull(room, now).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "applied": out.applied,
+            "sources": out.sources,
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
-fn room_messages(
+async fn room_messages(
     state: State<'_, AppState>,
     room_id: String,
     limit: usize,
 ) -> Result<Vec<MessageView>, String> {
-    let mut c = lock(&state)?;
     let room = key32(&room_id)?;
-    // Sealed room events are opened here: the UI shows plaintext bodies.
-    let confirmed = confirmed_counts(&c, room);
-    let rows = c
-        .room_messages(room, limit.min(200))
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        // Only kinds the transcript can render: plain messages plus the three
-        // system rows a room log carries (treaty update, join approval, device
-        // declaration). Commits and finalize stamps stay out of the timeline.
-        .filter(|m| matches!(m.kind, 0 | 3 | 8 | 24))
-        .map(|m| MessageView {
-            writer: ao_core::identity::address(&m.writer),
-            seq: m.seq,
-            kind: m.kind,
-            text: String::from_utf8_lossy(&m.body).into_owned(),
-            room: Some(hex(&room)),
-            received_at: 0,
-            event_id: hex(&m.event_id),
-            confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
-        })
-        .collect())
+    submit(state.worker.clone(), move |c| {
+        // Sealed room events are opened here: the UI shows plaintext bodies.
+        let confirmed = confirmed_counts(c, room);
+        let rows = c
+            .room_messages(room, limit.min(200))
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            // Only kinds the transcript can render: plain messages plus the
+            // system rows a room log carries (treaty update, join approval,
+            // rejection, device declaration).
+            .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
+            .map(|m| MessageView {
+                writer: ao_core::identity::address(&m.writer),
+                seq: m.seq,
+                kind: m.kind,
+                text: String::from_utf8_lossy(&m.body).into_owned(),
+                room: Some(hex(&room)),
+                received_at: 0,
+                event_id: hex(&m.event_id),
+                confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
+            })
+            .collect())
+    })
+    .await
 }
 
 /// Distinct access points that stamped each event, from kind 11 finalize rows
@@ -642,7 +819,10 @@ fn confirmed_counts(c: &Client, room: [u8; 32]) -> HashMap<[u8; 32], usize> {
         else {
             continue;
         };
-        stamps.entry(stamp.event_id).or_default().insert(stamp.ap_id);
+        stamps
+            .entry(stamp.event_id)
+            .or_default()
+            .insert(stamp.ap_id);
         for id in stamp.stamped_events() {
             stamps.entry(id).or_default().insert(stamp.ap_id);
         }
@@ -654,40 +834,30 @@ fn confirmed_counts(c: &Client, room: [u8; 32]) -> HashMap<[u8; 32], usize> {
 }
 
 #[tauri::command]
-fn room_treaty(state: State<'_, AppState>, room_id: String) -> Result<TreatyView, String> {
-    let c = lock(&state)?;
+async fn room_treaty(state: State<'_, AppState>, room_id: String) -> Result<TreatyView, String> {
     let room = key32(&room_id)?;
-    let row = c
-        .rooms()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|r| r.room_id == room)
-        .ok_or_else(|| "no such room".to_string())?;
-    let treaty = ao_core::treaty::Treaty::from_bytes(&row.treaty_raw).map_err(|e| e.to_string())?;
-    let me = c.member();
-    Ok(TreatyView {
-        room_id: hex(&room),
-        owner: ao_core::identity::address(&treaty.owner),
-        owner_is_me: treaty.owner == me,
-        version: treaty.version,
-        epoch: row.epoch,
-        archived: row.archived.is_some(),
-        join_mode: if treaty.join_policy.mode == ao_core::treaty::JOIN_APPROVAL {
-            "approval"
-        } else {
-            "open"
-        },
-        approvers: treaty.join_policy.approvers.len(),
-        access_points: treaty
-            .access_points
-            .iter()
-            .map(|ap| hex(&ap.ap_id))
-            .collect(),
-        members: treaty
-            .members
-            .iter()
-            .map(|m| MemberView {
+    submit(state.worker.clone(), move |c| {
+        let row = c
+            .rooms()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.room_id == room)
+            .ok_or_else(|| "no such room".to_string())?;
+        let treaty =
+            ao_core::treaty::Treaty::from_bytes(&row.treaty_raw).map_err(|e| e.to_string())?;
+        let me = c.member();
+        let mut members = Vec::with_capacity(treaty.members.len());
+        for m in &treaty.members {
+            // Display data comes from this client's own profile or a stored
+            // contact card; the treaty itself carries no profiles (§3.5).
+            let profile = c.member_profile(m.identity).map_err(|e| e.to_string())?;
+            members.push(MemberView {
                 address: ao_core::identity::address(&m.identity),
+                display_name: profile
+                    .as_ref()
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_default(),
+                avatar: avatar_view(profile.as_ref().and_then(|p| p.avatar.as_ref())),
                 role: match m.role {
                     ao_core::treaty::ROLE_OWNER => "owner",
                     ao_core::treaty::ROLE_ADMIN => "admin",
@@ -697,154 +867,330 @@ fn room_treaty(state: State<'_, AppState>, room_id: String) -> Result<TreatyView
                 is_owner: m.role == ao_core::treaty::ROLE_OWNER,
                 is_me: m.identity == me,
                 joined_at: m.joined_at,
-            })
-            .collect(),
-    })
-}
-
-#[tauri::command]
-fn room_devices(state: State<'_, AppState>, room_id: String) -> Result<Vec<DeviceView>, String> {
-    let mut c = lock(&state)?;
-    let room = key32(&room_id)?;
-    let me = c.device_id();
-    c.room_devices(room)
-        .map(|rows| {
-            rows.into_iter()
-                .map(|d| DeviceView {
-                    member: ao_core::identity::address(&d.member),
-                    device: hex(&d.device),
-                    hint: d.hint.as_ref().map(|h| hex(h)),
-                    has_key_package: d.key_package.is_some(),
-                    is_current: d.device == me,
-                })
-                .collect()
+            });
+        }
+        Ok(TreatyView {
+            room_id: hex(&room),
+            owner: ao_core::identity::address(&treaty.owner),
+            owner_is_me: treaty.owner == me,
+            version: treaty.version,
+            epoch: row.epoch,
+            archived: row.archived.is_some(),
+            join_mode: if treaty.join_policy.mode == ao_core::treaty::JOIN_APPROVAL {
+                "approval"
+            } else {
+                "open"
+            },
+            approvers: treaty.join_policy.approvers.len(),
+            access_points: treaty
+                .access_points
+                .iter()
+                .map(|ap| hex(&ap.ap_id))
+                .collect(),
+            members,
         })
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-fn announce_device(state: State<'_, AppState>, room_id: String) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
+async fn room_devices(
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<Vec<DeviceView>, String> {
     let room = key32(&room_id)?;
-    let now = c.now();
-    let out = c.announce_device(room, now).map_err(|e| e.to_string())?;
-    Ok(send_view(&out))
+    submit(state.worker.clone(), move |c| {
+        let me = c.device_id();
+        let rows = c.room_devices(room).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(rows.len());
+        for d in rows {
+            let profile = c.member_profile(d.member).map_err(|e| e.to_string())?;
+            out.push(DeviceView {
+                member: ao_core::identity::address(&d.member),
+                display_name: profile
+                    .as_ref()
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_default(),
+                avatar: avatar_view(profile.as_ref().and_then(|p| p.avatar.as_ref())),
+                device: hex(&d.device),
+                hint: d.hint.as_ref().map(|h| hex(h)),
+                has_key_package: d.key_package.is_some(),
+                is_current: d.device == me,
+            });
+        }
+        Ok(out)
+    })
+    .await
 }
 
 #[tauri::command]
-fn add_device(
+async fn announce_device(state: State<'_, AppState>, room_id: String) -> Result<SendView, String> {
+    let room = key32(&room_id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.announce_device(room, now).map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn add_device(
     state: State<'_, AppState>,
     room_id: String,
     device: String,
 ) -> Result<SendView, String> {
-    let mut c = lock(&state)?;
     let room = key32(&room_id)?;
     let device = key32(&device)?;
-    let now = c.now();
-    let out = c
-        .add_device(room, device, now)
-        .map_err(|e| e.to_string())?;
-    Ok(send_view(&out))
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.add_device(room, device, now).map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
 }
 
 #[tauri::command]
-fn remove_identity(
+async fn remove_identity(
     state: State<'_, AppState>,
     room_id: String,
     address: String,
 ) -> Result<RemovalView, String> {
-    let mut c = lock(&state)?;
     let room = key32(&room_id)?;
     let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
-    let now = c.now();
-    let out = c
-        .remove_identity(room, member, now)
-        .map_err(|e| e.to_string())?;
-    Ok(RemovalView {
-        devices: out.devices.iter().map(|d| hex(d)).collect(),
-        leaves: out.leaves,
-        outcome: send_view(&out.outcome),
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .remove_identity(room, member, now)
+            .map_err(|e| e.to_string())?;
+        Ok(RemovalView {
+            devices: out.devices.iter().map(|d| hex(d)).collect(),
+            leaves: out.leaves,
+            outcome: send_view(&out.outcome),
+        })
     })
+    .await
 }
 
 #[tauri::command]
-fn invite_link(
+async fn invite_link(
     state: State<'_, AppState>,
     room_id: Option<String>,
     ttl: u64,
 ) -> Result<String, String> {
-    let mut c = lock(&state)?;
-    let hints = c.home_aps().map_err(|e| e.to_string())?;
-    if hints.is_empty() {
-        return Err("先设置接入点".into());
-    }
     let room = match room_id {
         Some(id) => Some(key32(&id)?),
         None => None,
     };
-    let kind = if room.is_some() { 2 } else { 1 };
-    let now = c.now();
-    let ttl = if ttl == 0 { 86_400 } else { ttl };
-    c.invite_link(kind, room, &hints, ttl, now)
-        .map_err(|e| e.to_string())
+    submit(state.worker.clone(), move |c| {
+        let hints = c.home_aps().map_err(|e| e.to_string())?;
+        if hints.is_empty() {
+            return Err("先设置接入点".into());
+        }
+        let kind = if room.is_some() { 2 } else { 1 };
+        let now = c.now();
+        let ttl = if ttl == 0 { 86_400 } else { ttl };
+        c.invite_link(kind, room, &hints, ttl, now)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-fn outbox_items(state: State<'_, AppState>) -> Result<Vec<OutboxView>, String> {
-    let c = lock(&state)?;
-    Ok(c
-        .outbox()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|row| OutboxView {
-            id: row.id,
-            event: ao_core::event::decode(&row.event_raw)
-                .map(|d| hex(&d.id))
-                .unwrap_or_default(),
-            room: row.room.map(|r| hex(&r)),
-            attempts: row.attempts,
-            next_try_at: row.next_try_at,
-            targets: row.targets.len(),
-        })
-        .collect())
+async fn outbox_items(state: State<'_, AppState>) -> Result<Vec<OutboxView>, String> {
+    submit(state.worker.clone(), |c| {
+        Ok(c.outbox()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|row| OutboxView {
+                id: row.id,
+                event: ao_core::event::decode(&row.event_raw)
+                    .map(|d| hex(&d.id))
+                    .unwrap_or_default(),
+                room: row.room.map(|r| hex(&r)),
+                attempts: row.attempts,
+                next_try_at: row.next_try_at,
+                targets: row.targets.len(),
+            })
+            .collect())
+    })
+    .await
 }
 
 #[tauri::command]
-fn home_ap_view(state: State<'_, AppState>) -> Result<Vec<ApView>, String> {
-    let c = lock(&state)?;
-    Ok(c
-        .home_aps()
-        .map_err(|e| e.to_string())?
+async fn home_ap_view(state: State<'_, AppState>) -> Result<Vec<ApView>, String> {
+    let snap = state.worker.snapshot();
+    Ok(snap
+        .home_aps
         .into_iter()
         .map(|hint| ApView {
-            ap_id: hex(&ap_id_of(&hint)),
-            hint: hex(&hint),
+            ap_id: hex(&hint.ap_id.unwrap_or([0; 32])),
+            hint: hex(&hint.hint),
         })
         .collect())
 }
 
 #[tauri::command]
-fn contact_detail(
+async fn contact_detail(
     state: State<'_, AppState>,
     address: String,
 ) -> Result<ContactDetail, String> {
-    let c = lock(&state)?;
     let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
-    let contact = c
-        .contact(&member)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未找到该联系人".to_string())?;
-    Ok(ContactDetail {
-        address,
-        endpoints: contact
-            .card
-            .home_ap_endpoints
-            .iter()
-            .map(|h| hex(h))
-            .collect(),
-        has_key_package: contact.card.key_package.is_some(),
-        updated_at: contact.updated_at,
+    submit(state.worker.clone(), move |c| {
+        let contact = c
+            .contact(&member)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "未找到该联系人".to_string())?;
+        Ok(ContactDetail {
+            address,
+            endpoints: contact
+                .card
+                .home_ap_endpoints
+                .iter()
+                .map(|h| hex(h))
+                .collect(),
+            has_key_package: contact.card.key_package.is_some(),
+            updated_at: contact.updated_at,
+        })
     })
+    .await
+}
+
+// ---------------------------------------------------------- join approvals
+
+/// Pending join presentations. With `roomId` empty the shell asks every room
+/// and merges; access points that cannot be reached contribute nothing, so an
+/// offline room never becomes an error row in the panel.
+#[tauri::command]
+async fn pending_joins(
+    state: State<'_, AppState>,
+    room_id: Option<String>,
+) -> Result<Vec<PendingJoinView>, String> {
+    let room = match room_id {
+        Some(id) if !id.trim().is_empty() => Some(key32(&id)?),
+        _ => None,
+    };
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let rows = match room {
+            Some(room) => c.pending_joins(room, now).map_err(|e| e.to_string())?,
+            None => c.pending_joins_all(now).map_err(|e| e.to_string())?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| PendingJoinView {
+                request_id: hex(&r.request_id),
+                room_id: hex(&r.room_id),
+                requester: ao_core::identity::address(&r.requester),
+                display_name: r.display_name,
+                avatar: avatar_view(r.avatar.as_ref()),
+                created_at: r.created_at,
+                inviter: r.inviter.map(|m| ao_core::identity::address(&m)),
+                state: join_state_name(r.state),
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn approve_join(
+    state: State<'_, AppState>,
+    room_id: String,
+    request_id: String,
+) -> Result<JoinDecisionView, String> {
+    join_decision(state, room_id, request_id, true).await
+}
+
+#[tauri::command]
+async fn reject_join(
+    state: State<'_, AppState>,
+    room_id: String,
+    request_id: String,
+) -> Result<JoinDecisionView, String> {
+    join_decision(state, room_id, request_id, false).await
+}
+
+async fn join_decision(
+    state: State<'_, AppState>,
+    room_id: String,
+    request_id: String,
+    approve: bool,
+) -> Result<JoinDecisionView, String> {
+    let room = key32(&room_id)?;
+    let request = key32(&request_id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = if approve {
+            c.approve_join(room, request, now)
+        } else {
+            c.reject_join(room, request, now)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(JoinDecisionView {
+            accepted: out.accepted,
+            attempted: out.attempted,
+            rejected: out.rejected,
+            state: join_state_name(out.state),
+        })
+    })
+    .await
+}
+
+// ------------------------------------------------------------------- misc
+
+/// One poll for a UI that wants everything at once: identity plus the lists the
+/// periodic refresh reads, assembled from a single snapshot read.
+#[tauri::command]
+async fn snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let snap = state.worker.snapshot();
+    let contacts: Vec<ContactView> = snap
+        .contacts
+        .into_iter()
+        .map(|item| ContactView {
+            address: ao_core::identity::address(&item.member),
+            display_name: item.display_name,
+            avatar: item.avatar.map(|a| AvatarView {
+                object_hash_hex: hex(&a.object_hash),
+                mime: a.mime,
+                size: a.size,
+            }),
+            endpoints: item.endpoints,
+        })
+        .collect();
+    let rooms: Vec<RoomView> = snap
+        .rooms
+        .into_iter()
+        .map(|r| RoomView {
+            room_id: hex(&r.room_id),
+            epoch: r.epoch,
+            archived: r.archived,
+            owner: ao_core::identity::address(&r.owner),
+            owner_is_me: r.owner_is_me,
+            members: r.members,
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "identity": {
+            "address": snap.identity.address,
+            "member": hex(&snap.identity.member),
+            "device": hex(&snap.identity.device),
+            "display_name": snap.identity.display_name,
+            "avatar": snap.identity.avatar.map(|a| AvatarView {
+                object_hash_hex: hex(&a.object_hash),
+                mime: a.mime,
+                size: a.size,
+            }),
+        },
+        "contacts": contacts,
+        "rooms": rooms,
+        "outbox_len": snap.outbox_len,
+    }))
+}
+
+#[tauri::command]
+async fn outbox_len(state: State<'_, AppState>) -> Result<u64, String> {
+    Ok(state.worker.snapshot().outbox_len)
 }
 
 #[tauri::command]
@@ -858,24 +1204,27 @@ fn app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
 /// Write the room's public, signed history to a JSON file under the app data
 /// directory. No key material is included: treaty and event bytes only.
 #[tauri::command]
-fn export_room(
+async fn export_room(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     room_id: String,
 ) -> Result<String, String> {
-    let c = lock(&state)?;
     let room = key32(&room_id)?;
-    let row = c
-        .rooms()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|r| r.room_id == room)
-        .ok_or_else(|| "no such room".to_string())?;
-    let events = c.room_events(room, 4096).map_err(|e| e.to_string())?;
+    let (treaty_raw, events, now) = submit(state.worker.clone(), move |c| {
+        let row = c
+            .rooms()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.room_id == room)
+            .ok_or_else(|| "no such room".to_string())?;
+        let events = c.room_events(room, 4096).map_err(|e| e.to_string())?;
+        Ok((row.treaty_raw, events, c.now()))
+    })
+    .await?;
     let body = serde_json::json!({
-        "exported_at": c.now(),
+        "exported_at": now,
         "room_id": hex(&room),
-        "treaty": hex(&row.treaty_raw),
+        "treaty": hex(&treaty_raw),
         "events": events
             .iter()
             .map(|e| serde_json::json!({
@@ -892,7 +1241,7 @@ fn export_room(
         .map_err(|e| e.to_string())?
         .join("exports");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}-{}.json", hex(&room)[..16].to_string(), c.now()));
+    let path = dir.join(format!("{}-{}.json", hex(&room)[..16].to_string(), now));
     std::fs::write(
         &path,
         serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
@@ -901,9 +1250,55 @@ fn export_room(
     Ok(path.display().to_string())
 }
 
-#[tauri::command]
-fn outbox_len(state: State<'_, AppState>) -> Result<u64, String> {
-    lock(&state)?.outbox_len().map_err(|e| e.to_string())
+/// One `CoreEvent` as the window sees it. The payload is deliberately plain
+/// JSON: the UI only needs the kind, the queued row id and the event id, not
+/// the protocol types.
+fn core_event_json(event: &ao_client_core::CoreEvent) -> serde_json::Value {
+    use ao_client_core::CoreEvent;
+    match event {
+        CoreEvent::Delivered { event_id, local_id } => serde_json::json!({
+            "type": "delivered",
+            "event_id": hex(event_id),
+            "local_id": local_id,
+        }),
+        CoreEvent::OutboxRetry {
+            local_id,
+            attempts,
+            next_try_at,
+        } => serde_json::json!({
+            "type": "outbox_retry",
+            "local_id": local_id,
+            "attempts": attempts,
+            "next_try_at": next_try_at,
+        }),
+        CoreEvent::OutboxFailed { local_id, attempts } => serde_json::json!({
+            "type": "outbox_failed",
+            "local_id": local_id,
+            "attempts": attempts,
+        }),
+        CoreEvent::Received {
+            writer,
+            seq,
+            kind,
+            room,
+        } => serde_json::json!({
+            "type": "received",
+            "writer": hex(writer),
+            "seq": seq,
+            "kind": kind,
+            "room": room.map(|r| hex(&r)),
+        }),
+        CoreEvent::RoomFinalized {
+            room_id,
+            event_id,
+            aps,
+        } => serde_json::json!({
+            "type": "room_finalized",
+            "room_id": hex(room_id),
+            "event_id": hex(event_id),
+            "aps": aps.iter().map(|a| hex(a)).collect::<Vec<_>>(),
+        }),
+    }
 }
 
 fn main() {
@@ -916,28 +1311,58 @@ fn main() {
             std::fs::create_dir_all(&dir)?;
             let client = ao_client_native::open_native(&dir.join("client.db"), &dir.join("keys"))
                 .map_err(|e| format!("open client: {e}"))?;
-            app.manage(AppState(Mutex::new(client)));
 
-            // Host-driven progress: the core owns no timers (§4). A 2-second
-            // timer retries the outbox and pulls new events; the UI's manual
-            // buttons stay for immediate action.
+            // One owner for the client; the window only ever sees the worker.
+            let worker = Arc::new(Worker::spawn(client));
+            app.manage(AppState {
+                worker: worker.clone(),
+            });
+
+            // §4: the core owns no timers. This loop is the only network
+            // cadence. It waits on the backoff delay, never overlaps a pass, and
+            // the worker's serialisation means a queued write runs between
+            // passes, not inside one.
+            //
+            // `tick`'s `CoreEvent`s are forwarded to the window: a queue that
+            // entered the slow phase (`outbox_failed`) or a message that finally
+            // went out (`delivered`) is something the UI must be able to show.
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let Some(state) = handle.try_state::<AppState>() else {
-                    break;
-                };
-                let Ok(mut c) = state.0.lock() else { continue };
-                let now = c.now();
-                let _ = c.tick(now);
-                let member = c.member();
-                let _ = c.pull(member, now);
+            std::thread::spawn(move || {
+                let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
+                let maintenance = Maintenance::new();
+                loop {
+                    std::thread::sleep(backoff.current());
+                    let pass = maintenance.run_once(&worker, |c| {
+                        let now = c.now();
+                        let member = c.member();
+                        let events = c.tick(now).map_err(|e| e.to_string())?;
+                        let pulled = c.pull(member, now);
+                        Ok((events, pulled.is_ok()))
+                    });
+                    match pass {
+                        Ok(Some((events, pulled_ok))) => {
+                            for event in &events {
+                                let _ = handle.emit("aoao://core-event", core_event_json(event));
+                            }
+                            backoff.settle(pulled_ok);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = handle.emit(
+                                "aoao://core-event",
+                                serde_json::json!({"type": "maintenance_error", "error": e}),
+                            );
+                            backoff.settle(false);
+                        }
+                    }
+                }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             identity_status,
             set_display_name,
+            set_profile,
             my_card,
             add_contact,
             set_home_aps,
@@ -971,7 +1396,11 @@ fn main() {
             contact_detail,
             app_data_dir,
             export_room,
-            outbox_len
+            outbox_len,
+            pending_joins,
+            approve_join,
+            reject_join,
+            snapshot
         ])
         .run(tauri::generate_context!())
         .expect("tauri run");
