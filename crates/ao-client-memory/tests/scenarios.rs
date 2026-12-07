@@ -1165,6 +1165,57 @@ fn pull_drops_a_direct_event_scoped_to_another_session() {
     assert!(b.recent(10).unwrap().is_empty());
 }
 
+/// A direct event names no recipient: its scope is the session id (§11.1), and
+/// the transcript must file it under the *other* member. Both directions have
+/// to invert — including the row this device wrote, whose writer is us and
+/// which a writer-keyed view therefore loses on reload.
+#[test]
+fn recent_rows_name_the_conversation_peer_from_the_event_scope() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 91);
+    let (mut b, _) = new_client(&rig, 92);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    a.send_text(b.member(), "from a", NOW).unwrap();
+    b.send_text(a.member(), "from b", NOW).unwrap();
+    assert_eq!(a.pull(b.member(), NOW).unwrap().applied, 1);
+
+    let rows = a.recent(50).unwrap();
+    assert_eq!(rows.len(), 2);
+    let (mut wrote, mut received) = (0, 0);
+    for row in &rows {
+        let decoded = ao_core::event::decode(&row.raw).unwrap();
+        assert_eq!(
+            decoded.event.scope,
+            ao_core::session::session_id(&a.member(), &b.member())
+        );
+        assert_eq!(
+            a.session_peer(decoded.event.scope).unwrap(),
+            Some(b.member()),
+            "the signed scope must invert to the peer of the conversation"
+        );
+        // `writer` is the signing device key; the conversation is keyed on the
+        // author identity the embedded certificate binds it to (§5.1 v1).
+        let author = decoded.event.author_identity().unwrap();
+        assert_ne!(author, row.writer, "device key is not the identity key");
+        if author == a.member() {
+            wrote += 1;
+        } else {
+            assert_eq!(author, b.member());
+            received += 1;
+        }
+    }
+    assert_eq!((wrote, received), (1, 1));
+
+    // A scope with no session behind it answers None, never an error, so the
+    // view can fall back to the writer instead of failing the whole query.
+    let stranger = ao_core::session::session_id(&a.member(), &[0x5a; 32]);
+    assert_eq!(a.session_peer(stranger).unwrap(), None);
+    assert_eq!(a.session_peer([0; 32]).unwrap(), None);
+}
+
 // ------------------------------------------------------------ pending joins
 
 fn pending_row(request: u8, requester: &SigningKey, created_at: u64, state: u64) -> PendingJoinRow {

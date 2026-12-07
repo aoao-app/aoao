@@ -191,7 +191,12 @@ pub struct RoomCreated {
 /// inner kind and body.
 #[derive(Clone, Debug)]
 pub struct RoomMessage {
+    /// Signing device of the event. Kept for diagnostics; the transcript names
+    /// the author, not the device.
     pub writer: host::Key32,
+    /// Identity that authored the event, taken from the embedded certificate
+    /// (§4.3). All-zero when the event failed verification.
+    pub author: host::Key32,
     pub seq: u64,
     pub event_id: host::Key32,
     pub kind: u64,
@@ -2317,6 +2322,30 @@ impl Client {
         Ok(self.storage.session(&peer)?.map(|(aps, _)| aps))
     }
 
+    /// Which contact the signed scope of a direct event belongs to, if any.
+    ///
+    /// A direct event carries no recipient: its scope is the session id
+    /// (§11.1), and the session id is a pure function of the two members. So
+    /// inverting it needs no extra storage — walking the contact list answers
+    /// "whose conversation is this" for both directions, including the events
+    /// this device sent, whose writer is us and which a writer-based view
+    /// therefore cannot attribute.
+    ///
+    /// `Ok(None)` for a scope this device has no contact for: a room log's id,
+    /// a contact removed since, or rows written before the contact was added.
+    /// Callers fall back to the writer, they never fail the query.
+    pub fn session_peer(&self, scope: host::Key32) -> Result<Option<host::Key32>> {
+        if scope == [0u8; 32] {
+            return Ok(None);
+        }
+        for row in self.storage.contacts()? {
+            if ao_core::session::session_id(&self.member, &row.member) == scope {
+                return Ok(Some(row.member));
+            }
+        }
+        Ok(None)
+    }
+
     /// At least one pair of the three endpoints must answer yes to a peer
     /// query (§11.1). Every pair is checked before deciding — regular
     /// nomination, not "first success wins" (RFC 8445 §8.1.1).
@@ -2595,6 +2624,11 @@ struct RoomLogEntry {
 fn room_message(entry: &RoomLogEntry) -> RoomMessage {
     RoomMessage {
         writer: entry.row.writer,
+        author: entry
+            .decoded
+            .as_ref()
+            .map(|d| d.author)
+            .unwrap_or([0u8; 32]),
         seq: entry.row.seq,
         event_id: entry.row.id,
         kind: entry

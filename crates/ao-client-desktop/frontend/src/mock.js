@@ -149,16 +149,29 @@ const direct = empty
         kind: 0,
         text: "名片已经发你了，记得存一下。",
         room: null,
+        peer: ALICE,
         received_at: now() - 1800,
         event_id: hex(51),
         confirmed: 0,
       },
       {
-        writer: BOB,
+        writer: ME,
         seq: 3,
+        kind: 0,
+        text: "存好了，改天一起吃饭。",
+        room: null,
+        peer: ALICE,
+        received_at: now() - 2100,
+        event_id: hex(53),
+        confirmed: 0,
+      },
+      {
+        writer: BOB,
+        seq: 4,
         kind: 0,
         text: "下次一起吃饭。",
         room: null,
+        peer: BOB,
         received_at: now() - 2400,
         event_id: hex(52),
         confirmed: 0,
@@ -317,7 +330,9 @@ export function installMock() {
               recent: recentRows(),
             };
           case "set_profile":
-            identity.display_name = String(args.display_name ?? identity.display_name);
+            // The shell's parameter is `display_name`, which tauri maps to the
+            // key `displayName` (default argument_case: camelCase).
+            identity.display_name = String(args.displayName ?? identity.display_name);
             identity.avatar = args.avatar ?? null;
             return null;
           case "set_display_name":
@@ -398,6 +413,7 @@ export function installMock() {
               kind: 0,
               text: String(args.text || ""),
               room: null,
+              peer: args.to,
               received_at: now(),
               event_id: event,
               confirmed: failed ? 0 : 2,

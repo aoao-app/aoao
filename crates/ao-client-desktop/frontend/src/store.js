@@ -504,9 +504,19 @@ export const roomsById = computed(() => {
 
 const sessionKey = (kind, id) => `${kind}:${id}`;
 
+// A direct message belongs to the conversation with `id` when the core
+// attributed it to that peer (`peer` = the other side, filled from the event's
+// session scope on both directions). Rows the core could not attribute — an
+// old row, a scope with no contact — carry `peer: null` and fall back to the
+// writer match, which is where they used to appear.
+function inDirect(message, id) {
+  if (message.room) return false;
+  return message.peer != null ? message.peer === id : message.writer === id;
+}
+
 function recentFor(kind, id) {
   return state.recent.find((m) =>
-    kind === "room" ? m.room === id : !m.room && m.writer === id,
+    kind === "room" ? m.room === id : inDirect(m, id),
   );
 }
 
@@ -532,7 +542,7 @@ function unreadCount(kind, id) {
     if (message.kind !== 0) continue;
     if (message.writer === state.identity?.address) continue;
     if (message.received_at <= since) continue;
-    if (kind === "room" ? message.room === id : !message.room && message.writer === id) n += 1;
+    if (kind === "room" ? message.room === id : inDirect(message, id)) n += 1;
   }
   return n;
 }
@@ -732,7 +742,7 @@ export async function loadMessages() {
     }
     const filtered =
       kind === "contact"
-        ? rows.filter((m) => !m.room && m.writer === id).slice().reverse()
+        ? rows.filter((m) => inDirect(m, id)).slice().reverse()
         : rows;
     state.messages = filtered;
     state.messagesFor = key;
@@ -888,7 +898,11 @@ export async function saveProfile(displayName, bio) {
   if (!name) throw new Error("昵称不能为空");
   const avatar = state.identity?.avatar ?? null;
   try {
-    await call("set_profile", { display_name: name, displayName: name, avatar });
+    // `displayName`, not `display_name`: tauri's command macro maps each Rust
+    // parameter to its lowerCamelCase key (default `argument_case: Camel`) and
+    // deserializes arguments one key at a time, so the snake_case spelling is
+    // never read.
+    await call("set_profile", { displayName: name, avatar });
   } catch (error) {
     if (!isUnknownCommand(error)) throw error;
     // Compatibility with the older single-field command.

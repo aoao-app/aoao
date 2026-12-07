@@ -74,6 +74,11 @@ struct MessageView {
     kind: u64,
     text: String,
     room: Option<String>,
+    /// Conversation partner of a direct event, `None` for room events and for
+    /// scopes this device cannot resolve (see [`direct_peer`]). The transcript
+    /// files a direct message under this field, not under its writer: messages
+    /// we sent are written by us, so a writer-only view loses them (§11.1).
+    peer: Option<String>,
     received_at: u64,
     /// Event id, so the UI can match a queued outbox row to a message.
     event_id: String,
@@ -340,6 +345,16 @@ async fn set_display_name(state: State<'_, AppState>, name: String) -> Result<()
 
 /// Replace the profile (name + optional avatar reference) and re-send the card
 /// to every contact, so peers see the change without asking (§3.5).
+///
+/// Wire name: `display_name` is `displayName` on the JS side. `#[tauri::command]`
+/// keeps `argument_case: Camel` by default (tauri-macros `WrapperAttributes`),
+/// so the generated wrapper looks each argument up as the lowerCamelCase of the
+/// Rust identifier — `displayName` here, never `display_name`. Extra payload
+/// keys are not an error: Tauri deserializes one argument at a time from
+/// `payload.get(key)` (tauri `ipc/command.rs`, `deserialize_json`), so an
+/// unknown key is simply never read. The frontend therefore sends exactly
+/// `displayName`; a second snake_case key would be dead weight that hides
+/// which key actually travels.
 #[tauri::command]
 async fn set_profile(
     state: State<'_, AppState>,
@@ -596,18 +611,29 @@ async fn recent_messages(
     limit: usize,
 ) -> Result<Vec<MessageView>, String> {
     submit(state.worker.clone(), move |c| {
+        let me = c.member();
         let rows = c.recent(limit.min(200)).map_err(|e| e.to_string())?;
         Ok(rows
             .into_iter()
             .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
             .filter_map(|row| {
                 let decoded = ao_core::event::decode(&row.raw).ok()?;
+                let peer = if row.room.is_some() {
+                    None
+                } else {
+                    direct_peer(c, &decoded.event, me)
+                };
                 Some(MessageView {
-                    writer: ao_core::identity::address(&row.writer),
+                    // The author identity, not the signing device: a transcript
+                    // names people, and `isMine`/avatar lookup key on the member
+                    // address. Falls back to the writer when the embedded
+                    // certificate cannot be read.
+                    writer: ao_core::identity::address(&direct_author(&decoded.event)),
                     seq: row.seq,
                     kind: row.kind,
                     text: String::from_utf8_lossy(&decoded.event.payload).into_owned(),
                     room: row.room.map(|r| hex(&r)),
+                    peer: peer.map(|p| ao_core::identity::address(&p)),
                     received_at: row.received_at,
                     event_id: hex(&decoded.id),
                     confirmed: 0,
@@ -616,6 +642,39 @@ async fn recent_messages(
             .collect())
     })
     .await
+}
+
+/// Conversation partner of one direct event.
+///
+/// A direct event names no recipient; its scope is the session id (§11.1) and
+/// the session id is a pure function of the two members, so the scope can be
+/// inverted ([`Client::session_peer`]). That inversion is the only way to file
+/// an event *we* wrote: its author is us, which tells the transcript nothing.
+///
+/// Direction is decided on the author identity, not on `writer`: `writer` is
+/// the device key that signed the event (§5.1 v1), and one identity has many.
+/// An event authored by someone else needs no inversion — in a direct log the
+/// author is the peer by construction, and ingest only accepted it after
+/// checking its scope is the session between that author and us (§5.1). It
+/// still answers for a peer whose contact card is gone, where the lookup has
+/// nothing to match.
+///
+/// `None` when neither path resolves: the UI then falls back to a writer match
+/// rather than losing the whole query.
+fn direct_peer(c: &Client, event: &ao_core::event::Event, me: [u8; 32]) -> Option<[u8; 32]> {
+    let author = direct_author(event);
+    if author != me {
+        return Some(author);
+    }
+    c.session_peer(event.scope).ok().flatten()
+}
+
+/// The identity that authored a direct event: the embedded certificate binds
+/// the signing device key (`writer`) to it (§5.1 v1). Falls back to the writer
+/// when the certificate cannot be read, so a row is still shown — just not
+/// attributed to a person.
+fn direct_author(event: &ao_core::event::Event) -> [u8; 32] {
+    event.author_identity().unwrap_or(event.writer)
 }
 
 #[tauri::command]
@@ -787,11 +846,19 @@ async fn room_messages(
             // rejection, device declaration).
             .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
             .map(|m| MessageView {
-                writer: ao_core::identity::address(&m.writer),
+                // Name the author identity, not the signing device: a room
+                // transcript must not show a per-device key as the sender, and
+                // "is this mine" is decided on the identity (§4.3).
+                writer: ao_core::identity::address(if m.author == [0u8; 32] {
+                    &m.writer
+                } else {
+                    &m.author
+                }),
                 seq: m.seq,
                 kind: m.kind,
                 text: String::from_utf8_lossy(&m.body).into_owned(),
                 room: Some(hex(&room)),
+                peer: None,
                 received_at: 0,
                 event_id: hex(&m.event_id),
                 confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
