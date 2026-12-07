@@ -8,8 +8,8 @@ use std::fmt;
 
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush,
+    Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 
 pub type Key32 = [u8; 32];
@@ -298,6 +298,14 @@ pub trait Transport: Send + Sync {
         cert: &DeviceCert,
         cred: &Credential,
     ) -> TransportResult<CredentialReply>;
+    /// Owner-side pending-join query (§10.4, frame 30/31). One access point per
+    /// call; the core fans out across a room's access points itself.
+    fn pending_joins(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> TransportResult<PendingJoinsReply>;
 }
 
 /// Unix seconds. Tests use a settable clock; the core never calls `SystemTime`.

@@ -52,6 +52,11 @@ pub const JOIN_REPLY: u64 = 27;
 /// [`RoomSync`]; reply body: [`RoomSyncReply`].
 pub const ROOM_SYNC: u64 = 28;
 pub const ROOM_SYNC_REPLY: u64 = 29;
+/// Owner-side query for a room's cached join presentations (§10.4). Body:
+/// [`PendingJoins`]; reply body: [`PendingJoinsReply`]. Read-only and
+/// idempotent: it reports the access point's cache, never decides anything.
+pub const PENDING_JOINS: u64 = 30;
+pub const PENDING_JOINS_REPLY: u64 = 31;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -1052,6 +1057,151 @@ impl JoinReply {
 }
 
 // ---------------------------------------------------------------------------
+// Pending join presentations, owner view (§10.4)
+
+/// One cached presentation as frame 30/31 carries it.
+///
+/// `profile` is the applicant's self-signed profile bytes exactly as presented
+/// in the JOIN frame; a reader parses and verifies them itself, and an
+/// unparseable profile does not invalidate the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJoinRow {
+    pub request_id: [u8; 32],
+    pub requester: [u8; 32],
+    pub token_hash: [u8; 32],
+    pub profile: Vec<u8>,
+    pub created_at: u64,
+    /// 0 = pending, 1 = approved, 2 = rejected (as cached by the AP).
+    pub state: u64,
+}
+
+impl PendingJoinRow {
+    fn to_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.request_id.to_vec())),
+            (1, Value::Bytes(self.requester.to_vec())),
+            (2, Value::Bytes(self.token_hash.to_vec())),
+            (3, Value::Bytes(self.profile.clone())),
+            (4, Value::Uint(self.created_at)),
+            (5, Value::Uint(self.state)),
+        ])
+    }
+
+    fn from_value(v: &Value) -> Result<Self, cbor::Error> {
+        let state = v
+            .get(5)
+            .and_then(Value::as_uint)
+            .ok_or(cbor::Error::UnsupportedType("pending_join.state"))?;
+        if state > JOIN_REJECTED {
+            return Err(cbor::Error::UnsupportedType("pending_join.state"));
+        }
+        Ok(Self {
+            request_id: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("pending_join.request_id"))?,
+            )?,
+            requester: fixed32(
+                v.get(1)
+                    .ok_or(cbor::Error::UnsupportedType("pending_join.requester"))?,
+            )?,
+            token_hash: fixed32(
+                v.get(2)
+                    .ok_or(cbor::Error::UnsupportedType("pending_join.token_hash"))?,
+            )?,
+            profile: v
+                .get(3)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("pending_join.profile"))?
+                .to_vec(),
+            created_at: v
+                .get(4)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("pending_join.created_at"))?,
+            state,
+        })
+    }
+}
+
+/// `pending_joins` request (frame 30): `{ 0: room_id, 1: limit? }`.
+///
+/// `limit` is a hint, not a promise: an access point MAY cap the answer lower
+/// than asked. Only the room owner may issue it; any other identity gets
+/// `OwnerRequired` (0x09).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJoins {
+    pub room_id: [u8; 32],
+    pub limit: Option<u64>,
+}
+
+impl PendingJoins {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        let mut entries = vec![(0u64, Value::Bytes(self.room_id.to_vec()))];
+        if let Some(l) = self.limit {
+            entries.push((1, Value::Uint(l)));
+        }
+        Frame::new(PENDING_JOINS, Value::int_map(entries))
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("pending_joins.room_id"))?,
+            )?,
+            limit: match v.get(1) {
+                None => None,
+                Some(l) => Some(
+                    l.as_uint()
+                        .ok_or(cbor::Error::UnsupportedType("pending_joins.limit"))?,
+                ),
+            },
+        })
+    }
+}
+
+/// `pending_joins_reply` (frame 31): `{ 0: room_id, 1: [* PendingJoinRow] }`.
+/// `room_id` repeats the request's so a reply cannot be paired with another
+/// room's query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJoinsReply {
+    pub room_id: [u8; 32],
+    pub rows: Vec<PendingJoinRow>,
+}
+
+impl PendingJoinsReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            PENDING_JOINS_REPLY,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.room_id.to_vec())),
+                (
+                    1,
+                    Value::Array(self.rows.iter().map(PendingJoinRow::to_value).collect()),
+                ),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("pending_joins_reply.room_id"))?,
+            )?,
+            rows: v
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or(cbor::Error::UnsupportedType("pending_joins_reply.rows"))?
+                .iter()
+                .map(PendingJoinRow::from_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Access-point room catch-up (decision 73)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1610,6 +1760,62 @@ mod tests {
         let frame = reply.to_frame().unwrap();
         assert_eq!(frame.kind, ROOM_SYNC_REPLY);
         assert_eq!(RoomSyncReply::from_frame(&frame).unwrap(), reply);
+    }
+
+    #[test]
+    fn pending_joins_frames_round_trip_and_pin_field_numbers() {
+        let request = PendingJoins {
+            room_id: [0x31; 32],
+            limit: Some(50),
+        };
+        let frame = request.to_frame().unwrap();
+        assert_eq!(frame.kind, PENDING_JOINS);
+        assert_eq!(PendingJoins::from_frame(&frame).unwrap(), request);
+
+        let without_limit = PendingJoins {
+            room_id: [0x31; 32],
+            limit: None,
+        };
+        let frame = without_limit.to_frame().unwrap();
+        let v = cbor::decode(&frame.body).unwrap();
+        assert_eq!(v.as_map().unwrap().len(), 1, "limit is optional");
+        assert_eq!(PendingJoins::from_frame(&frame).unwrap(), without_limit);
+
+        let reply = PendingJoinsReply {
+            room_id: [0x31; 32],
+            rows: vec![
+                PendingJoinRow {
+                    request_id: [0x41; 32],
+                    requester: [0x42; 32],
+                    token_hash: [0x43; 32],
+                    profile: vec![0xa0],
+                    created_at: 1_767_225_600,
+                    state: JOIN_PENDING,
+                },
+                PendingJoinRow {
+                    request_id: [0x51; 32],
+                    requester: [0x52; 32],
+                    token_hash: [0x53; 32],
+                    profile: vec![0xa1, 0x00],
+                    created_at: 1_767_225_601,
+                    state: JOIN_APPROVED,
+                },
+            ],
+        };
+        let frame = reply.to_frame().unwrap();
+        assert_eq!(frame.kind, PENDING_JOINS_REPLY);
+        assert_eq!(PendingJoinsReply::from_frame(&frame).unwrap(), reply);
+
+        // A state outside 0..=2 is not a cached presentation.
+        let mut bad = reply.rows[0].clone();
+        bad.state = 3;
+        let frame = PendingJoinsReply {
+            room_id: [0x31; 32],
+            rows: vec![bad],
+        }
+        .to_frame()
+        .unwrap();
+        assert!(PendingJoinsReply::from_frame(&frame).is_err());
     }
 
     #[test]

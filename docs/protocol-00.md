@@ -204,7 +204,7 @@
 ### 3.5 profile
 
   profile 是自签名对象，不是事件：整体替换、不进日志、不同步，只随
-  join_request（§10.4）或按关系直接交换。
+  join_request（§10.4）或 contact_card 字段 9（§11.1）分发，也可按关系直接交换。
 
   profile = {
     0: uint,          ; version
@@ -902,6 +902,25 @@
 
   MUST NOT 在 join_request 中加入申请理由等自由文本字段。
 
+  owner 查询待审申请（帧 30/31）。pending 队列分布在多个入口接入点，owner 的
+  客户端 MUST 逐 AP 查询并按 request_id 合并；单点不可达是跳过，不是错误：
+
+    pending_joins        = { 0: hash32 room_id, 1: uint limit? }
+    pending_joins_reply  = { 0: hash32 room_id, 1: [* pending_join_row] }
+    pending_join_row     = { 0: hash32 request_id, 1: pubkey requester,
+                             2: hash32 token_hash, 3: bstr profile,
+                             4: timestamp created_at, 5: uint state }
+
+  鉴权：只有 room.treaty().owner 可以查询，其他任何身份（含 admin、approver）
+  MUST 收到 OwnerRequired（0x09）；房间不存在或该 AP 未持有房间返回 NotAttached
+  （0x17）。查询是只读、幂等的：它返回 AP 本地缓存，不产生事件、不改变 state。
+  limit 是上限提示，AP MAY 返回更少；单次应答建议不超过 500 行。
+  state 取值与 join_reply 一致（0=pending, 1=approved, 2=rejected）。
+
+  审批仍以房间日志为准：owner 客户端把 join_approve（kind=8）或 join_reject
+  （kind=9）作为房间事件写入日志（未密封，AP 才能读到），AP 在下一次 ingest 时
+  结算缓存；因此查询结果可能滞后于日志，owner 不应把 pending 应答当作决定。
+
 ### 10.5 接入点建交
 
   接入点零准入：任何人可生成 node key 并运行接入点，不需要任何人批准。
@@ -1106,8 +1125,18 @@
     3: uint,       ; version
     4: timestamp,  ; updated_at
     8: bstr,       ; key_package（可选，MLS KeyPackage；随名片分发，§8.3）
+    9: bstr,       ; profile（可选，自签 Profile 的完整字节；§3.5）
     5: signature,
   }
+
+  字段 9 让一段关系的建立只交换一次：收到名片即得到投递地址与显示资料。
+  profile 必须由名片 member 自签且 member 与字段 0 一致，接收方 MUST 分别验证
+  名片签名与 profile 签名；验证失败的 profile 视为缺失，名片本身仍可用于投递。
+
+  签名域变更（v1 → 本版）：字段 9 参与 unsigned_bytes 的 canonical CBOR，因此
+  带 profile 的名片是一个新的签名域。旧实现按字段 0–8 计算签名域，收到带字段 9
+  的名片会验签失败，这是有意的线格式变更（见 vectors-00.txt 的 contact_card）。
+  未携带字段 9 的名片字节与本版之前完全一致，仍 MUST 被接受。
 
   contact_card 按关系分发，MUST NOT 发布到公开位置。
 

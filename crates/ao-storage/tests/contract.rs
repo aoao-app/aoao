@@ -373,6 +373,39 @@ fn join_presentations_round_trip_and_keep_their_state() {
 }
 
 #[test]
+fn join_pending_room_returns_only_that_rooms_rows() {
+    let (_dir, store) = db();
+    let room = key(25);
+    let other = key(26);
+    let row = |id: u8, room_id: [u8; 32], created_at: u64, state: u64| JoinPending {
+        room_id,
+        request_id: key(id),
+        token_hash: key(27),
+        requester: key(50 + id),
+        profile_raw: b"self-signed".to_vec(),
+        created_at,
+        state,
+    };
+
+    store.put_join_pending(&row(1, room, 300, 0)).unwrap();
+    store.put_join_pending(&row(2, room, 100, 1)).unwrap();
+    store.put_join_pending(&row(3, other, 200, 0)).unwrap();
+
+    let rows = store.join_pending_room(&room).unwrap();
+    assert_eq!(rows.len(), 2, "other rooms are not leaked");
+    assert_eq!(
+        rows.iter().map(|r| r.request_id).collect::<Vec<_>>(),
+        vec![key(2), key(1)],
+        "oldest first, decided rows included"
+    );
+    assert_eq!(rows[0].state, 1);
+    assert_eq!(rows[1].profile_raw, b"self-signed");
+
+    assert!(store.join_pending_room(&key(28)).unwrap().is_empty());
+    assert_eq!(store.join_pending_room(&other).unwrap().len(), 1);
+}
+
+#[test]
 fn prune_join_pending_removes_only_decided_rows_before_cutoff() {
     let (_dir, store) = db();
     let room = key(23);

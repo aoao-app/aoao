@@ -14,7 +14,10 @@ use ao_core::profile::Profile;
 use ao_core::treaty::{ApDecl, JoinPolicy, Member, Misc, Treaty};
 use ao_runtime::ap_core::{HelloAuth, RequestReply};
 use ao_runtime::join::{InviteGrant, JoinApprove};
-use ao_runtime::wire::{self, Frame, Join, JoinReply, RoomPush, JOIN_APPROVED, JOIN_PENDING};
+use ao_runtime::wire::{
+    self, Frame, Join, JoinReply, PendingJoins, PendingJoinsReply, RoomPush, JOIN_APPROVED,
+    JOIN_PENDING,
+};
 use ao_runtime::ApCore;
 use ed25519_dalek::SigningKey;
 
@@ -587,4 +590,144 @@ fn grant_must_come_from_an_owner_or_admin_and_still_in_date() {
         Err(ao_core::ErrorCode::TokenInvalid.as_u8()),
         "a revoked token is invalid"
     );
+}
+
+/// Query the pending queue the way an owner client does: one frame 30 on a
+/// connection authenticated as `identity`.
+fn query_pending(
+    core: &mut ApCore,
+    identity: &SigningKey,
+    room_id: [u8; 32],
+    limit: Option<u64>,
+) -> Result<PendingJoinsReply, u8> {
+    let auth = HelloAuth {
+        writer: id(&key(0x56)),
+        identity: id(identity),
+    };
+    let frame = PendingJoins { room_id, limit }
+        .to_frame()
+        .unwrap()
+        .encode()
+        .unwrap();
+    match core.handle_request(&auth, &frame) {
+        RequestReply::Frame(bytes) => {
+            Ok(PendingJoinsReply::from_frame(&Frame::decode(&bytes).unwrap()).unwrap())
+        }
+        RequestReply::Error(code) => Err(code),
+    }
+}
+
+#[test]
+fn owner_reads_the_pending_queue_and_others_are_refused() {
+    let d = dir("pending-query");
+    let _ = std::fs::remove_dir_all(&d);
+    let owner = key(9);
+    let owner_device = key(90);
+    let bob = key(8);
+    let carol = key(7);
+    let stranger = key(5);
+    let ap_key = key(1);
+
+    let mut core = ApCore::open(Some(NOW), Some(d.clone())).unwrap();
+    core.set_identity(ap_key.clone()).unwrap();
+    let room_id = open_room(&mut core, &owner, &owner_device, id(&ap_key));
+
+    let bob_request = reply(&present(&mut core, &bob, room_id).unwrap()).request_id;
+    let carol_request = reply(&present(&mut core, &carol, room_id).unwrap()).request_id;
+
+    // The owner sees both presentations, with the profile each applicant sent.
+    let seen = query_pending(&mut core, &owner, room_id, None).unwrap();
+    assert_eq!(seen.room_id, room_id);
+    assert_eq!(seen.rows.len(), 2);
+    let by_id = |request: [u8; 32]| {
+        seen.rows
+            .iter()
+            .find(|r| r.request_id == request)
+            .cloned()
+            .expect("row present")
+    };
+    let bob_row = by_id(bob_request);
+    assert_eq!(bob_row.requester, id(&bob));
+    assert_eq!(bob_row.token_hash, TOKEN_HASH);
+    assert_eq!(bob_row.state, JOIN_PENDING);
+    assert_eq!(bob_row.created_at, NOW);
+    assert_eq!(bob_row.profile, profile_bytes(&bob), "profile verbatim");
+    assert_eq!(by_id(carol_request).requester, id(&carol));
+
+    // Read-only and idempotent: a second query returns the same rows and
+    // leaves the cache untouched.
+    let cached_before = core.storage().unwrap().join_pending_room(&room_id).unwrap();
+    assert_eq!(
+        query_pending(&mut core, &owner, room_id, None).unwrap(),
+        seen
+    );
+    assert_eq!(
+        core.storage().unwrap().join_pending_room(&room_id).unwrap(),
+        cached_before,
+        "a query never mutates the cache"
+    );
+
+    // `limit` caps the answer without changing anything.
+    let capped = query_pending(&mut core, &owner, room_id, Some(1)).unwrap();
+    assert_eq!(capped.rows.len(), 1);
+    assert_eq!(capped.rows[0], seen.rows[0], "oldest first");
+
+    // Nobody but the owner may read somebody else's application.
+    assert_eq!(
+        query_pending(&mut core, &bob, room_id, None),
+        Err(ao_core::ErrorCode::OwnerRequired.as_u8()),
+        "a member who is not the owner is refused"
+    );
+    assert_eq!(
+        query_pending(&mut core, &carol, room_id, None),
+        Err(ao_core::ErrorCode::OwnerRequired.as_u8())
+    );
+    assert_eq!(
+        query_pending(&mut core, &stranger, room_id, None),
+        Err(ao_core::ErrorCode::OwnerRequired.as_u8()),
+        "an unrelated identity learns nothing, not even that the room exists"
+    );
+
+    // An approval in the log moves the cached row; the owner's next read shows
+    // the decided state rather than the stale pending one.
+    let approve = control_event(
+        &owner,
+        &owner_device,
+        room_id,
+        1,
+        8,
+        JoinApprove {
+            request_id: bob_request,
+        }
+        .to_bytes()
+        .unwrap(),
+    );
+    let auth = HelloAuth {
+        writer: id(&owner_device),
+        identity: id(&owner),
+    };
+    core.room_push(
+        &auth,
+        &RoomPush {
+            room_id,
+            treaty: None,
+            events: vec![approve],
+        },
+    )
+    .unwrap();
+    let after = query_pending(&mut core, &owner, room_id, None).unwrap();
+    let bob_after = after
+        .rows
+        .iter()
+        .find(|r| r.request_id == bob_request)
+        .expect("row still cached");
+    assert_eq!(bob_after.state, JOIN_APPROVED);
+
+    // Unknown room: the AP does not pretend it has a queue.
+    assert_eq!(
+        query_pending(&mut core, &owner, [0xee; 32], None),
+        Err(ao_core::ErrorCode::NotAttached.as_u8())
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
 }

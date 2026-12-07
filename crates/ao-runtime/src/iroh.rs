@@ -29,13 +29,20 @@ use tokio::task::JoinHandle;
 
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
-    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply,
-    parse_push_reply, parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pending_joins_reply,
+    parse_pull_ack_reply, parse_pull_reply, parse_push_reply, parse_room_ack,
+    parse_room_head_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    self, Credential, CredentialReply, Frame, PeerEnvelope, PeerQuery, Proof, Pull, PullAck, Push,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, Ticket,
+    self, Credential, CredentialReply, Frame, PeerEnvelope, PeerQuery, PendingJoins,
+    PendingJoinsReply, Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    Ticket,
 };
+
+/// One client request/reply exchange is bounded by this many seconds (§2.4).
+/// A half-open QUIC path otherwise hangs until the transport's idle timeout,
+/// which is far longer than any UI cadence.
+pub const REQUEST_TIMEOUT_SECS: u64 = 2;
 
 /// Length-prefix one encoded frame for an HTTP response body.
 fn framed(payload: Vec<u8>) -> Vec<u8> {
@@ -648,29 +655,35 @@ impl IrohWire {
     /// observe a UDP mapping.
     pub fn observe(&self, endpoint: &[u8], cert: &DeviceCert) -> io::Result<SocketAddr> {
         self.rt.block_on(async {
-            let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
-            let conn = self.connection(addr).await?;
-            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-            ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
-            let request = crate::wire::Observe
-                .to_frame()
-                .and_then(|f| f.encode())
-                .map_err(io::Error::other)?;
-            ao_transport::write_frame(&mut send, &request).await?;
-            let reply = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await?;
-            let frame = Frame::decode(&reply)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observe reply"))?;
-            if frame.kind != crate::wire::OBSERVE_REPLY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected observe_reply",
-                ));
-            }
-            let r = crate::wire::ObserveReply::from_frame(&frame)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observe reply"))?;
-            r.addr
-                .parse()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observed address"))
+            // Same deadline as every other request path: one observation must
+            // not outlive a UI cycle when the path is half-open.
+            tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
+                let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
+                let conn = self.connection(addr).await?;
+                let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+                ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
+                let request = crate::wire::Observe
+                    .to_frame()
+                    .and_then(|f| f.encode())
+                    .map_err(io::Error::other)?;
+                ao_transport::write_frame(&mut send, &request).await?;
+                let reply = ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await?;
+                let frame = Frame::decode(&reply)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observe reply"))?;
+                if frame.kind != crate::wire::OBSERVE_REPLY {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected observe_reply",
+                    ));
+                }
+                let r = crate::wire::ObserveReply::from_frame(&frame)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observe reply"))?;
+                r.addr
+                    .parse()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "observed address"))
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "observe timeout"))?
         })
     }
 
@@ -702,13 +715,17 @@ impl IrohWire {
             let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
             let id = *addr.id.as_bytes();
             let conn = self.connection(addr).await?;
-            let result = async {
+            // §2.4: one request/reply exchange is bounded. A half-open QUIC
+            // path otherwise hangs until the transport's own idle timeout,
+            // which is far longer than a UI cycle and would stall the caller.
+            let result = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
                 let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
                 ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
                 ao_transport::write_frame(&mut send, &request).await?;
                 ao_transport::read_frame(&mut recv, ao_transport::MAX_FRAME).await
-            }
-            .await;
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request timeout"))?;
             if conn.close_reason().is_some() {
                 self.conns
                     .lock()
@@ -866,5 +883,21 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_credential_reply(&frame)
+    }
+
+    fn pending_joins(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> io::Result<PendingJoinsReply> {
+        let req = request
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pending joins"))?;
+        let reply = self.exchange(endpoint, cert, req)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pending_joins_reply(&frame)
     }
 }

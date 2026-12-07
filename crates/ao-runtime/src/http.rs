@@ -11,6 +11,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ao_core::identity::DeviceCert;
 use ao_core::ErrorCode;
@@ -24,13 +25,22 @@ use sha2::{Digest, Sha256};
 
 use crate::iroh::IrohAp;
 use crate::transport::{
-    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pull_ack_reply, parse_pull_reply,
-    parse_push_reply, parse_room_ack, parse_room_head_reply, PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pending_joins_reply,
+    parse_pull_ack_reply, parse_pull_reply, parse_push_reply, parse_room_ack,
+    parse_room_head_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    Challenge, Credential, CredentialReply, Frame, PeerQuery, Proof, Pull, PullAck, Push, RoomHead,
-    RoomHeadReply, RoomPull, RoomPush, Ticket, CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
+    Challenge, Credential, CredentialReply, Frame, PeerQuery, PendingJoins, PendingJoinsReply,
+    Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush, Ticket, CHALLENGE,
+    REF_NONCE, REF_TICKET, TICKET,
 };
+
+/// One POST is bounded by this many seconds (§2.4). The HTTP client has no
+/// per-request deadline of its own, and a black-holed connection otherwise
+/// holds the caller indefinitely.
+pub const HTTP_TIMEOUT_SECS: u64 = 2;
+/// DNS/TCP/TLS establishment bound; separate from the per-request deadline.
+pub const CONNECT_TIMEOUT_SECS: u64 = 3;
 
 /// Start the HTTP entry and return the address it bound (port 0 gets a real
 /// port back). Same `handle_request` path as the QUIC server.
@@ -129,11 +139,17 @@ impl HttpWire {
         // iroh and hyper-rustls may enable different crypto backends; pick one
         // process-wide provider before any TLS client is built.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // The per-request timeout below only starts after a connection exists.
+        // `HttpConnector` defaults to no connect timeout, so DNS and TCP
+        // establishment could hang well past it; bound that phase separately.
+        let mut tcp = hyper_util::client::legacy::connect::HttpConnector::new();
+        tcp.set_connect_timeout(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)));
+        tcp.enforce_http(false);
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
             .enable_http1()
-            .build();
+            .wrap_connector(tcp);
         Ok(Self {
             rt: tokio::runtime::Runtime::new()?,
             client: hyper_util::client::legacy::Client::builder(TokioExecutor::new())
@@ -188,14 +204,22 @@ impl HttpWire {
                 .header(hyper::header::USER_AGENT, "aoao-client/0.0")
                 .body(Full::new(Bytes::from(body)))
                 .map_err(io::Error::other)?;
-            let resp = self.client.request(req).await.map_err(io::Error::other)?;
-            let bytes = resp
-                .into_body()
-                .collect()
+            // Bound one POST end to end: a black-holed connection would
+            // otherwise keep this caller until the OS gives up, which is what
+            // froze the desktop UI (§2.4 has no reply deadline of its own).
+            let exchange = async move {
+                let resp = self.client.request(req).await.map_err(io::Error::other)?;
+                let bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(io::Error::other)?
+                    .to_bytes();
+                decode_frames(&bytes, MAX_FRAME).map_err(io::Error::other)
+            };
+            tokio::time::timeout(Duration::from_secs(HTTP_TIMEOUT_SECS), exchange)
                 .await
-                .map_err(io::Error::other)?
-                .to_bytes();
-            decode_frames(&bytes, MAX_FRAME).map_err(io::Error::other)
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http timeout"))?
         })
     }
 
@@ -432,6 +456,18 @@ impl Wire for HttpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential"))?;
         parse_credential_reply(&self.exchange(endpoint, cert, &frame)?)
     }
+
+    fn pending_joins(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> io::Result<PendingJoinsReply> {
+        let frame = request
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pending joins"))?;
+        parse_pending_joins_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
 }
 /// Routes each request by endpoint form: a text URL goes to the HTTP entry
 /// (§2.2), anything else to the QUIC wire. A client that holds both hint forms
@@ -551,6 +587,19 @@ impl Wire for RoutingWire {
             self.http.credential(endpoint, cert, cred)
         } else {
             self.iroh.credential(endpoint, cert, cred)
+        }
+    }
+
+    fn pending_joins(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> io::Result<PendingJoinsReply> {
+        if Self::is_http(endpoint) {
+            self.http.pending_joins(endpoint, cert, request)
+        } else {
+            self.iroh.pending_joins(endpoint, cert, request)
         }
     }
 }

@@ -19,6 +19,10 @@ use crate::cbor::{self, Value};
 pub const KIND_INVITE_GRANT: u64 = 6;
 /// kind=8 `join_approve` (§10.4).
 pub const KIND_JOIN_APPROVE: u64 = 8;
+/// kind=9 `join_reject`: the same payload shape as an approval (`request_id`
+/// only); the kind is the decision. Kept as a constant so a writer cannot
+/// silently use kind 8 for a rejection.
+pub const KIND_JOIN_REJECT: u64 = 9;
 
 /// `invite_grant` payload (§10.3):
 ///

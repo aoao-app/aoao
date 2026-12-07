@@ -23,8 +23,9 @@ use crate::join;
 use crate::room_store::RoomStore;
 use crate::wire::{
     self, Challenge, Credential, CredentialReply, ErrorReply, Frame, Hello, Join, JoinReply,
-    PeerEnvelope, PeerQuery, PeerReply, Proof, Pull, PullAck, PullAckReply, PullReply, Push,
-    PushAck, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
+    PeerEnvelope, PeerQuery, PeerReply, PendingJoinRow, PendingJoins, PendingJoinsReply, Proof,
+    Pull, PullAck, PullAckReply, PullReply, Push, PushAck, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush, RoomSync, RoomSyncReply, Ticket,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -830,6 +831,50 @@ impl ApCore {
         join_reply(state, request_id)
     }
 
+    /// Owner-only, read-only view of this access point's pending join
+    /// presentations (§10.4, frame 30/31).
+    ///
+    /// Any identity other than the room's owner gets `OwnerRequired`. The
+    /// answer is the AP's local cache: an approval becomes real only when the
+    /// owner's `join_approve` lands in the room log, so querying twice changes
+    /// nothing and returns what the cache holds at that moment.
+    pub fn pending_joins(&self, auth: &HelloAuth, request: &PendingJoins) -> Result<Vec<u8>, u8> {
+        let room = self
+            .rooms
+            .get(&request.room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        // The treaty names the only identity allowed to read the queue; a
+        // member, admin or approver is still refused, because the queue holds
+        // other applicants' profiles.
+        if room.treaty().owner != auth.identity {
+            return Err(ErrorCode::OwnerRequired.as_u8());
+        }
+        let store = self.storage.clone().ok_or(ErrorCode::NotAttached.as_u8())?;
+        let rows = store
+            .join_pending_room(&request.room_id)
+            .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+        let limit = request.limit.unwrap_or(100).min(500) as usize;
+        let rows = rows
+            .into_iter()
+            .take(limit)
+            .map(|r| PendingJoinRow {
+                request_id: r.request_id,
+                requester: r.requester,
+                token_hash: r.token_hash,
+                profile: r.profile_raw,
+                created_at: r.created_at,
+                state: r.state,
+            })
+            .collect();
+        PendingJoinsReply {
+            room_id: request.room_id,
+            rows,
+        }
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
     /// Rebuild the "this room has pending presentations" hint from storage.
     fn refresh_pending_rooms(&mut self) {
         self.pending_rooms.clear();
@@ -1372,6 +1417,13 @@ impl ApCore {
             },
             wire::ROOM_SYNC => match RoomSync::from_frame(&frame) {
                 Ok(s) => match self.room_sync(auth, &s) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::PENDING_JOINS => match PendingJoins::from_frame(&frame) {
+                Ok(q) => match self.pending_joins(auth, &q) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

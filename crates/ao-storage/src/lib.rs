@@ -267,6 +267,11 @@ pub trait Storage: Send + Sync {
         token_hash: &Key32,
     ) -> Result<Vec<JoinPending>>;
 
+    /// Every cached presentation in `room_id`, oldest first. This is what the
+    /// room owner reads through frame 30/31 (§10.4); it is a read-only view of
+    /// the cache, never an authority.
+    fn join_pending_room(&self, room_id: &Key32) -> Result<Vec<JoinPending>>;
+
     fn set_join_pending_state(&self, room_id: &Key32, request_id: &Key32, state: u64)
         -> Result<()>;
 

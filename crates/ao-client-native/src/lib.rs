@@ -3,6 +3,7 @@
 pub mod keystore;
 pub mod storage;
 pub mod transport;
+pub mod worker;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use ed25519_dalek::SigningKey;
 pub use keystore::FileKeystore;
 pub use storage::SqliteClientStorage;
 pub use transport::NativeTransport;
+pub use worker::{Backoff, Snapshot, Worker};
 
 /// Wall clock in unix seconds.
 pub struct SystemClock;

@@ -16,8 +16,8 @@ use ao_client_core::host::{
 use ao_core::event;
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush,
+    Credential, CredentialReply, PeerQuery, PendingJoinRow, PendingJoins, PendingJoinsReply, Pull,
+    PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 
 pub type Key32 = [u8; 32];
@@ -406,6 +406,9 @@ struct Ap {
     attachments: HashMap<Key32, u64>,
     /// member -> (new endpoints, expiry) migration pointer (§10.6).
     redirects: HashMap<Key32, (Vec<Vec<u8>>, u64)>,
+    /// room -> cached join presentations (§10.4). Filled by tests through
+    /// [`MemTransport::set_pending`]; the transport only echoes them.
+    pending: HashMap<Key32, Vec<PendingJoinRow>>,
 }
 
 #[derive(Default)]
@@ -496,6 +499,17 @@ impl MemTransport {
             .room_pulls
             .get(endpoint)
             .cloned()
+    }
+
+    /// Seed one access point's pending-join cache (§10.4), as if the
+    /// presenters had already sent JOIN frames to it.
+    pub fn set_pending(&self, endpoint: &[u8], room_id: Key32, rows: Vec<PendingJoinRow>) {
+        self.lock()
+            .aps
+            .entry(endpoint.to_vec())
+            .or_default()
+            .pending
+            .insert(room_id, rows);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
@@ -694,6 +708,38 @@ impl Transport for MemTransport {
             }
             _ => Err(TransportError::Fatal("credential kind".into())),
         }
+    }
+
+    /// Test double for PENDING_JOINS (§10.4): echo the seeded cache of this
+    /// access point, oldest first, capped by the request's limit.
+    fn pending_joins(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> TransportResult<PendingJoinsReply> {
+        let s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let mut rows = s
+            .aps
+            .get(&ep.bytes)
+            .and_then(|a| a.pending.get(&request.room_id))
+            .cloned()
+            .unwrap_or_default();
+        rows.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.request_id.cmp(&b.request_id))
+        });
+        if let Some(limit) = request.limit {
+            rows.truncate(limit as usize);
+        }
+        Ok(PendingJoinsReply {
+            room_id: request.room_id,
+            rows,
+        })
     }
 }
 

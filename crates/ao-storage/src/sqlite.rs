@@ -583,6 +583,20 @@ impl Storage for SqliteStorage {
         Ok(out)
     }
 
+    fn join_pending_room(&self, room_id: &Key32) -> Result<Vec<crate::JoinPending>> {
+        let conn = self.read();
+        let mut stmt = conn.prepare(
+            "SELECT room_id, request_id, token_hash, requester, profile_raw, created_at, state \
+             FROM join_pending WHERE room_id = ?1 ORDER BY created_at, request_id",
+        )?;
+        let rows = stmt.query_map(params![room_id.as_slice()], join_pending_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     fn set_join_pending_state(
         &self,
         room_id: &Key32,

@@ -12,8 +12,8 @@ use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
 use crate::wire::{
-    self, Credential, CredentialReply, Frame, Hello, PeerQuery, Pull, PullAck, Push, RoomHead,
-    RoomHeadReply, RoomPull, RoomPush,
+    self, Credential, CredentialReply, Frame, Hello, PeerQuery, PendingJoins, PendingJoinsReply,
+    Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
@@ -78,6 +78,15 @@ pub trait Wire: Send + Sync {
     /// Ask an access point whether it is a peer of `ap_id` (§10.7).
     fn peer_query(&self, endpoint: &[u8], cert: &DeviceCert, query: &PeerQuery)
         -> io::Result<bool>;
+
+    /// Room owner's view of one access point's pending join queue (§10.4).
+    /// Read-only; the access point answers `OwnerRequired` for anybody else.
+    fn pending_joins(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> io::Result<PendingJoinsReply>;
 }
 
 /// TCP endpoint bytes are the `ip:port` text form used by the harness.
@@ -224,6 +233,23 @@ impl Wire for TcpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_credential_reply(&reply)
     }
+
+    fn pending_joins(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> io::Result<PendingJoinsReply> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = request
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pending joins"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_pending_joins_reply(&reply)
+    }
 }
 
 /// One hello frame over an already-established stream.
@@ -344,6 +370,18 @@ pub fn parse_credential_reply(reply: &Frame) -> io::Result<CredentialReply> {
     }
     CredentialReply::from_frame(reply)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential reply"))
+}
+
+/// Pending-join query reply (§10.4, frame 31).
+pub fn parse_pending_joins_reply(reply: &Frame) -> io::Result<PendingJoinsReply> {
+    if reply.kind != wire::PENDING_JOINS_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    PendingJoinsReply::from_frame(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pending joins reply"))
 }
 
 fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {

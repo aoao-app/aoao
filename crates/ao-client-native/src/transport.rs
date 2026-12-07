@@ -13,8 +13,8 @@ use ao_client_core::host::{
 };
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, PeerQuery, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush,
+    Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 use ao_runtime::{RoutingWire, Wire};
 use ed25519_dalek::SigningKey;
@@ -162,5 +162,14 @@ impl Transport for NativeTransport {
         cred: &Credential,
     ) -> TransportResult<CredentialReply> {
         self.with_carriers(ep, |bytes| self.wire.credential(bytes, cert, cred))
+    }
+
+    fn pending_joins(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        request: &PendingJoins,
+    ) -> TransportResult<PendingJoinsReply> {
+        self.with_carriers(ep, |bytes| self.wire.pending_joins(bytes, cert, request))
     }
 }

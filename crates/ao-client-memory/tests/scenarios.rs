@@ -16,7 +16,7 @@ use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::treaty::{
     ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
 };
-use ao_core::wire::{Push, RoomPush};
+use ao_core::wire::{PendingJoinRow, Push, RoomPush};
 use ed25519_dalek::SigningKey;
 
 const NOW: u64 = 1_700_000_000;
@@ -158,6 +158,58 @@ fn outage_queues_then_tick_retries_until_delivered() {
     assert!(matches!(events[0], CoreEvent::Delivered { .. }));
     assert_eq!(a.outbox_len().unwrap(), 0);
 
+    assert_eq!(b.pull(a.member(), rig.clock.now()).unwrap().applied, 1);
+}
+
+#[test]
+fn unreachable_messages_are_never_dropped_after_the_fast_phase() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 43);
+    let (mut b, _) = new_client(&rig, 44);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    rig.transport.down(AP1);
+    let sent = a.send_text(b.member(), "never lost", NOW).unwrap();
+    assert_eq!(sent.state, SendState::Queued);
+    let local_id = sent.local_id.expect("queued row");
+
+    // Twelve fast attempts: the last one moves the row to the slow phase. The
+    // row must stay: an unreachable peer is not permission to delete input.
+    let mut failed = false;
+    for _ in 0..12 {
+        rig.clock.advance(400);
+        for event in a.tick(rig.clock.now()).unwrap() {
+            if let CoreEvent::OutboxFailed {
+                local_id: id,
+                attempts,
+            } = event
+            {
+                assert_eq!(id, local_id);
+                assert_eq!(attempts, 12);
+                failed = true;
+            }
+        }
+    }
+    assert!(failed, "the slow-phase transition is reported to the host");
+    assert_eq!(a.outbox_len().unwrap(), 1, "the message is still queued");
+
+    // Slow phase is hourly: a minute later there is nothing to do.
+    rig.clock.advance(60);
+    assert!(a.tick(rig.clock.now()).unwrap().is_empty());
+
+    // When the access point returns, the queued message still goes out.
+    rig.transport.up(AP1);
+    rig.clock.advance(3_600);
+    let events = a.tick(rig.clock.now()).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Delivered { .. })),
+        "the hourly retry delivers"
+    );
+    assert_eq!(a.outbox_len().unwrap(), 0);
     assert_eq!(b.pull(a.member(), rig.clock.now()).unwrap().applied, 1);
 }
 
@@ -1111,4 +1163,208 @@ fn pull_drops_a_direct_event_scoped_to_another_session() {
 
     assert_eq!(b.pull(a.member(), NOW + 2).unwrap().applied, 0);
     assert!(b.recent(10).unwrap().is_empty());
+}
+
+// ------------------------------------------------------------ pending joins
+
+fn pending_row(request: u8, requester: &SigningKey, created_at: u64, state: u64) -> PendingJoinRow {
+    use ao_core::profile::Profile;
+    let member = requester.verifying_key().to_bytes();
+    let mut profile = Profile {
+        version: 1,
+        member,
+        display_name: format!("申请人{request}"),
+        avatar: None,
+        orgs: Vec::new(),
+        updated_at: NOW,
+        sig: [0; 64],
+    };
+    profile.sign(requester).unwrap();
+    PendingJoinRow {
+        request_id: [request; 32],
+        requester: member,
+        token_hash: [0x77; 32],
+        profile: profile.to_bytes().unwrap(),
+        created_at,
+        state,
+    }
+}
+
+#[test]
+fn pending_joins_merge_sources_and_survive_one_outage() {
+    use ao_core::profile::Profile;
+    use ao_core::wire::{JOIN_APPROVED, JOIN_PENDING};
+
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 40);
+    let (mut b, _) = new_client(&rig, 41);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xa8; 32]);
+    let room_id = a
+        .create_room(treaty, &[AP1.to_vec(), AP2.to_vec()], NOW)
+        .unwrap()
+        .room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    let bob = SigningKey::from_bytes(&[0x51; 32]);
+    let carol = SigningKey::from_bytes(&[0x52; 32]);
+    let dave = SigningKey::from_bytes(&[0x53; 32]);
+
+    // AP1 knows bob (pending) and carol; AP2 knows bob (already settled to
+    // approved by an earlier approval) and dave. One request id, two views.
+    rig.transport.set_pending(
+        AP1,
+        room_id,
+        vec![
+            pending_row(1, &bob, NOW, JOIN_PENDING),
+            pending_row(2, &carol, NOW + 1, JOIN_PENDING),
+        ],
+    );
+    rig.transport.set_pending(
+        AP2,
+        room_id,
+        vec![
+            pending_row(1, &bob, NOW, JOIN_APPROVED),
+            pending_row(3, &dave, NOW + 2, JOIN_PENDING),
+        ],
+    );
+
+    // Both sources answer: the union is three rows, bob once, and the decided
+    // state wins over the stale pending one.
+    let rows = a.pending_joins(room_id, NOW + 10).unwrap();
+    assert_eq!(rows.len(), 3, "merged by request_id");
+    let bob_row = rows.iter().find(|r| r.request_id == [1; 32]).unwrap();
+    assert_eq!(bob_row.state, JOIN_APPROVED);
+    assert_eq!(bob_row.display_name, "申请人1");
+    assert_eq!(bob_row.room_id, room_id);
+    assert_eq!(bob_row.requester, bob.verifying_key().to_bytes());
+    assert!(bob_row.profile.as_ref().unwrap().verify().is_ok());
+    assert!(bob_row.inviter.is_none(), "bob is not in the treaty yet");
+    let carol_row = rows.iter().find(|r| r.request_id == [2; 32]).unwrap();
+    assert_eq!(carol_row.display_name, "申请人2");
+    assert_eq!(carol_row.state, JOIN_PENDING);
+
+    // One source down: the other's rows still come back, no error surfaces.
+    rig.transport.down(AP2);
+    let only_ap1 = a.pending_joins(room_id, NOW + 11).unwrap();
+    assert_eq!(only_ap1.len(), 2);
+    assert_eq!(
+        only_ap1
+            .iter()
+            .find(|r| r.request_id == [1; 32])
+            .unwrap()
+            .state,
+        JOIN_PENDING,
+        "AP1 never saw the approval"
+    );
+
+    // The other way round: AP2 alone still proves dave's application exists.
+    rig.transport.up(AP2);
+    rig.transport.down(AP1);
+    let only_ap2 = a.pending_joins(room_id, NOW + 12).unwrap();
+    assert_eq!(only_ap2.len(), 2);
+    assert!(only_ap2.iter().any(|r| r.request_id == [3; 32]));
+    assert_eq!(
+        only_ap2
+            .iter()
+            .find(|r| r.request_id == [1; 32])
+            .unwrap()
+            .state,
+        JOIN_APPROVED
+    );
+
+    // Both unreachable: an empty answer, not an error — the panel keeps what
+    // it had instead of blanking.
+    rig.transport.down(AP1);
+    rig.transport.down(AP2);
+    assert!(a.pending_joins(room_id, NOW + 13).unwrap().is_empty());
+    rig.transport.up(AP1);
+    rig.transport.up(AP2);
+
+    // A profile whose signature does not match the requester is not trusted
+    // for display data; the row still appears (approval must not depend on it).
+    let mut forged = pending_row(4, &bob, NOW + 3, JOIN_PENDING);
+    let mut other = Profile::from_bytes(&forged.profile).unwrap();
+    other.display_name = "冒充者".into();
+    other.member = dave.verifying_key().to_bytes();
+    other.sign(&dave).unwrap();
+    forged.profile = other.to_bytes().unwrap();
+    rig.transport.set_pending(AP1, room_id, vec![forged]);
+    let rows = a.pending_joins(room_id, NOW + 14).unwrap();
+    let forged_row = rows.iter().find(|r| r.request_id == [4; 32]).unwrap();
+    assert!(forged_row.profile.is_none());
+    assert_eq!(forged_row.display_name, "");
+    assert!(forged_row.avatar.is_none());
+
+    // Unknown room is a local error, not a silent empty list.
+    assert!(matches!(
+        a.pending_joins([0xee; 32], NOW + 15),
+        Err(ClientError::NoRoom(_))
+    ));
+
+    // Every room at once: the desktop's optional roomId path.
+    let all = a.pending_joins_all(NOW + 16).unwrap();
+    assert!(all.iter().any(|r| r.request_id == [4; 32]));
+}
+
+#[test]
+fn owner_approves_and_rejects_through_the_room_log() {
+    use ao_core::join::{JoinApprove, KIND_JOIN_APPROVE, KIND_JOIN_REJECT};
+    use ao_core::wire::JOIN_APPROVED;
+
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 42);
+    let (mut b, _) = new_client(&rig, 43);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xa9; 32]);
+    let room_id = a
+        .create_room(treaty, &[AP1.to_vec(), AP2.to_vec()], NOW)
+        .unwrap()
+        .room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    let bob = SigningKey::from_bytes(&[0x61; 32]);
+    rig.transport.set_pending(
+        AP1,
+        room_id,
+        vec![pending_row(7, &bob, NOW, ao_core::wire::JOIN_PENDING)],
+    );
+
+    let decision = a.approve_join(room_id, [7; 32], NOW + 1).unwrap();
+    assert_eq!(decision.state, JOIN_APPROVED);
+    assert_eq!(decision.attempted, 2);
+    assert!(decision.accepted >= 1);
+    assert!(decision.rejected.is_empty());
+
+    // The decision is a room event of kind 8 whose payload is the request id,
+    // unsealed so an access point can act on it without MLS keys.
+    let log = a.room_events(room_id, 100).unwrap();
+    let approve = log
+        .iter()
+        .find(|e| e.kind == KIND_JOIN_APPROVE)
+        .expect("join_approve is in the log");
+    let payload =
+        JoinApprove::from_bytes(&ao_core::event::decode(&approve.raw).unwrap().event.payload)
+            .unwrap();
+    assert_eq!(payload.request_id, [7; 32]);
+
+    let rejected = a.reject_join(room_id, [8; 32], NOW + 2).unwrap();
+    assert_eq!(rejected.state, ao_core::wire::JOIN_REJECTED);
+    assert!(a
+        .room_events(room_id, 100)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == KIND_JOIN_REJECT));
+
+    // A plain member cannot decide: the refusal happens before any push.
+    match b.approve_join(room_id, [7; 32], NOW + 3) {
+        Err(ClientError::OwnerRequired) => {}
+        other => panic!("expected OwnerRequired, got {other:?}"),
+    }
 }

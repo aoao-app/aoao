@@ -502,6 +502,28 @@ fn join_vectors() {
     println!();
 }
 
+/// Profile bytes carried in a `ContactCard` field 9. Signed by the card's key
+/// (0x41), so the card's own `profile()` accessor accepts it.
+fn card_profile_bytes() -> Vec<u8> {
+    use ao_core::profile::{Avatar, Profile};
+    let member = SigningKey::from_bytes(&[0x41u8; 32]);
+    let mut p = Profile {
+        version: 1,
+        member: member.verifying_key().to_bytes(),
+        display_name: "名片用户".into(),
+        avatar: Some(Avatar {
+            object_hash: [0x77; 32],
+            mime: "image/png".into(),
+            size: 4096,
+        }),
+        orgs: Vec::new(),
+        updated_at: 1_767_225_600,
+        sig: [0; 64],
+    };
+    p.sign(&member).unwrap();
+    p.to_bytes().unwrap()
+}
+
 fn session_vectors() {
     println!("[session]");
     use ao_core::session::{has_reachable_pair, session_commit_winner, session_id, ContactCard};
@@ -529,11 +551,13 @@ fn session_vectors() {
         version: 1,
         updated_at: 1_767_225_600,
         key_package: None,
+        profile_raw: Some(card_profile_bytes()),
         sig: [0; 64],
     };
     card.sign(&SigningKey::from_bytes(&[0x41u8; 32])).unwrap();
     println!("contact_card = {}", hex(&card.to_bytes().unwrap()));
     println!("contact_card_verifies = {}", card.verify().is_ok());
+    println!("contact_card_profile = {}", card.profile().is_some());
     println!(
         "commit_winner = {}",
         hex(&session_commit_winner([0x02; 32], [0x01; 32]))

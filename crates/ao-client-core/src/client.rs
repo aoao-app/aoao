@@ -11,6 +11,8 @@ use ao_core::cbor::Value;
 use ao_core::credentials::Redirect;
 use ao_core::event::{self, Decoded, Event, EventRef};
 use ao_core::identity::{self, DeviceCert};
+use ao_core::join::{JoinApprove, KIND_JOIN_APPROVE, KIND_JOIN_REJECT};
+use ao_core::profile::{Avatar, Profile};
 use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::session::{
     session_id, ContactCard, SessionAnswer, SessionOffer, ANSWER_CONFLICT, ANSWER_OK, ANSWER_STALE,
@@ -54,6 +56,11 @@ const META_HOME_APS: &str = "own.aps";
 /// Serialized MLS provider storage (§8): group state survives restarts.
 const META_MLS_SNAPSHOT: &str = "mls.snapshot";
 const META_DISPLAY_NAME: &str = "own.display_name";
+/// This client's own profile, CBOR of [`Profile`]. `own.display_name` stays as
+/// a legacy mirror: older builds read it, and `set_profile` keeps both in
+/// step. Reads prefer the profile; a missing profile falls back to the bare
+/// name so a database written by an older build still shows something.
+const META_PROFILE: &str = "own.profile";
 /// Device certificate lifetime. Renewal is a host concern in P1 (re-sign with
 /// the identity key whenever the client starts).
 const DEVICE_CERT_SECS: u64 = 365 * 86_400;
@@ -66,9 +73,20 @@ const META_SESSION_NONCE: &str = "session.nonce.";
 /// Per-room pull lower bound learned from a welcome (§8.3 / §16 G4), keyed by
 /// room id: `[(writer, next_seq)]` the newcomer must not pull below.
 const META_JOIN_CURSORS: &str = "room.join_cursors.";
-/// After this many attempts the outbox slows down to hourly retries instead of
-/// dropping the event: an unreachable peer is a terminal state, not data loss.
+/// After this many fast attempts the outbox slows down to [`HOURLY_RETRY_SECS`]
+/// instead of dropping the event: an unreachable peer is a terminal state, but
+/// the user's message still belongs to them. Nothing is ever deleted here.
 const MAX_FAST_ATTEMPTS: u32 = 12;
+/// Slow-phase retry period: an unreachable peer heals on its own schedule, so
+/// keep the queued message and try once an hour.
+const HOURLY_RETRY_SECS: u64 = 3_600;
+/// One `pull` pass over k access points is several serial RTTs; this bounds the
+/// whole pass so one dead source cannot spend every budget of a UI cycle.
+/// Sources not reached in time are simply left for the next pass.
+const PULL_BUDGET_SECS: u64 = 10;
+/// How many pending join rows one access point is asked for (§10.4). Bounded
+/// so an owner's approval panel cannot pull an unbounded queue.
+const PENDING_JOINS_FETCH: u64 = 200;
 
 #[derive(Clone)]
 pub struct Deps {
@@ -90,6 +108,9 @@ pub enum ClientError {
     /// Room is frozen: every event kind is refused until the owner unfreezes.
     Archived,
     NotMember,
+    /// Only the room owner may do this; checked locally before any network I/O
+    /// so a non-owner gets a clear refusal instead of a rejected push.
+    OwnerRequired,
     /// The event's signed scope is not the log it arrived in (§5.1). Such an
     /// event is dropped instead of stored: one signed event cannot be replayed
     /// into another room or session.
@@ -108,6 +129,7 @@ impl std::fmt::Display for ClientError {
             ClientError::NoRoom(id) => write!(f, "no room {}", hex(id)),
             ClientError::Archived => write!(f, "room archived"),
             ClientError::NotMember => write!(f, "not a member"),
+            ClientError::OwnerRequired => write!(f, "only the room owner may do this"),
             ClientError::WrongScope => write!(f, "event scope mismatch"),
             ClientError::Transport(what) => write!(f, "transport: {what}"),
         }
@@ -272,10 +294,9 @@ pub enum CoreEvent {
         attempts: u32,
         next_try_at: u64,
     },
-    OutboxFailed {
-        local_id: u64,
-        attempts: u32,
-    },
+    /// The fast-retry phase ended. The message is still queued and will be
+    /// retried hourly; this is a status change, not data loss.
+    OutboxFailed { local_id: u64, attempts: u32 },
     Received {
         writer: host::Key32,
         seq: u64,
@@ -294,6 +315,58 @@ pub struct Contact {
     pub member: host::Key32,
     pub card: ContactCard,
     pub updated_at: u64,
+    /// The profile carried in the card's field 9, verified against the card's
+    /// member. `None` for a card written before profiles travelled in cards,
+    /// or one whose profile failed verification.
+    pub profile: Option<Profile>,
+}
+
+impl Contact {
+    /// Display name for the UI: empty when the card carries no verified
+    /// profile, never a placeholder, so a caller can decide what to show.
+    pub fn display_name(&self) -> &str {
+        self.profile
+            .as_ref()
+            .map(|p| p.display_name.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn avatar(&self) -> Option<&Avatar> {
+        self.profile.as_ref().and_then(|p| p.avatar.as_ref())
+    }
+}
+
+/// One pending join presentation as an owner sees it (frame 30/31, §10.4).
+///
+/// This is the access point's cached row, not an authoritative decision: the
+/// room log's `join_approve` is what admits somebody. Profile fields are parsed
+/// from the presenter's self-signed profile; `None`/empty when it did not
+/// verify, so a broken profile never blocks the approval itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJoin {
+    pub request_id: host::Key32,
+    pub room_id: host::Key32,
+    pub requester: host::Key32,
+    pub display_name: String,
+    pub avatar: Option<Avatar>,
+    pub profile: Option<Profile>,
+    pub created_at: u64,
+    /// Identity whose invite admitted this request, when the room's treaty
+    /// already records the requester as a member; `None` while unknown.
+    pub inviter: Option<host::Key32>,
+    /// `JOIN_PENDING` (0), `JOIN_APPROVED` (1) or `JOIN_REJECTED` (2).
+    pub state: u64,
+}
+
+/// Outcome of the owner's approve/reject: what the room push did, and the
+/// decision that was written.
+#[derive(Clone, Debug)]
+pub struct JoinDecision {
+    pub accepted: usize,
+    pub attempted: usize,
+    pub rejected: Vec<u64>,
+    /// `JOIN_APPROVED` for an approval, `JOIN_REJECTED` for a rejection.
+    pub state: u64,
 }
 
 /// MLS state lives beside the protocol state: the provider owns key material
@@ -436,9 +509,89 @@ impl Client {
         &self.display_name
     }
 
+    /// This client's own profile. Reads `own.profile`; when that is missing
+    /// (a database written by an older build) a profile synthesized from the
+    /// legacy `own.display_name` is returned, unsigned and never persisted.
+    /// Callers that need provenance should compare `profile.version`; a
+    /// synthesized one has version 0 and member set, signature all zeros.
+    pub fn profile(&self) -> Result<Option<Profile>> {
+        if let Some(raw) = self.storage.meta(META_PROFILE)? {
+            return Profile::from_bytes(&raw)
+                .map(Some)
+                .map_err(|e| protocol(format!("own profile: {e}")));
+        }
+        if self.display_name.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Profile {
+            version: 0,
+            member: self.member,
+            display_name: self.display_name.clone(),
+            avatar: None,
+            orgs: Vec::new(),
+            updated_at: 0,
+            sig: [0; 64],
+        }))
+    }
+
+    /// Legacy entry point: keeps the bare-name mirror and, when a profile
+    /// already exists, updates it in place (same avatar) without announcing.
+    /// New callers should use [`Client::set_profile`], which also re-sends the
+    /// card to every contact.
     pub fn set_display_name(&mut self, name: &str) -> Result<()> {
-        self.storage.set_meta(META_DISPLAY_NAME, name.as_bytes())?;
-        self.display_name = name.to_owned();
+        let existing = self
+            .storage
+            .meta(META_PROFILE)?
+            .and_then(|raw| Profile::from_bytes(&raw).ok());
+        match existing {
+            Some(p) => self.write_profile(name, p.avatar)?,
+            None => {
+                self.storage.set_meta(META_DISPLAY_NAME, name.as_bytes())?;
+                self.display_name = name.to_owned();
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace this client's profile and announce the new card to every
+    /// contact, so peers learn the name/avatar without asking.
+    ///
+    /// The profile is self-signed and replaced wholesale (§3.5); `version` is
+    /// bumped on every write so a peer can tell which copy is newer. Org
+    /// claims already on the profile are preserved: this call changes display
+    /// data only.
+    pub fn set_profile(&mut self, display_name: &str, avatar: Option<Avatar>) -> Result<()> {
+        self.write_profile(display_name, avatar)?;
+        let now = self.clock.now();
+        self.announce_profile(now)?;
+        Ok(())
+    }
+
+    /// Build, sign, and store one profile revision, keeping the legacy
+    /// `own.display_name` mirror in step.
+    fn write_profile(&mut self, display_name: &str, avatar: Option<Avatar>) -> Result<()> {
+        let previous = self
+            .storage
+            .meta(META_PROFILE)?
+            .and_then(|raw| Profile::from_bytes(&raw).ok());
+        let mut profile = Profile {
+            version: previous.as_ref().map(|p| p.version + 1).unwrap_or(1),
+            member: self.member,
+            display_name: display_name.to_owned(),
+            avatar,
+            orgs: previous.map(|p| p.orgs).unwrap_or_default(),
+            updated_at: self.clock.now(),
+            sig: [0; 64],
+        };
+        profile
+            .validate()
+            .map_err(|e| protocol(format!("profile: {e}")))?;
+        profile.sign(&self.identity).map_err(protocol)?;
+        let raw = profile.to_bytes().map_err(protocol)?;
+        self.storage.set_meta(META_PROFILE, &raw)?;
+        self.storage
+            .set_meta(META_DISPLAY_NAME, display_name.as_bytes())?;
+        self.display_name = display_name.to_owned();
         Ok(())
     }
 
@@ -458,6 +611,10 @@ impl Client {
 
     pub fn my_contact_card(&mut self, now: u64) -> Result<ContactCard> {
         let key_package = Some(self.key_package()?);
+        // Field 9: the stored, signed profile bytes verbatim. A client with no
+        // profile (older database, no name set) sends a card without field 9,
+        // which peers read as "no display data".
+        let profile_raw = self.storage.meta(META_PROFILE)?;
         let mut card = ContactCard {
             member: [0; 32],
             home_ap_endpoints: self.home_aps()?,
@@ -465,6 +622,7 @@ impl Client {
             version: 1,
             updated_at: now,
             key_package,
+            profile_raw,
             sig: [0; 64],
         };
         card.sign(&self.identity).map_err(protocol)?;
@@ -550,6 +708,7 @@ impl Client {
             let card = ContactCard::from_bytes(&row.card_raw).map_err(protocol)?;
             out.push(Contact {
                 member: row.member,
+                profile: card.profile(),
                 card,
                 updated_at: row.updated_at,
             });
@@ -564,9 +723,20 @@ impl Client {
         let card = ContactCard::from_bytes(&row.card_raw).map_err(protocol)?;
         Ok(Some(Contact {
             member: row.member,
+            profile: card.profile(),
             card,
             updated_at: row.updated_at,
         }))
+    }
+
+    /// Display profile of a room member: this client's own profile for itself,
+    /// otherwise the profile carried by the stored contact card. `None` means
+    /// "unknown", never an invented name — the treaty does not carry profiles.
+    pub fn member_profile(&self, member: host::Key32) -> Result<Option<Profile>> {
+        if member == self.member {
+            return self.profile();
+        }
+        Ok(self.contact(&member)?.and_then(|c| c.profile))
     }
 
     // ---- direct messages ------------------------------------------------
@@ -670,7 +840,10 @@ impl Client {
             }
             let attempts = row.attempts + 1;
             if attempts >= MAX_FAST_ATTEMPTS {
-                self.storage.remove(row.id)?;
+                // Slow phase: keep the row, retry hourly. Dropping it here
+                // would silently swallow a message the user believes is sent.
+                self.storage
+                    .reschedule(row.id, attempts, now + HOURLY_RETRY_SECS)?;
                 events.push(CoreEvent::OutboxFailed {
                     local_id: row.id,
                     attempts,
@@ -699,7 +872,14 @@ impl Client {
         let mut out = PullOutcome::default();
 
         let cursors: Vec<(host::Key32, u64)> = self.storage.writers()?;
+        let started = self.clock.now();
         for target in &targets {
+            // Budget the whole pass, not each source: with k=3 this loop is up
+            // to six serial RTTs (pull + ack per source). A source that times
+            // out is skipped as transient and retried next pass.
+            if self.clock.now().saturating_sub(started) >= PULL_BUDGET_SECS {
+                break;
+            }
             let ep = Endpoint::from_hint(target);
             let pull = Pull {
                 recipient: self.member,
@@ -1005,11 +1185,15 @@ impl Client {
         // §11.3: ask every source for its checkpoint, then drain the largest
         // one first. Its cursors advance, so the remaining sources return only
         // the gap — usually nothing — instead of the same history again.
-        let ordered = self.rank_room_sources(room_id, &targets, &cert);
+        let started = self.clock.now();
+        let ordered = self.rank_room_sources(room_id, &targets, &cert, started);
         out.primary = ordered.first().cloned();
 
         let cursors = self.room_pull_cursors(&room_id)?;
         for target in &ordered {
+            if self.clock.now().saturating_sub(started) >= PULL_BUDGET_SECS {
+                break;
+            }
             let ep = Endpoint::from_hint(target);
             let pull = RoomPull {
                 room_id,
@@ -1080,6 +1264,175 @@ impl Client {
         }
         out.finalized = stamps;
         Ok(out)
+    }
+
+    // ---- join approvals (§10.4) -----------------------------------------
+
+    /// Ask every access point of the room for its pending join presentations
+    /// and merge the answers by `request_id`.
+    ///
+    /// The access points cache presentations independently, so the same request
+    /// may be known to several of them with different states. A duplicate keeps
+    /// the most advanced state (decided beats pending: a restart may leave one
+    /// AP behind); a decided row is never downgraded. One unreachable or
+    /// refusing source is skipped, never fatal — the same rule `room_pull`
+    /// follows (§11.3).
+    pub fn pending_joins(&mut self, room_id: host::Key32, now: u64) -> Result<Vec<PendingJoin>> {
+        let Some(row) = self.storage.room(&room_id)? else {
+            return Err(ClientError::NoRoom(room_id));
+        };
+        let treaty = Treaty::from_bytes(&row.treaty_raw).map_err(protocol)?;
+        let targets = self.room_targets(&room_id)?;
+        let cert = self.device_cert(now)?;
+        let mut merged: HashMap<host::Key32, PendingJoin> = HashMap::new();
+        for target in &targets {
+            let ep = Endpoint::from_hint(target);
+            let request = ao_core::wire::PendingJoins {
+                room_id,
+                limit: Some(PENDING_JOINS_FETCH),
+            };
+            let Ok(reply) = self.transport.pending_joins(&ep, &cert, &request) else {
+                continue;
+            };
+            for row in reply.rows {
+                let profile = Profile::from_bytes(&row.profile)
+                    .ok()
+                    .filter(|p| p.member == row.requester && p.verify().is_ok());
+                let entry = PendingJoin {
+                    request_id: row.request_id,
+                    room_id,
+                    requester: row.requester,
+                    display_name: profile
+                        .as_ref()
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_default(),
+                    avatar: profile.as_ref().and_then(|p| p.avatar.clone()),
+                    inviter: treaty
+                        .members
+                        .iter()
+                        .find(|m| m.identity == row.requester)
+                        .map(|m| m.invited_by),
+                    profile,
+                    created_at: row.created_at,
+                    state: row.state,
+                };
+                match merged.get(&entry.request_id) {
+                    Some(old) if old.state != ao_core::wire::JOIN_PENDING => {}
+                    _ => {
+                        merged.insert(entry.request_id, entry);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<PendingJoin> = merged.into_values().collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.request_id.cmp(&b.request_id))
+        });
+        Ok(out)
+    }
+
+    /// Pending joins across every room this client holds. Rooms whose access
+    /// points cannot be reached contribute nothing; they never fail the call,
+    /// because one offline room must not blank the approval panel.
+    pub fn pending_joins_all(&mut self, now: u64) -> Result<Vec<PendingJoin>> {
+        let mut out = Vec::new();
+        for room in self.storage.rooms()? {
+            if let Ok(mut rows) = self.pending_joins(room.room_id, now) {
+                out.append(&mut rows);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.request_id.cmp(&b.request_id))
+        });
+        Ok(out)
+    }
+
+    /// Owner-only: approve one pending request by writing `join_approve`
+    /// (kind 8) into the room log — the access points admit on that event, not
+    /// on this call (§10.4).
+    pub fn approve_join(
+        &mut self,
+        room_id: host::Key32,
+        request_id: host::Key32,
+        now: u64,
+    ) -> Result<JoinDecision> {
+        self.decide_join(room_id, request_id, KIND_JOIN_APPROVE, now)
+    }
+
+    /// Owner-only: reject one pending request (`join_reject`, kind 9). Same
+    /// payload shape as an approval; the kind is the decision.
+    pub fn reject_join(
+        &mut self,
+        room_id: host::Key32,
+        request_id: host::Key32,
+        now: u64,
+    ) -> Result<JoinDecision> {
+        self.decide_join(room_id, request_id, KIND_JOIN_REJECT, now)
+    }
+
+    fn decide_join(
+        &mut self,
+        room_id: host::Key32,
+        request_id: host::Key32,
+        kind: u64,
+        now: u64,
+    ) -> Result<JoinDecision> {
+        let room = self
+            .storage
+            .room(&room_id)?
+            .ok_or(ClientError::NoRoom(room_id))?;
+        let treaty = Treaty::from_bytes(&room.treaty_raw).map_err(protocol)?;
+        // Local gate: the access point refuses a non-owner's kind 8/9 too, but
+        // failing here keeps the UI honest without a doomed round trip.
+        if treaty.owner != self.member {
+            return Err(ClientError::OwnerRequired);
+        }
+        let payload = JoinApprove { request_id }.to_bytes().map_err(protocol)?;
+        // Control events travel in the room log *unsealed*: an access point
+        // cannot open MLS, and it is the AP that must see the decision. Other
+        // members read the same plaintext event from the log.
+        let (raw, _decoded) = self.make_event(kind, payload, room_id, Some(room_id), now)?;
+        let targets = self.room_targets(&room_id)?;
+        let cert = self.device_cert(now)?;
+        let mut accepted = 0usize;
+        let mut attempted = 0usize;
+        let mut rejected = Vec::new();
+        for target in &targets {
+            let ep = Endpoint::from_hint(target);
+            attempted += 1;
+            let push = RoomPush {
+                room_id,
+                treaty: None,
+                events: vec![raw.clone()],
+            };
+            if let Ok(ack) = self.transport.room_push(&ep, &cert, &push) {
+                if ack.rejected.is_empty() {
+                    accepted += 1;
+                } else {
+                    rejected.extend(ack.rejected);
+                }
+            }
+        }
+        if accepted == 0 {
+            // Same durability rule as room_send: a decision that reached no
+            // access point is queued, not lost.
+            self.storage
+                .enqueue(&raw, &room_id, &targets, now, Some(&room_id))?;
+        }
+        Ok(JoinDecision {
+            accepted,
+            attempted,
+            rejected,
+            state: if kind == KIND_JOIN_APPROVE {
+                ao_core::wire::JOIN_APPROVED
+            } else {
+                ao_core::wire::JOIN_REJECTED
+            },
+        })
     }
 
     /// Decrypt a sealed room event into its inner {kind, body}. Plaintext
@@ -1695,7 +2048,7 @@ impl Client {
     /// remove later").
     pub fn rotate_home_ap(&mut self, new_hint: &[u8], now: u64) -> Result<Rotation> {
         let expires_at = self.attach_home_ap(new_hint, now)?;
-        let announced = self.announce_card(now)?;
+        let announced = self.announce_profile(now)?;
         Ok(Rotation {
             expires_at,
             home_aps: self.home_aps()?,
@@ -1731,7 +2084,7 @@ impl Client {
         let cert = self.device_cert(now)?;
         let redirect_sent = self.transport.credential(&ep, &cert, &cred).is_ok();
         self.set_home_aps(&aps)?;
-        let announced = self.announce_card(now)?;
+        let announced = self.announce_profile(now)?;
         Ok(Rotation {
             expires_at: pointer.expires_at,
             home_aps: aps,
@@ -1740,10 +2093,11 @@ impl Client {
         })
     }
 
-    /// Send a fresh card (with a new KeyPackage) to every known contact so they
-    /// learn the new address set (§11.1). Unreachable contacts keep the old
-    /// address and heal on the next card.
-    fn announce_card(&mut self, now: u64) -> Result<usize> {
+    /// Send a fresh card (with a new KeyPackage and the current profile) to
+    /// every known contact so they learn the new address set or display data
+    /// (§11.1). Unreachable contacts keep the old copy and heal on the next
+    /// card. Returns how many contacts accepted it.
+    pub fn announce_profile(&mut self, now: u64) -> Result<usize> {
         let mut sent = 0;
         let peers: Vec<host::Key32> = self
             .storage
@@ -2048,11 +2402,18 @@ impl Client {
         room_id: host::Key32,
         targets: &[Vec<u8>],
         cert: &DeviceCert,
+        started: u64,
     ) -> Vec<Vec<u8>> {
         let mut scored: Vec<(u64, usize, Vec<u8>)> = targets
             .iter()
             .enumerate()
             .map(|(i, t)| {
+                // Ranking is itself one RTT per source; stop asking when the
+                // pass budget is spent so a dead source cannot eat the whole
+                // window before the pull even starts.
+                if self.clock.now().saturating_sub(started) >= PULL_BUDGET_SECS {
+                    return (0, i, t.clone());
+                }
                 let ep = Endpoint::from_hint(t);
                 let size = self
                     .transport

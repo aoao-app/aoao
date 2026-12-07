@@ -313,6 +313,16 @@ pub struct ContactCard {
     /// MLS KeyPackage (§8.3), so a peer can add this device to a room without
     /// a separate out-of-band exchange. Absent before MLS is set up.
     pub key_package: Option<Vec<u8>>,
+    /// Field 9: a self-signed [`crate::profile::Profile`] describing the member
+    /// behind this card. The card carries the profile so a peer learns a
+    /// display name and avatar from the same exchange that teaches it the home
+    /// access points. Optional: cards written before this field existed still
+    /// parse and verify.
+    ///
+    /// The profile is inside the card's signed domain, so a card cannot be
+    /// taken apart and given somebody else's profile; the profile keeps its own
+    /// signature as well, which is what [`ContactCard::profile`] checks.
+    pub profile_raw: Option<Vec<u8>>,
     pub sig: [u8; 64],
 }
 
@@ -338,6 +348,9 @@ impl ContactCard {
         }
         if let Some(kp) = &self.key_package {
             entries.push((8, Value::Bytes(kp.clone())));
+        }
+        if let Some(p) = &self.profile_raw {
+            entries.push((9, Value::Bytes(p.clone())));
         }
         Value::int_map(entries)
     }
@@ -389,6 +402,10 @@ impl ContactCard {
                 None => None,
                 Some(x) => Some(x.as_bytes().ok_or(Error::BadField("key_package"))?.to_vec()),
             },
+            profile_raw: match v.get(9) {
+                None => None,
+                Some(x) => Some(x.as_bytes().ok_or(Error::BadField("profile"))?.to_vec()),
+            },
             sig: fixed64(v.get(5).ok_or(Error::BadField("sig"))?)?,
         })
     }
@@ -410,6 +427,20 @@ impl ContactCard {
     /// A card is stale once a newer version is seen for the same member.
     pub fn is_newer_than(&self, other: &ContactCard) -> bool {
         self.version > other.version
+    }
+
+    /// The carried profile, but only when it verifies and belongs to the card's
+    /// member. Both checks matter: the profile's own signature proves its
+    /// author, the member comparison proves the card did not carry somebody
+    /// else's profile. A malformed or foreign profile reads as `None`, so a
+    /// card stays usable for delivery even when its display data is bad.
+    pub fn profile(&self) -> Option<crate::profile::Profile> {
+        let raw = self.profile_raw.as_ref()?;
+        let profile = crate::profile::Profile::from_bytes(raw).ok()?;
+        if profile.member != self.member || profile.verify().is_err() {
+            return None;
+        }
+        Some(profile)
     }
 }
 
@@ -496,6 +527,7 @@ mod tests {
             version: 1,
             updated_at: 100,
             key_package: None,
+            profile_raw: None,
             sig: [0; 64],
         };
         card.sign(&key(1)).unwrap();
@@ -511,6 +543,63 @@ mod tests {
             version: 0,
             ..round.clone()
         }));
+    }
+
+    #[test]
+    fn contact_card_field_nine_carries_a_verified_profile() {
+        use crate::profile::{Avatar, Profile};
+        let member = key(4);
+        let mut profile = Profile {
+            version: 1,
+            member: member.verifying_key().to_bytes(),
+            display_name: "小明".into(),
+            avatar: Some(Avatar {
+                object_hash: [7; 32],
+                mime: "image/png".into(),
+                size: 2048,
+            }),
+            orgs: Vec::new(),
+            updated_at: 100,
+            sig: [0; 64],
+        };
+        profile.sign(&member).unwrap();
+        let mut card = ContactCard {
+            member: [0; 32],
+            home_ap_endpoints: vec![vec![0xaa; 32]],
+            push_endpoint: None,
+            version: 1,
+            updated_at: 100,
+            key_package: None,
+            profile_raw: Some(profile.to_bytes().unwrap()),
+            sig: [0; 64],
+        };
+        card.sign(&member).unwrap();
+        assert!(card.verify().is_ok());
+        assert_eq!(card.profile().as_ref(), Some(&profile));
+
+        // A card whose field 9 is somebody else's profile verifies (the card
+        // signature covers the bytes) but must not surface that profile.
+        let mut foreign = card.clone();
+        let mut other = profile.clone();
+        other.member = key(5).verifying_key().to_bytes();
+        other.sign(&key(5)).unwrap();
+        foreign.profile_raw = Some(other.to_bytes().unwrap());
+        foreign.sign(&member).unwrap();
+        assert!(foreign.profile().is_none());
+
+        // Field 9 is inside the signed domain: swapping it breaks the card.
+        let mut swapped = card.clone();
+        swapped.profile_raw = None;
+        assert!(matches!(swapped.verify(), Err(Error::BadSignature)));
+
+        // Cards without field 9 still parse and verify.
+        let mut bare = card.clone();
+        bare.profile_raw = None;
+        bare.sign(&member).unwrap();
+        let round = ContactCard::from_bytes(&bare.to_bytes().unwrap()).unwrap();
+        assert_eq!(round.profile_raw, None);
+        assert_eq!(round.profile(), None);
+        assert!(round.verify().is_ok());
     }
 
     #[test]

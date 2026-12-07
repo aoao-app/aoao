@@ -195,6 +195,7 @@ impl Client {
             version: 1,
             updated_at,
             key_package: None,
+            profile_raw: None,
             sig: [0; 64],
         };
         c.sign(&self.identity).map_err(Error::Session)?;

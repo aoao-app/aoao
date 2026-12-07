@@ -25,6 +25,7 @@ fn hex_of(b: &[u8]) -> String {
 const UNSIGNED: &str = "a90001015820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c02070381a20058200909090909090909090909090909090909090909090909090909090909090909010304000541a0061a6955b9000858200303030303030303030303030303030303030303030303030303030303030303095898a6005820fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618015820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c02000300041bffffffffffffffff055840a4953f67bae5ca5d110789e3a0b740bdab10142a32cf233710e94658d70d02e0ce8009ad8e380914df85884cc4f154895ce87b5b6d5170229336bd9adba76a00";
 const EVENT_ID: &str = "5336b88a42be813874e0f4c15696b82941f451b1712a36dce161dc2e1ccffaf6";
 const SIG: &str = "704a596c88ced884046410c94ba9aef772ecd7f90eef9a7190fcc15fb4094c84e674c35e28ce7501a62f8eab3b23c2b7ca590b36bc90080ee9162d81f7fa8a09";
+const CONTACT_CARD: &str = "a6005820db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d01835820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a15820a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a25820a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30301041a6955b900055840c95f6078351bf370cdaad419e0383fb20d388e487520f5cb01718d7f71579055d02c7cf5fadbeffac125fbb57c988ed809eaaa593a32666acaefdda271d1db020958b3a70001015820db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d026ce5908de78987e794a8e688b703a300582077777777777777777777777777777777777777777777777777777777777777770169696d6167652f706e67021910000480051a6955b9000658401657ee3e0d84e46aa3e5b7f74f37e17d25f60fe422d6a32b903ea9b882387f2decbad0d9e8f336b16a2f70806930de26ef46428321a75b5bf7a3e8957d275201";
 const MERKLE_ROOT: &str = "ca6b7b3e674ac86c1027b59c87c064fc3bc27b313294c75f83bd05fdd13f0dcf";
 const INCLUSION_3: &str = "fca89f57c9f8c8eb4047a7ff9d333acf9e0f3384b20b255bceab0f216dcca267,60a53eed0de87a90c8e59427c59c46253c33a76a09502a51801300927b7e6bdc,f58aaab46122102d66b00c5eb50b13dd763b5f800139b424fda8b1cacae1408a";
 const CONSISTENCY_5_8: &str = "ea9fc1a1b6e191b460d0d6306e3e870c173f39330f13cda1b70cfc72bdc398ba,8f1593cb92f429d9340b9bbc1f0bb122adf8026c42a4a42142e2168931727236,398ebdeb46e179eeffacef4635fd30410954e169b88e22741fa96cffb1022a85,bdd1c5ff55b19cb6b0e7c761bf9a6ccaa27fbbfc07b74f1fabb6e911a0bd2ab3";
@@ -35,6 +36,25 @@ fn tree() -> merkle::Tree {
             .map(|i| format!("leaf-{i}").into_bytes())
             .collect::<Vec<_>>(),
     )
+}
+
+#[test]
+fn contact_card_bytes_match_published_vector() {
+    // Field 9 carries a self-signed profile, so this pins both the card format
+    // and the fact that a profile is inside the card's signed domain.
+    let raw = hex(CONTACT_CARD);
+    let card = ao_core::session::ContactCard::from_bytes(&raw).expect("card parses");
+    assert_eq!(
+        card.to_bytes().unwrap(),
+        raw,
+        "re-encoding is byte-identical"
+    );
+    assert!(card.verify().is_ok(), "published card verifies");
+    assert_eq!(card.home_ap_endpoints.len(), 3);
+    let profile = card.profile().expect("field 9 carries a valid profile");
+    assert_eq!(profile.member, card.member);
+    assert_eq!(profile.display_name, "名片用户");
+    assert!(profile.verify().is_ok());
 }
 
 #[test]
