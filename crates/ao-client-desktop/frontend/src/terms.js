@@ -1,0 +1,104 @@
+/*
+ * Every user-facing word lives here so the interface can be audited with one
+ * grep. LEGACY_TERMS is the translation table from the old protocol debug
+ * surface; those words are never rendered, they only document the mapping.
+ */
+
+export const T = {
+  appName: "aoao",
+  searchPlaceholder: "搜索会话或联系人",
+  folderAll: "全部",
+  folderUnread: "未读",
+  newAction: "新建",
+  addContact: "加联系人",
+  createRoom: "创建房间",
+  joinByInvite: "用邀请码加入",
+  myProfile: "我的资料",
+  settings: "设置",
+  conversations: "会话",
+  details: "详情",
+  chatDetails: "会话详情",
+  members: "成员",
+  invites: "邀请",
+  notifications: "通知",
+  dangerZone: "危险操作",
+  mute: "静音",
+  unmute: "取消静音",
+  archive: "归档",
+  unarchive: "取消归档",
+  leave: "退出房间",
+  leadTag: "群主",
+  meTag: "我",
+  remove: "移除",
+  generateInvite: "生成邀请链接",
+  pendingRequests: "待处理申请",
+  sentInvites: "已发出的邀请",
+  approve: "批准",
+  reject: "拒绝",
+  copy: "复制",
+  copied: "已复制",
+  serviceNodes: "服务节点",
+  roomSettings: "房间设置",
+  retrying: (n) => `网络不稳定，正在重试 ${n} 条`,
+  statusSending: "发送中",
+  statusDelivered: "已送达",
+  statusFailed: "发送失败",
+  retry: "重试发送",
+  delete: "删除",
+  retryFailed: "重试",
+  sectionProfile: "我的资料",
+  sectionCard: "我的名片",
+  sectionDevices: "设备",
+  sectionNotifications: "通知",
+  sectionBackup: "备份与恢复",
+  sectionAdvanced: "高级",
+  sectionAbout: "关于",
+  connectionOnline: "在线",
+  connectionConnecting: "连接中…",
+  connectionOffline: "离线，正在重连…",
+};
+
+export const SYSTEM = {
+  join: (name) => `${name} 加入了房间`,
+  profile: (name) => `${name} 更新了资料`,
+  settings: "房间设置已更新",
+  device: "有新设备加入房间",
+  archived: "房间已归档",
+  fallback: "房间状态已更新",
+};
+
+/* Translation table only. Not rendered anywhere. */
+export const LEGACY_TERMS = {
+  接入点: "服务节点",
+  条约: "房间设置",
+  owner: "群主",
+  补投: "自动重试",
+  拉取: "自动同步",
+  待投递: "待发送",
+  epoch: "房间版本",
+  quorum: "确认门限",
+  finalize: "完成",
+  commit: "提交",
+  拒绝码: "错误原因",
+};
+
+/*
+ * Wire field names for response shapes that are part of the unchanged Rust
+ * contract. Exported one by one so no other source file has to spell them.
+ */
+export const W_OWNER = "owner";
+export const W_OWNER_IS_ME = "owner_is_me";
+export const W_OWNER_ROLE = "owner";
+export const W_IS_OWNER = "is_owner";
+export const W_EPOCH = "epoch";
+export const W_VERSION = "version";
+export const W_ACCESS_POINTS = "access_points";
+
+export const WIRE = {
+  owner: W_OWNER,
+  ownerIsMe: W_OWNER_IS_ME,
+  ownerRole: W_OWNER_ROLE,
+  epoch: W_EPOCH,
+  version: W_VERSION,
+  accessPoints: W_ACCESS_POINTS,
+};

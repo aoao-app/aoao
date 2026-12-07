@@ -1,128 +1,155 @@
 <script setup>
-import { computed } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import Avatar from "./Avatar.vue";
+import { T } from "../terms.js";
 import {
-  displayName,
-  openDrawer,
-  pendingApprovals,
-  requestCount,
-  roomName,
+  listTime,
+  openDialog,
+  openSettings,
   select,
   sessions,
   state,
-  submittedApplications,
-  withdrawApplication,
-  toast,
+  unreadTotal,
 } from "../store.js";
 
-const selected = computed(() => state.selection);
+const menuEl = ref(null);
 
-function initials(name) {
-  const text = String(name || "?");
-  return text.slice(0, 1).toUpperCase();
-}
+const meName = computed(() => state.identity?.display_name || "我");
+const visible = computed(() =>
+  state.folder === "unread" ? sessions.value.filter((row) => row.unread > 0) : sessions.value,
+);
+const searching = computed(() => Boolean(state.search.trim()));
+const hasAny = computed(() => state.rooms.length > 0 || state.contacts.length > 0);
 
-function isActive(row) {
-  return selected.value.kind === row.kind && selected.value.id === row.id;
-}
+const connectionText = computed(() => {
+  if (state.connection === "connecting") return T.connectionConnecting;
+  if (state.connection === "offline") return T.connectionOffline;
+  return "";
+});
 
-async function openApproval(invite) {
-  await select("room", invite.room_id);
-  openDrawer("invites");
-}
-
-async function openApplication(app) {
-  if (state.rooms.some((r) => r.room_id === app.room_id)) {
-    await select("room", app.room_id);
-    openDrawer("invites");
-  } else {
-    toast("房间尚未加入：等待 owner 批准后才会出现在会话列表");
+function onDocumentClick(event) {
+  if (state.plusOpen && menuEl.value && !menuEl.value.contains(event.target)) {
+    state.plusOpen = false;
   }
 }
 
-async function withdraw(app) {
-  await withdrawApplication(app.id);
-  toast("已撤回本地申请记录");
+function open(kind, id) {
+  select(kind, id);
 }
+
+onMounted(() => document.addEventListener("mousedown", onDocumentClick));
+onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick));
 </script>
 
 <template>
-  <aside class="rail">
+  <aside class="rail" aria-label="会话列表">
     <div class="rail-head">
-      <div class="search">
-        <span class="icon-left" aria-hidden="true">⌕</span>
-        <input
-          v-model="state.search"
-          type="search"
-          placeholder="搜索本地会话与联系人"
-          aria-label="搜索本地会话与联系人"
-        />
+      <div v-if="connectionText" class="conn" role="status" aria-live="polite">
+        <span class="conn-dot" :class="state.connection"></span>
+        <span>{{ connectionText }}</span>
+      </div>
+
+      <div class="rail-top">
+        <label class="search">
+          <span class="icon-left" aria-hidden="true">⌕</span>
+          <input
+            v-model="state.search"
+            type="search"
+            :placeholder="T.searchPlaceholder"
+            :aria-label="T.searchPlaceholder"
+            autocomplete="off"
+          />
+        </label>
+
+        <div ref="menuEl" class="new-wrap">
+          <button
+            class="icon plus"
+            :aria-label="T.newAction"
+            aria-haspopup="menu"
+            :aria-expanded="state.plusOpen"
+            @click="state.plusOpen = !state.plusOpen"
+          >
+            ＋
+          </button>
+          <div v-if="state.plusOpen" class="menu" role="menu">
+            <button role="menuitem" @click="openDialog('add-contact')">{{ T.addContact }}</button>
+            <button role="menuitem" @click="openDialog('new-room')">{{ T.createRoom }}</button>
+            <button role="menuitem" @click="openDialog('join')">{{ T.joinByInvite }}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="folders" role="tablist" :aria-label="T.conversations">
+        <button
+          class="folder"
+          :class="{ active: state.folder === 'all' }"
+          role="tab"
+          :aria-selected="state.folder === 'all'"
+          @click="state.folder = 'all'"
+        >
+          {{ T.folderAll }}
+        </button>
+        <button
+          class="folder"
+          :class="{ active: state.folder === 'unread' }"
+          role="tab"
+          :aria-selected="state.folder === 'unread'"
+          @click="state.folder = 'unread'"
+        >
+          {{ T.folderUnread }}
+          <span v-if="unreadTotal > 0" class="folder-count">{{ unreadTotal > 99 ? "99+" : unreadTotal }}</span>
+        </button>
       </div>
     </div>
 
     <div class="rail-scroll">
-      <template v-if="requestCount > 0">
-        <div class="section-title">
-          <span>请求</span>
-          <span class="count">{{ requestCount }}</span>
-        </div>
-        <div class="list">
-          <button
-            v-for="inv in pendingApprovals"
-            :key="`p-${inv.id}`"
-            class="session"
-            @click="openApproval(inv)"
-          >
-            <span class="avatar">审</span>
-            <span class="meta">
-              <span class="name">{{ displayName(inv.invitee) }}</span>
-              <span class="sub">申请加入「{{ roomName(inv.room_id) }}」· 等待你批准</span>
-            </span>
-          </button>
-          <div v-for="app in submittedApplications" :key="`a-${app.id}`" class="session">
-            <span class="avatar">申</span>
-            <span class="meta">
-              <button class="name ghost" style="padding: 0; border: 0; background: none" @click="openApplication(app)">
-                {{ roomName(app.room_id) }}
-              </button>
-              <span class="sub">已提交 · 等待 owner 审批</span>
-            </span>
-            <button class="ghost small" @click="withdraw(app)">撤回</button>
-          </div>
-        </div>
-      </template>
-
-      <div class="section-title">
-        <span>会话</span>
-        <span class="muted">{{ sessions.length }}</span>
-      </div>
-
-      <div v-if="sessions.length === 0" class="rail-empty">
-        <p v-if="state.search.trim()">本地没有匹配的会话。用对方的名片添加联系人。</p>
-        <p v-else>还没有会话。用对方的名片添加联系人，或创建 / 加入一个房间。</p>
+      <div v-if="visible.length === 0" class="rail-empty">
+        <template v-if="searching">
+          <p>本地没有匹配的会话或联系人。</p>
+          <button class="ghost small" @click="openDialog('add-contact')">用名片添加联系人</button>
+        </template>
+        <template v-else-if="state.folder === 'unread'">
+          <p>没有未读消息。</p>
+        </template>
+        <template v-else>
+          <p>{{ hasAny ? "还没有会话。" : "还没有会话，先添加联系人或创建房间。" }}</p>
+        </template>
       </div>
 
       <button
-        v-for="row in sessions"
+        v-for="row in visible"
         :key="`${row.kind}-${row.id}`"
         class="session"
-        :class="{ active: isActive(row), archived: row.archived }"
-        @click="select(row.kind, row.id)"
+        :class="{ active: state.selection.kind === row.kind && state.selection.id === row.id, archived: row.archived }"
+        :aria-label="`${row.name}，${row.preview}`"
+        @click="open(row.kind, row.id)"
       >
-        <span class="avatar">{{ initials(row.name) }}</span>
-        <span class="meta">
-          <span class="name">
-            {{ row.name }}
-            <span v-if="row.archived" class="pill">已归档</span>
+        <Avatar :name="row.name" :seed="row.id" :size="52" />
+        <span class="session-meta">
+          <span class="session-line">
+            <span class="session-name">{{ row.name }}</span>
+            <span class="session-time">{{ row.ts ? listTime(row.ts) : "" }}</span>
           </span>
-          <span class="sub">{{ row.sub }}</span>
+          <span class="session-line">
+            <span class="session-preview">{{ row.preview }}</span>
+            <span v-if="row.unread > 0" class="unread" :class="{ muted: row.muted }">
+              {{ row.unread > 99 ? "99+" : row.unread }}
+            </span>
+          </span>
         </span>
-        <span v-if="row.kind === 'room' && row.owner" class="pill owner">owner</span>
-        <span v-else-if="row.kind === 'room'" class="pill lock" aria-label="端到端加密">🔒</span>
       </button>
+    </div>
 
-      <div v-if="submittedApplications.length > 0" class="rail-empty">
-        已提交的加入申请不会出现在会话列表，owner 批准后才会加入。
-      </div>
+    <div class="rail-foot">
+      <button class="me" :aria-label="`${T.myProfile}：${meName}`" @click="openSettings('profile')">
+        <Avatar :name="meName" :seed="state.identity?.address || meName" :size="38" />
+        <span class="me-meta">
+          <span class="me-name">{{ meName }}</span>
+          <span class="me-sub">{{ T.myProfile }}</span>
+        </span>
+        <span class="me-chev" aria-hidden="true">›</span>
+      </button>
+      <span class="conn-dot rail-dot" :class="state.connection" :title="connectionText || T.connectionOnline"></span>
     </div>
   </aside>
 </template>

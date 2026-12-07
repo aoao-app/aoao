@@ -1,100 +1,91 @@
 <script setup>
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
-  displayName,
+  clockTime,
+  dismissMessage,
+  displayNameOf,
   isMine,
-  messageDetail,
   messageState,
-  stampMs,
+  retryMessage,
+  systemText,
 } from "../store.js";
+import { T } from "../terms.js";
 
 const props = defineProps({
   message: { type: Object, required: true },
+  showName: { type: Boolean, default: false },
+  grouped: { type: Boolean, default: false },
 });
 
-const open = ref(false);
+const rootEl = ref(null);
+const menuOpen = ref(false);
 
 const mine = computed(() => isMine(props.message));
 const status = computed(() => messageState(props.message));
-const detail = computed(() => (open.value ? messageDetail(props.message) : null));
-
-const systemLabel = computed(() => {
-  switch (props.message.kind) {
-    case 3:
-      return "条约已更新";
-    case 8:
-      return "成员加入已审批";
-    case 24:
-      return "有设备加入房间";
-    default:
-      return null;
-  }
-});
+const system = computed(() => Number(props.message.kind) !== 0);
+const author = computed(() => displayNameOf(props.message.writer));
 
 const statusText = computed(() => {
-  if (status.value === "sending") return "发送中";
-  if (status.value === "rejected") return "被拒绝";
-  return "已送达";
+  if (status.value === "sending") return T.statusSending;
+  if (status.value === "failed") return T.statusFailed;
+  return T.statusDelivered;
 });
 
-const statusIcon = computed(() => {
-  if (status.value === "sending") return "◷";
-  if (status.value === "rejected") return "⊘";
-  return "✓";
-});
-
-function toggle() {
-  open.value = !open.value;
+function onDocumentClick(event) {
+  if (menuOpen.value && rootEl.value && !rootEl.value.contains(event.target)) {
+    menuOpen.value = false;
+  }
 }
+
+function retry() {
+  menuOpen.value = false;
+  retryMessage(props.message);
+}
+
+function remove() {
+  menuOpen.value = false;
+  dismissMessage(props.message);
+}
+
+onMounted(() => document.addEventListener("mousedown", onDocumentClick));
+onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick));
 </script>
 
 <template>
-  <div v-if="systemLabel" class="system-row" role="note">
-    <span>{{ systemLabel }}</span>
-    <span class="muted small">#{{ message.seq }}</span>
-  </div>
+  <div v-if="system" class="system" role="note">{{ systemText(message) }}</div>
 
-  <div v-else class="message" :class="{ mine }">
-    <div class="who">
-      {{ mine ? "我" : displayName(message.writer) }}
-      <span class="muted">· #{{ message.seq }}</span>
-    </div>
-    <div class="bubble">{{ message.text }}</div>
-
-    <div class="message-foot">
-      <button
-        v-if="mine && status"
-        class="status-badge"
-        :class="status"
-        :aria-expanded="open"
-        :aria-label="`${statusText}，查看消息详情`"
-        @click="toggle"
-      >
-        <span aria-hidden="true">{{ statusIcon }}</span>
-        <span>{{ statusText }}</span>
-      </button>
-      <button
-        v-else
-        class="status-badge"
-        :aria-expanded="open"
-        aria-label="查看消息详情"
-        @click="toggle"
-      >
-        详情
-      </button>
-    </div>
-
-    <div v-if="detail" class="msg-detail" role="group" aria-label="消息详情">
-      <div v-if="detail.confirmed > 0">已由 {{ detail.confirmed }} 个接入点确认</div>
-      <div v-else>暂无接入点确认记录</div>
-      <div v-if="detail.accepted !== null">
-        投递结果：{{ detail.accepted }} / {{ detail.attempted }} 个接入点接受
+  <div
+    v-else
+    ref="rootEl"
+    class="msg"
+    :class="{ mine, grouped, failed: status === 'failed' }"
+  >
+    <div class="bubble">
+      <div v-if="showName" class="msg-author">{{ author }}</div>
+      <div class="msg-text">{{ message.text }}</div>
+      <div class="msg-meta">
+        <span class="msg-time">{{ clockTime(message.received_at) }}</span>
+        <template v-if="mine && status">
+          <span v-if="status === 'sending'" class="spinner" role="img" :aria-label="statusText"></span>
+          <span v-else-if="status === 'delivered'" class="tick" role="img" :aria-label="statusText">✓</span>
+          <template v-else>
+            <span class="msg-fail-text">{{ statusText }}</span>
+            <button
+              class="fail"
+              :aria-label="`${statusText}，打开操作菜单`"
+              aria-haspopup="menu"
+              :aria-expanded="menuOpen"
+              @click="menuOpen = !menuOpen"
+            >
+              !
+            </button>
+          </template>
+        </template>
       </div>
-      <div v-if="detail.attempts > 0">重试次数：{{ detail.attempts }}</div>
-      <div v-if="detail.nextTryAt > 0">下次重试：{{ stampMs(detail.nextTryAt * 1000) }}</div>
-      <div v-if="detail.rejected.length">拒绝码：<span class="mono">{{ detail.rejected.join(", ") }}</span></div>
-      <div v-for="(err, i) in detail.errors" :key="i">接入点错误：{{ err }}</div>
-      <div v-if="detail.state === 'sending'" class="warn">已排队，等待接入点可达</div>
+    </div>
+    <div v-if="menuOpen && status === 'failed'" class="retry-menu" role="menu">
+      <button role="menuitem" @click="retry">{{ T.retryFailed }}</button>
+      <button role="menuitem" class="menu-danger" @click="remove">{{ T.delete }}</button>
     </div>
   </div>
 </template>

@@ -1,15 +1,22 @@
 import { computed, reactive } from "vue";
+import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
 
 /*
  * Single source of truth for the desktop surface.
  *
- * The WebView never sees keys: every call below is one of the semantic Tauri
- * commands in src/main.rs. Anything that is presentation-only (room names,
- * invite bookkeeping, last successful delivery time) lives in localStorage,
- * because the protocol has no field for it.
+ * Only presentation preferences live in localStorage: local room titles, mute
+ * flags, per-session read marks, local archive flags, notification preference,
+ * the optional bio field and the last successful sync time. Everything else
+ * (identity, contacts, rooms, outbox, members, pending requests) comes from the
+ * IPC surface on every snapshot.
+ *
+ * Network calls never block rendering: sends echo a local bubble immediately,
+ * selection changes render before history arrives, and a refresh that is
+ * already running is skipped instead of queued.
  */
 
-const LS_KEY = "aoao.ui.v1";
+const LS_KEY = "aoao.ui.v2";
+const CALL_TIMEOUT_MS = 8000;
 
 function readPrefs() {
   try {
@@ -23,16 +30,16 @@ function readPrefs() {
 }
 
 const saved = readPrefs();
+const asObject = (v) => (v && typeof v === "object" ? v : {});
 
 export const prefs = reactive({
-  roomNames: saved.roomNames && typeof saved.roomNames === "object" ? saved.roomNames : {},
-  invites: Array.isArray(saved.invites) ? saved.invites : [],
-  applications: Array.isArray(saved.applications) ? saved.applications : [],
-  sendNotes: saved.sendNotes && typeof saved.sendNotes === "object" ? saved.sendNotes : {},
-  attachments: saved.attachments && typeof saved.attachments === "object" ? saved.attachments : {},
-  lastDeliveryAt: Number(saved.lastDeliveryAt || 0),
-  failures: Number(saved.failures || 0),
-  mutedRooms: saved.mutedRooms && typeof saved.mutedRooms === "object" ? saved.mutedRooms : {},
+  roomNames: asObject(saved.roomNames),
+  mutedRooms: asObject(saved.mutedRooms),
+  lastReadAt: asObject(saved.lastReadAt),
+  archivedRooms: asObject(saved.archivedRooms),
+  hidePreview: saved.hidePreview !== false,
+  bio: typeof saved.bio === "string" ? saved.bio : "",
+  lastSyncAt: Number(saved.lastSyncAt || 0),
 });
 
 export function savePrefs() {
@@ -45,24 +52,39 @@ export function savePrefs() {
 
 export const state = reactive({
   ready: false,
-  notice: "",
   identity: null,
   contacts: [],
   rooms: [],
+  recent: [],
   outbox: [],
   outboxLen: 0,
+  sendResults: {},
+  deliveredEvents: {},
+  lastBySession: {},
+  hiddenEvents: {},
   selection: { kind: null, id: null },
   messages: [],
   messagesFor: null,
   loadingMessages: false,
-  drawer: { open: false, tab: "members" },
+  optimistic: [],
+  view: "chat",
+  settingsSection: "profile",
+  drawer: { open: false, loading: false, treaty: null, pending: [] },
   dialog: null,
   dialogPayload: {},
   plusOpen: false,
   search: "",
-  toast: { text: "", kind: "info", at: 0 },
+  folder: "all",
+  memberNames: {},
+  roomTitles: {},
+  // Links generated in this session; they are not persisted.
+  sentInvites: [],
+  serviceNodes: [],
   previewMode: false,
-  busy: "",
+  connection: "connecting",
+  failStreak: 0,
+  refreshing: false,
+  toast: { text: "", kind: "info", at: 0 },
 });
 
 let toastTimer = 0;
@@ -75,16 +97,208 @@ export function toast(text, kind = "info") {
   }, kind === "error" ? 7000 : 3800);
 }
 
-export function notify(text) {
-  state.notice = text;
-}
+/* ---- IPC ------------------------------------------------------------- */
 
 const ipc = () => window.__TAURI__?.core?.invoke;
+
+function withTimeout(promise, ms = CALL_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      const err = new Error("IPC timeout");
+      err.timeout = true;
+      reject(err);
+    }, ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export async function call(cmd, args = {}) {
   const invoke = ipc();
   if (!invoke) throw new Error("桌面后端不可用（请用 Tauri 应用打开）");
-  return invoke(cmd, args);
+  return withTimeout(invoke(cmd, args));
+}
+
+/* ---- core events ----------------------------------------------------- */
+
+const CORE_EVENT_NAMES = [
+  "OutboxFailed",
+  "OutboxDelivered",
+  "OutboxQueued",
+  "OutboxRetry",
+  "MessageReceived",
+  "RoomEvent",
+];
+
+let unlistenCore = null;
+
+function coreEventKind(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  const direct = payload.kind ?? payload.type ?? payload.tag ?? payload.variant;
+  if (typeof direct === "string" && direct) {
+    const match = CORE_EVENT_NAMES.find((name) => name.toLowerCase() === direct.toLowerCase());
+    return match || direct;
+  }
+  for (const name of CORE_EVENT_NAMES) {
+    if (payload[name] !== undefined) return name;
+  }
+  return "";
+}
+
+function coreEventData(payload, kind) {
+  if (kind && payload && payload[kind] !== undefined) return payload[kind] || {};
+  return payload?.data ?? payload?.payload ?? payload ?? {};
+}
+
+function markDeliveryFailed(eventId) {
+  if (!eventId) return;
+  const local = state.optimistic.find((m) => m.event_id === eventId);
+  if (local) local.status = "failed";
+  delete state.deliveredEvents[eventId];
+  state.sendResults[eventId] = { state: "queued", accepted: 0 };
+  toast("有消息发送失败，可点红色感叹号重试", "error");
+}
+
+function markDelivered(eventId) {
+  if (!eventId) return;
+  for (const local of state.optimistic) {
+    if (local.event_id === eventId) local.status = "delivered";
+  }
+  delete state.sendResults[eventId];
+  state.deliveredEvents[eventId] = true;
+  const before = state.outbox.length;
+  state.outbox = state.outbox.filter((row) => row.event !== eventId);
+  if (state.outbox.length < before) {
+    state.outboxLen = Math.max(0, state.outboxLen - 1);
+  }
+}
+
+let outboxInFlight = false;
+
+async function refreshOutbox() {
+  if (outboxInFlight) return;
+  outboxInFlight = true;
+  try {
+    const rows = await call("outbox_items");
+    if (Array.isArray(rows)) {
+      state.outbox = rows;
+      state.outboxLen = Math.max(state.outboxLen, rows.length);
+    }
+  } catch {
+    /* the retry banner and event path still work without the row list */
+  } finally {
+    outboxInFlight = false;
+  }
+}
+
+let recentInFlight = false;
+let recentTimer = 0;
+let recentPrimed = false;
+
+async function refreshRecent() {
+  if (recentInFlight) return;
+  recentInFlight = true;
+  try {
+    const rows = await call("recent_messages", { limit: 100 });
+    if (Array.isArray(rows)) {
+      state.recent = rows;
+      recentPrimed = true;
+    }
+  } catch {
+    /* previews keep the last known rows */
+  } finally {
+    recentInFlight = false;
+  }
+}
+
+function scheduleRecent() {
+  window.clearTimeout(recentTimer);
+  recentTimer = window.setTimeout(() => void refreshRecent(), 500);
+}
+
+async function resolveFailedLocal(localId) {
+  const known = state.outbox.find((item) => Number(item.id) === Number(localId));
+  if (known?.event) {
+    markDeliveryFailed(known.event);
+    return;
+  }
+  try {
+    const rows = await call("outbox_items");
+    if (Array.isArray(rows)) {
+      state.outbox = rows;
+      state.outboxLen = Math.max(state.outboxLen, rows.length);
+      const row = rows.find((item) => Number(item.id) === Number(localId));
+      if (row?.event) {
+        markDeliveryFailed(row.event);
+        return;
+      }
+    }
+  } catch {
+    /* fall through to the generic toast */
+  }
+  toast("有消息暂时未能送达，稍后自动重试", "error");
+}
+
+export function handleCoreEvent(payload) {
+  const kind = coreEventKind(payload);
+  const data = coreEventData(payload, kind);
+  const eventId = String(data.event ?? data.event_id ?? data.eventId ?? "");
+  const localId = Number(data.local_id ?? data.localId ?? 0);
+  if (/failed|rejected|undeliverable/i.test(kind)) {
+    if (eventId) markDeliveryFailed(eventId);
+    else if (localId) void resolveFailedLocal(localId);
+    else toast("有消息暂时未能送达，稍后自动重试", "error");
+  } else if (/delivered|sent|acked|success/i.test(kind)) {
+    markDelivered(eventId);
+  }
+  if (/received/i.test(kind)) scheduleRecent();
+  // Structural events can change lists, history or the retry banner. The
+  // refresh guard folds bursts into one snapshot pass.
+  void refresh();
+}
+
+async function subscribeCoreEvents() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen || unlistenCore) return;
+  try {
+    const registration = listen("aoao://core-event", (event) =>
+      handleCoreEvent(event?.payload ?? event),
+    );
+    unlistenCore = await withTimeout(registration, 3000);
+  } catch {
+    /* older host without the event bridge keeps the polling fallback */
+  }
+}
+
+export function stopCoreEvents() {
+  if (typeof unlistenCore === "function") {
+    try {
+      unlistenCore();
+    } catch {
+      /* noop */
+    }
+  }
+  unlistenCore = null;
+}
+
+export function dismissMessage(message) {
+  if (!message) return;
+  if (message.event_id) state.hiddenEvents[message.event_id] = true;
+  if (message.local) {
+    state.optimistic = state.optimistic.filter((m) => m !== message);
+  }
+}
+
+function isUnknownCommand(error) {
+  return /not found|not implemented|unknown command|命令不存在|未实现/i.test(String(error));
 }
 
 export async function boot() {
@@ -95,47 +309,156 @@ export async function boot() {
       state.previewMode = true;
     } else {
       toast("桌面后端不可用：请通过桌面应用启动", "error");
+      state.ready = true;
       return;
     }
   }
   try {
     state.identity = await call("identity_status");
-    await refresh();
+  } catch {
+    state.connection = "offline";
+  } finally {
     state.ready = true;
-  } catch (e) {
-    toast(`初始化失败：${e}`, "error");
   }
-  window.setInterval(() => {
-    refresh().catch(() => {});
-  }, 5000);
+  await subscribeCoreEvents();
+  if (state.previewMode) toast("预览数据：示例会话");
+  await refresh();
+  startLoop();
+}
+
+/* ---- snapshot refresh ------------------------------------------------ */
+
+let snapshotSupported = true;
+let refreshInFlight = false;
+let loopTimer = 0;
+let loopStarted = false;
+const titleAttempts = new Set();
+
+function applyLists({ identity, contacts, rooms, outboxLen, recent, outbox }) {
+  if (identity) state.identity = identity;
+  state.contacts = Array.isArray(contacts) ? contacts : state.contacts;
+  state.rooms = Array.isArray(rooms) ? rooms : state.rooms;
+  state.outboxLen = Number(outboxLen) || 0;
+  if (Array.isArray(recent)) {
+    state.recent = recent;
+    recentPrimed = true;
+  }
+  if (Array.isArray(outbox)) state.outbox = outbox;
+  else if (state.outboxLen === 0) state.outbox = [];
+  for (const c of state.contacts) {
+    if (c.display_name) state.memberNames[c.address] = c.display_name;
+  }
+  prefs.lastSyncAt = Date.now();
+  savePrefs();
+}
+
+async function readSnapshot() {
+  if (snapshotSupported) {
+    try {
+      const snap = await call("snapshot");
+      if (snap && typeof snap === "object") {
+        applyLists({
+          identity: snap.identity,
+          contacts: snap.contacts,
+          rooms: snap.rooms,
+          outboxLen: snap.outbox_len ?? snap.outboxLen,
+          recent: snap.recent,
+          outbox: snap.outbox,
+        });
+        return;
+      }
+    } catch (error) {
+      if (error.timeout) throw error;
+      if (!isUnknownCommand(error)) throw error;
+      snapshotSupported = false;
+    }
+  }
+  // Fallback for a backend without the combined command. One pass, still
+  // single-flight and timeout-bounded.
+  const [contacts, rooms, outboxLen, outbox, recent] = await Promise.all([
+    call("list_contacts"),
+    call("list_rooms"),
+    call("outbox_len"),
+    call("outbox_items"),
+    call("recent_messages", { limit: 200 }),
+  ]);
+  applyLists({ contacts, rooms, outboxLen, outbox, recent });
 }
 
 export async function refresh() {
-  const [contacts, rooms, outbox, outboxLen] = await Promise.all([
-    call("list_contacts"),
-    call("list_rooms"),
-    call("outbox_items"),
-    call("outbox_len"),
-  ]);
-  state.contacts = contacts;
-  state.rooms = rooms;
-  state.outbox = outbox;
-  state.outboxLen = outboxLen;
-  if (state.selection.kind) await loadMessages();
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  state.refreshing = true;
+  try {
+    await readSnapshot();
+    state.connection = "online";
+    state.failStreak = 0;
+    if (!recentPrimed) void refreshRecent();
+    if (state.outboxLen > 0 && state.outbox.length !== state.outboxLen) {
+      void refreshOutbox();
+    }
+    hydrateRoomTitles();
+    if (state.selection.kind) void loadMessages();
+  } catch (error) {
+    state.failStreak += 1;
+    state.connection = error.timeout ? "connecting" : "offline";
+    if (state.failStreak === 1) {
+      toast(error.timeout ? "连接中…稍后自动重试" : "暂时无法同步，稍后自动重试", "error");
+    }
+  } finally {
+    refreshInFlight = false;
+    state.refreshing = false;
+  }
 }
 
-/* ---- derived --------------------------------------------------------- */
+function nextDelay() {
+  if (state.failStreak === 0) return 5000;
+  if (state.failStreak === 1) return 15000;
+  return 30000;
+}
 
-const shortAddr = (addr) => {
-  const s = String(addr || "");
-  if (s.length <= 14) return s;
-  return `${s.slice(0, 8)}…${s.slice(-4)}`;
-};
+function scheduleNext(ms) {
+  window.clearTimeout(loopTimer);
+  loopTimer = window.setTimeout(async () => {
+    await refresh();
+    scheduleNext(nextDelay());
+  }, ms);
+}
 
-export const displayName = (addr) => shortAddr(addr);
+function startLoop() {
+  if (loopStarted) return;
+  loopStarted = true;
+  scheduleNext(5000);
+}
+
+export function stopLoop() {
+  window.clearTimeout(loopTimer);
+  loopStarted = false;
+}
+
+/* ---- names / titles -------------------------------------------------- */
+
+export function displayNameOf(address) {
+  const addr = String(address || "");
+  if (state.identity && addr === state.identity.address) {
+    return state.identity.display_name || "我";
+  }
+  const contact = state.contacts.find((c) => c.address === addr);
+  if (contact?.display_name) return contact.display_name;
+  if (state.memberNames[addr]) return state.memberNames[addr];
+  return "成员";
+}
+
+function rememberMembers(rows) {
+  for (const row of rows || []) {
+    if (!row?.address) continue;
+    const label = row.display_name || state.memberNames[row.address];
+    if (label) state.memberNames[row.address] = label;
+  }
+}
 
 export function roomName(roomId) {
-  return prefs.roomNames[roomId] || `房间 ${String(roomId).slice(0, 6)}`;
+  return prefs.roomNames[roomId] || state.roomTitles[roomId] || "群聊";
 }
 
 export function setRoomName(roomId, name) {
@@ -145,39 +468,119 @@ export function setRoomName(roomId, name) {
   savePrefs();
 }
 
+function titleFromMembers(rows) {
+  const others = (rows || [])
+    .filter((m) => !m.is_me)
+    .map((m) => m.display_name || state.memberNames[m.address])
+    .filter(Boolean);
+  if (others.length === 0) return "群聊";
+  if (others.length === 1) return `${others[0]}的群聊`;
+  return others.slice(0, 2).join("、");
+}
+
+async function hydrateRoomTitles() {
+  for (const room of state.rooms) {
+    const id = room.room_id;
+    if (state.roomTitles[id] || titleAttempts.has(id)) continue;
+    titleAttempts.add(id);
+    try {
+      const treaty = await call("room_treaty", { roomId: id });
+      rememberMembers(treaty?.members);
+      const title = titleFromMembers(treaty?.members);
+      if (title) state.roomTitles[id] = title;
+    } catch {
+      /* title stays as the local fallback */
+    }
+  }
+}
+
+/* ---- sessions -------------------------------------------------------- */
+
 export const roomsById = computed(() => {
   const map = new Map();
-  for (const r of state.rooms) map.set(r.room_id, r);
+  for (const room of state.rooms) map.set(room.room_id, room);
   return map;
 });
 
+const sessionKey = (kind, id) => `${kind}:${id}`;
+
+function recentFor(kind, id) {
+  return state.recent.find((m) =>
+    kind === "room" ? m.room === id : !m.room && m.writer === id,
+  );
+}
+
+function lastFor(kind, id) {
+  const key = sessionKey(kind, id);
+  const cached = state.lastBySession?.[key];
+  const recent = recentFor(kind, id);
+  if (!cached) return recent;
+  if (!recent) return cached;
+  return cached.received_at >= recent.received_at ? cached : recent;
+}
+
+function previewOf(message) {
+  if (!message) return "还没有消息";
+  if (message.kind !== 0) return systemText(message);
+  return String(message.text || "").replace(/\s+/g, " ").slice(0, 80);
+}
+
+function unreadCount(kind, id) {
+  const since = Number(prefs.lastReadAt[sessionKey(kind, id)] || 0);
+  let n = 0;
+  for (const message of state.recent) {
+    if (message.kind !== 0) continue;
+    if (message.writer === state.identity?.address) continue;
+    if (message.received_at <= since) continue;
+    if (kind === "room" ? message.room === id : !message.room && message.writer === id) n += 1;
+  }
+  return n;
+}
+
 export const sessions = computed(() => {
-  const q = state.search.trim().toLowerCase();
   const rows = [
-    ...state.rooms.map((r) => ({
-      kind: "room",
-      id: r.room_id,
-      name: roomName(r.room_id),
-      sub: `${r.members} 位成员 · 条约 ${r.epoch}`,
-      owner: r.owner_is_me,
-      archived: r.archived,
-      search: `${roomName(r.room_id)} ${r.room_id} ${r.owner}`.toLowerCase(),
-    })),
-    ...state.contacts.map((c) => ({
-      kind: "contact",
-      id: c.address,
-      name: displayName(c.address),
-      sub: `${c.endpoints} 个接入点`,
-      owner: false,
-      archived: false,
-      search: `${c.address}`.toLowerCase(),
-    })),
+    ...state.rooms.map((room) => {
+      const id = room.room_id;
+      const last = lastFor("room", id);
+      return {
+        kind: "room",
+        id,
+        name: roomName(id),
+        preview: previewOf(last),
+        ts: last?.received_at || 0,
+        unread: unreadCount("room", id),
+        muted: Boolean(prefs.mutedRooms[id]),
+        archived: Boolean(room.archived || prefs.archivedRooms[id]),
+        search: roomName(id).toLowerCase(),
+      };
+    }),
+    ...state.contacts.map((contact) => {
+      const id = contact.address;
+      const last = lastFor("contact", id);
+      return {
+        kind: "contact",
+        id,
+        name: contact.display_name || "联系人",
+        preview: previewOf(last),
+        ts: last?.received_at || 0,
+        unread: unreadCount("contact", id),
+        muted: false,
+        archived: false,
+        search: `${contact.display_name || ""}`.toLowerCase(),
+      };
+    }),
   ];
-  return q ? rows.filter((r) => r.search.includes(q)) : rows;
+  rows.sort((a, b) => {
+    if (a.archived !== b.archived) return a.archived ? 1 : -1;
+    if (b.ts !== a.ts) return b.ts - a.ts;
+    return a.name.localeCompare(b.name, "zh");
+  });
+  const q = state.search.trim().toLowerCase();
+  return q ? rows.filter((row) => row.search.includes(q)) : rows;
 });
 
-export const hasDirectoryContent = computed(
-  () => state.contacts.length > 0 || state.rooms.length > 0,
+export const unreadTotal = computed(() =>
+  sessions.value.reduce((sum, row) => sum + row.unread, 0),
 );
 
 export const activeSession = computed(() => {
@@ -190,153 +593,213 @@ export const activeSession = computed(() => {
       id,
       name: roomName(id),
       room,
-      sub: `${room.members} 位成员 · 条约 ${room.epoch}`,
+      sub: `${room.members} 位成员`,
+      archived: Boolean(room.archived || prefs.archivedRooms[id]),
     };
   }
   if (kind === "contact") {
     const contact = state.contacts.find((c) => c.address === id);
-    return { kind, id, name: displayName(id), contact, sub: `${contact?.endpoints ?? 0} 个接入点` };
+    if (!contact) return null;
+    return {
+      kind,
+      id,
+      name: contact.display_name || "联系人",
+      contact,
+      sub: "单聊",
+      archived: false,
+    };
   }
   return null;
 });
 
-export const outboxByEvent = computed(() => {
-  const map = new Map();
-  for (const row of state.outbox) if (row.event) map.set(row.event, row);
-  return map;
-});
+export const needsOnboarding = computed(
+  () => Boolean(state.identity) && !String(state.identity.display_name || "").trim(),
+);
+
+/* ---- message helpers ------------------------------------------------- */
 
 export function isMine(message) {
   return Boolean(state.identity && message.writer === state.identity.address);
 }
 
 export function messageState(message) {
-  if (!isMine(message)) return null;
-  if (outboxByEvent.value.has(message.event_id)) return "sending";
-  const note = prefs.sendNotes[message.event_id];
-  if (note && note.accepted === 0 && Array.isArray(note.rejected) && note.rejected.length > 0) {
-    return "rejected";
-  }
+  if (!isMine(message) && !message.local) return null;
+  if (message.local) return message.status;
+  if (state.deliveredEvents[message.event_id]) return "delivered";
+  const result = state.sendResults[message.event_id];
+  if (result && (result.state === "queued" || result.accepted === 0)) return "failed";
+  if (state.outbox.some((row) => row.event === message.event_id)) return "sending";
   return "delivered";
 }
 
-export function messageDetail(message) {
-  const row = outboxByEvent.value.get(message.event_id);
-  const note = prefs.sendNotes[message.event_id] || null;
-  const rejected = (note?.rejected || []).map((c) => `0x${Number(c).toString(16)}`);
-  return {
-    state: messageState(message),
-    confirmed: message.confirmed || 0,
-    attempts: row?.attempts ?? note?.attempts ?? 0,
-    rejected,
-    errors: note?.errors || [],
-    targets: row?.targets ?? note?.attempted ?? 0,
-    nextTryAt: row?.next_try_at ?? 0,
-    accepted: note?.accepted ?? null,
-    attempted: note?.attempted ?? null,
-  };
+export function systemText(message) {
+  const name = displayNameOf(message.writer);
+  switch (Number(message.kind)) {
+    case 3:
+      return SYSTEM.settings;
+    case 8:
+      return message.text ? SYSTEM.join(message.text) : SYSTEM.join(name);
+    case 21:
+      return SYSTEM.profile(name);
+    case 24:
+      return SYSTEM.device;
+    default:
+      return SYSTEM.fallback;
+  }
 }
 
-export const pendingApprovals = computed(() => {
-  const owned = new Set(state.rooms.filter((r) => r.owner_is_me).map((r) => r.room_id));
-  return prefs.invites.filter(
-    (inv) => inv.state === "open" && inv.invitee && owned.has(inv.room_id),
-  );
-});
-
-export const submittedApplications = computed(() =>
-  prefs.applications.filter((a) => a.state === "submitted"),
-);
-
-export const requestCount = computed(
-  () => pendingApprovals.value.length + submittedApplications.value.length,
-);
-
-export function inviteStage(invite) {
-  if (invite.state === "joined") return "已加入";
-  if (invite.state === "rejected") return "已拒绝";
-  if (invite.state === "revoked") return "已撤销";
-  const room = roomsById.value.get(invite.room_id);
-  if (room?.owner_is_me) return invite.invitee ? "等待你批准" : "等待对方接受";
-  return "等待对方接受";
+export function dayKey(ts) {
+  const d = new Date(Number(ts) * 1000);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
-export const myHomeAps = reactive({ list: [], loaded: false });
+export function dayLabel(ts) {
+  const d = new Date(Number(ts) * 1000);
+  const today = new Date();
+  const yesterday = new Date(today.getTime() - 86400000);
+  if (dayKey(ts) === dayKey(today.getTime() / 1000)) return "今天";
+  if (dayKey(ts) === dayKey(yesterday.getTime() / 1000)) return "昨天";
+  if (d.getFullYear() === today.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
 
-export async function loadHomeAps() {
-  myHomeAps.list = await call("home_ap_view");
-  myHomeAps.loaded = true;
-  return myHomeAps.list;
+export function clockTime(ts) {
+  const d = new Date(Number(ts) * 1000);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function listTime(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  const today = new Date();
+  if (dayKey(ts) === dayKey(today.getTime() / 1000)) return clockTime(ts);
+  if (d.getFullYear() === today.getFullYear()) return `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 /* ---- selection ------------------------------------------------------- */
 
-export async function select(kind, id) {
+let messageRequest = 0;
+let messagesLoadingFor = "";
+
+export function select(kind, id) {
   state.selection = { kind, id };
   state.messages = [];
   state.messagesFor = null;
   state.drawer.open = false;
-  await loadMessages();
+  state.view = "chat";
+  markRead(kind, id);
+  void loadMessages();
 }
 
 export function closeSelection() {
   state.selection = { kind: null, id: null };
   state.messages = [];
+  state.messagesFor = null;
   state.drawer.open = false;
+}
+
+function markRead(kind, id) {
+  prefs.lastReadAt[sessionKey(kind, id)] = Math.floor(Date.now() / 1000);
+  savePrefs();
 }
 
 export async function loadMessages() {
   const { kind, id } = state.selection;
-  if (!kind) return;
+  if (!kind || !id) return;
+  const key = sessionKey(kind, id);
+  if (messagesLoadingFor === key) return;
+  messagesLoadingFor = key;
+  const request = ++messageRequest;
   state.loadingMessages = true;
   try {
-    let rows;
-    if (kind === "room") rows = await call("room_messages", { roomId: id, limit: 200 });
-    else rows = await call("recent_messages", { limit: 200 });
-    // room_messages is already causal (oldest first); the direct log is newest
-    // first, so only that path is reversed before rendering top-to-bottom.
+    const [rows, treaty] = await Promise.all([
+      kind === "room"
+        ? call("room_messages", { roomId: id, limit: 200 })
+        : call("recent_messages", { limit: 200 }),
+      // Member names arrive with the one-time title hydration; fetch them here
+      // only if that pass failed.
+      kind === "room" && !state.roomTitles[id]
+        ? call("room_treaty", { roomId: id }).catch(() => null)
+        : null,
+    ]);
+    if (request !== messageRequest) return;
+    if (treaty?.members) {
+      rememberMembers(treaty.members);
+      if (!prefs.roomNames[id] && !state.roomTitles[id]) {
+        state.roomTitles[id] = titleFromMembers(treaty.members);
+      }
+    }
     const filtered =
       kind === "contact"
-        ? rows
-            .filter((m) => !m.room && m.writer === id)
-            .slice()
-            .reverse()
+        ? rows.filter((m) => !m.room && m.writer === id).slice().reverse()
         : rows;
     state.messages = filtered;
-    state.messagesFor = `${kind}:${id}`;
-  } catch (e) {
-    toast(`加载消息失败：${e}`, "error");
+    state.messagesFor = key;
+    const events = new Set(filtered.map((m) => m.event_id));
+    state.optimistic = state.optimistic.filter((m) => !events.has(m.event_id));
+    const last = filtered[filtered.length - 1];
+    if (last) state.lastBySession[key] = last;
+    markRead(kind, id);
+  } catch (error) {
+    if (state.failStreak === 0) {
+      toast(error.timeout ? "消息加载较慢，连接中…" : "消息暂时加载失败", "error");
+    }
   } finally {
-    state.loadingMessages = false;
+    if (request === messageRequest) {
+      state.loadingMessages = false;
+      messagesLoadingFor = "";
+    }
   }
 }
 
-/* ---- drawer / dialogs ------------------------------------------------ */
+/* ---- drawer / settings ---------------------------------------------- */
 
-export function drawerTabs() {
-  if (state.selection.kind === "room") {
-    return [
-      { id: "members", label: "成员" },
-      { id: "devices", label: "设备" },
-      { id: "handoff", label: "接入点" },
-      { id: "treaty", label: "条约" },
-      { id: "invites", label: "邀请审批" },
-    ];
-  }
-  if (state.selection.kind === "contact") return [{ id: "contact", label: "详情" }];
-  return [];
-}
-
-export function openDrawer(tab) {
+export function openDrawer() {
   if (!state.selection.kind) return;
-  const tabs = drawerTabs();
-  state.drawer.tab = tab && tabs.some((t) => t.id === tab) ? tab : tabs[0].id;
   state.drawer.open = true;
+  void loadDrawer();
 }
 
 export function closeDrawer() {
   state.drawer.open = false;
 }
+
+async function loadDrawer() {
+  const { kind, id } = state.selection;
+  if (kind !== "room") return;
+  if (state.drawer.loading) return;
+  state.drawer.loading = true;
+  try {
+    const [treaty, pending] = await Promise.all([
+      call("room_treaty", { roomId: id }),
+      call("pending_joins", { roomId: id }).catch(() => []),
+    ]);
+    rememberMembers(treaty?.members);
+    state.drawer.treaty = treaty;
+    state.drawer.pending = Array.isArray(pending) ? pending : [];
+  } catch (error) {
+    toast(error.timeout ? "详情加载较慢，连接中…" : "详情加载失败", "error");
+  } finally {
+    state.drawer.loading = false;
+  }
+}
+
+export function openSettings(section = "profile") {
+  state.view = "settings";
+  state.settingsSection = section;
+  state.drawer.open = false;
+}
+
+export function closeSettings() {
+  state.view = "chat";
+}
+
+export function setSettingsSection(section) {
+  state.settingsSection = section;
+}
+
+/* ---- dialogs --------------------------------------------------------- */
 
 export function openDialog(name, payload = {}) {
   state.plusOpen = false;
@@ -349,195 +812,233 @@ export function closeDialog() {
   state.dialogPayload = {};
 }
 
-/* ---- actions --------------------------------------------------------- */
+/* ---- sending --------------------------------------------------------- */
 
-export async function sendText(text) {
-  const value = String(text || "");
-  if (!value.trim()) return false;
-  const { kind, id } = state.selection;
-  if (!kind) {
-    toast("先选择联系人或房间");
-    return false;
-  }
+let localSeq = 0;
+
+function makeLocal(text, kind, id) {
+  const now = Math.floor(Date.now() / 1000);
+  return reactive({
+    writer: state.identity?.address || "",
+    seq: 0,
+    kind: 0,
+    text,
+    room: kind === "room" ? id : null,
+    peer: kind === "contact" ? id : null,
+    received_at: now,
+    event_id: `local-${++localSeq}-${Date.now()}`,
+    confirmed: 0,
+    local: true,
+    status: "sending",
+  });
+}
+
+async function deliver(message, kind, id) {
   try {
     const out =
       kind === "room"
-        ? await call("room_send", { roomId: id, text: value })
-        : await call("send_message", { to: id, text: value });
-    prefs.sendNotes[out.event] = {
-      state: out.state,
-      accepted: out.accepted,
-      attempted: out.attempted,
-      rejected: out.rejected || [],
-      errors: out.errors || [],
-      at: Date.now(),
-      attempts: 0,
-    };
-    if (out.accepted > 0) prefs.lastDeliveryAt = Date.now();
-    if (out.state === "queued") prefs.failures += 1;
-    savePrefs();
-    await refresh();
-    return true;
-  } catch (e) {
-    toast(`发送失败：${e}`, "error");
-    return false;
+        ? await call("room_send", { roomId: id, text: message.text })
+        : await call("send_message", { to: id, text: message.text });
+    if (out.event) message.event_id = out.event;
+    message.status = out.accepted > 0 && out.state !== "queued" ? "delivered" : "failed";
+    state.sendResults[message.event_id] = out;
+    if (message.status === "failed") {
+      toast("消息暂未发出，点红色感叹号可重试", "error");
+    } else {
+      markRead(kind, id);
+    }
+  } catch (error) {
+    message.status = "failed";
+    toast(error.timeout ? "发送较慢，连接中…" : "消息发送失败", "error");
   }
 }
 
-export async function sendMyCard(to) {
-  const target = to || (state.selection.kind === "contact" ? state.selection.id : null);
-  if (!target) return false;
-  try {
-    const out = await call("send_card", { to: target });
-    toast(out.state === "delivered" ? "名片已送达" : "名片已入队，等待补投");
-    return true;
-  } catch (e) {
-    toast(`名片发送失败：${e}`, "error");
-    return false;
+export function sendText(text) {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  const { kind, id } = state.selection;
+  if (!kind || !id) return false;
+  const local = makeLocal(value, kind, id);
+  state.optimistic.push(local);
+  state.lastBySession[sessionKey(kind, id)] = local;
+  void deliver(local, kind, id);
+  return true;
+}
+
+export function retryMessage(message) {
+  if (!message?.local) {
+    return sendText(message?.text);
   }
+  delete state.sendResults[message.event_id];
+  message.status = "sending";
+  void deliver(message, state.selection.kind, state.selection.id);
+  return true;
+}
+
+export async function retryOutbox() {
+  const out = await call("tick_now");
+  void refresh();
+  return out;
+}
+
+/* ---- profile / card -------------------------------------------------- */
+
+export async function saveProfile(displayName, bio) {
+  const name = String(displayName || "").trim();
+  if (!name) throw new Error("昵称不能为空");
+  const avatar = state.identity?.avatar ?? null;
+  try {
+    await call("set_profile", { display_name: name, displayName: name, avatar });
+  } catch (error) {
+    if (!isUnknownCommand(error)) throw error;
+    // Compatibility with the older single-field command.
+    await call("set_display_name", { name });
+  }
+  if (state.identity) state.identity.display_name = name;
+  prefs.bio = String(bio || "");
+  savePrefs();
+  toast("资料已更新");
 }
 
 export async function myCard() {
   return call("my_card");
 }
 
-export async function addContact(cardHex) {
-  const address = await call("add_contact", { cardHex: cardHex.trim() });
-  toast(`已添加 ${shortAddr(address)}`);
-  await refresh();
-  return address;
+export async function sendCard(to) {
+  const target = to || (state.selection.kind === "contact" ? state.selection.id : null);
+  if (!target) return false;
+  const out = await call("send_card", { to: target });
+  toast(out.accepted > 0 ? "名片已发送" : "名片会在网络恢复后发出");
+  return true;
 }
 
-export async function addMember(roomId, address) {
-  const out = await call("add_member", { roomId, address });
-  if (out.accepted > 0) toast("已邀请并加入密钥组");
-  else toast("邀请已入队，等待补投");
-  await refresh();
-  return out;
+export async function addContact(cardHex) {
+  const address = await call("add_contact", { cardHex: String(cardHex).trim() });
+  void refresh();
+  toast("联系人已添加");
+  return address;
 }
 
 export async function createRoom(name, members) {
   const created = await call("create_room", { name, members });
   if (name) setRoomName(created.room_id, name);
-  await refresh();
-  await select("room", created.room_id);
-  toast(`已创建房间「${roomName(created.room_id)}」`);
+  // Show the room immediately even if the next snapshot is slow.
+  if (!state.rooms.some((room) => room.room_id === created.room_id)) {
+    state.rooms.push(created);
+  }
+  void refresh();
+  select("room", created.room_id);
+  toast(`已创建「${roomName(created.room_id)}」`);
   return created;
 }
 
 export async function acceptInvite(link) {
-  const out = await call("accept_invite", { link });
-  prefs.applications.unshift({
-    id: crypto.randomUUID(),
-    room_id: out.room_id,
-    inviter: out.inviter,
-    expires_at: out.expires_at,
-    card_sent: out.card_sent,
-    state: "submitted",
-    at: Date.now(),
-  });
-  savePrefs();
+  const out = await call("accept_invite", { link: String(link).trim() });
   return out;
 }
 
-export async function withdrawApplication(id) {
-  const app = prefs.applications.find((a) => a.id === id);
-  if (app) app.state = "withdrawn";
-  savePrefs();
-}
-
-export async function makeInvite(roomId, invitee, ttlDays) {
-  const ttl = Math.max(1, Number(ttlDays) || 1) * 86400;
-  const link = await call("invite_link", { roomId: roomId || null, ttl });
-  const invite = {
-    id: crypto.randomUUID(),
-    room_id: roomId || null,
-    invitee: invitee || null,
+export async function makeInvite(roomId, ttlDays = 7) {
+  const ttl = Math.max(1, Number(ttlDays) || 7) * 86400;
+  const link = await call("invite_link", { roomId, ttl });
+  state.sentInvites.unshift({
+    id: `invite-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    room_id: roomId,
     link,
     created_at: Date.now(),
-    expires_at: Date.now() + ttl * 1000,
-    state: "open",
-  };
-  prefs.invites.unshift(invite);
-  savePrefs();
-  return invite;
+  });
+  return link;
 }
 
-export function revokeInvite(id) {
-  const inv = prefs.invites.find((i) => i.id === id);
-  if (inv) inv.state = "revoked";
-  savePrefs();
+export async function approveJoin(roomId, requestId) {
+  const out = await call("approve_join", { roomId, requestId });
+  void loadDrawer();
+  void refresh();
+  toast("已批准加入");
+  return out;
 }
 
-export async function approveInvite(id) {
-  const inv = prefs.invites.find((i) => i.id === id);
-  if (!inv || !inv.invitee) throw new Error("该邀请没有申请人地址，无法批准");
-  await addMember(inv.room_id, inv.invitee);
-  inv.state = "joined";
-  savePrefs();
-}
-
-export function rejectInvite(id) {
-  const inv = prefs.invites.find((i) => i.id === id);
-  if (inv) inv.state = "rejected";
-  savePrefs();
+export async function rejectJoin(roomId, requestId) {
+  const out = await call("reject_join", { roomId, requestId });
+  void loadDrawer();
+  toast("已拒绝申请");
+  return out;
 }
 
 export async function removeMember(roomId, address) {
   const out = await call("remove_identity", { roomId, address });
-  await refresh();
+  void loadDrawer();
+  void refresh();
+  toast("成员已移除");
   return out;
 }
 
-export async function loadTreaty(roomId) {
-  return call("room_treaty", { roomId });
+export async function leaveRoom(roomId) {
+  await call("remove_identity", { roomId, address: state.identity.address });
+  closeSelection();
+  void refresh();
+  toast("已退出房间");
 }
 
-export async function loadDevices(roomId) {
-  return call("room_devices", { roomId });
+export function toggleMuteRoom(roomId) {
+  prefs.mutedRooms[roomId] = !prefs.mutedRooms[roomId];
+  savePrefs();
+  return Boolean(prefs.mutedRooms[roomId]);
 }
 
-export async function contactDetail(address) {
-  return call("contact_detail", { address });
+export function toggleArchiveRoom(roomId) {
+  prefs.archivedRooms[roomId] = !prefs.archivedRooms[roomId];
+  savePrefs();
+  return Boolean(prefs.archivedRooms[roomId]);
 }
 
-export async function announceDevice(roomId) {
-  const out = await call("announce_device", { roomId });
-  await refresh();
-  return out;
+/* ---- settings data --------------------------------------------------- */
+
+export async function loadServiceNodes() {
+  const nodes = await call("home_ap_view");
+  state.serviceNodes = Array.isArray(nodes) ? nodes : [];
+  return state.serviceNodes;
 }
 
-export async function addDevice(roomId, device) {
-  const out = await call("add_device", { roomId, device });
-  await refresh();
-  return out;
+export async function attachServiceNode(hint) {
+  const value = String(hint || "").trim();
+  if (!value) throw new Error("请输入服务节点地址");
+  await call("attach_home_ap", { hint: value });
+  await loadServiceNodes();
+  toast("服务节点已登记");
 }
 
-export async function attachAp(hint) {
-  return call("attach_home_ap", { hint });
+export async function loadDevices() {
+  const rooms = state.rooms.map((room) => room.room_id);
+  const results = await Promise.all(
+    rooms.map((roomId) => call("room_devices", { roomId }).catch(() => [])),
+  );
+  const map = new Map();
+  results.forEach((rows, index) => {
+    for (const row of rows || []) {
+      const key = row.device || `${row.member}-${index}`;
+      const entry = map.get(key) || {
+        device: key,
+        name: row.display_name || displayNameOf(row.member),
+        is_current: Boolean(row.is_current),
+        rooms: [],
+      };
+      if (row.is_current) entry.is_current = true;
+      if (!entry.rooms.includes(rooms[index])) entry.rooms.push(rooms[index]);
+      map.set(key, entry);
+    }
+  });
+  if (map.size === 0 && state.identity?.device) {
+    map.set(state.identity.device, {
+      device: state.identity.device,
+      name: state.identity.display_name || "我",
+      is_current: true,
+      rooms: [],
+    });
+  }
+  return Array.from(map.values());
 }
 
-export async function rotateAp(hint) {
-  return call("rotate_home_ap", { hint });
-}
-
-export async function finishRotation(hint) {
-  return call("finish_rotation", { hint });
-}
-
-export async function retryOutbox() {
-  const out = await call("tick_now");
-  await refresh();
-  return out;
-}
-
-export async function pullNow() {
-  const { kind, id } = state.selection;
-  if (kind === "room") return call("room_pull", { roomId: id });
-  return call("pull_now");
-}
-
-export async function exportRoom(roomId) {
+export async function exportHistory(roomId) {
   return call("export_room", { roomId });
 }
 
@@ -545,7 +1046,17 @@ export async function appDataDir() {
   return call("app_data_dir");
 }
 
-export async function copy(text, label = "已复制") {
+export async function syncNow() {
+  const results = await Promise.allSettled([call("tick_now"), call("pull_now")]);
+  void refresh();
+  const failed = results.filter((r) => r.status === "rejected").length;
+  if (failed) toast("部分同步未完成，稍后自动重试", "error");
+  else toast("已同步");
+}
+
+/* ---- misc ------------------------------------------------------------ */
+
+export async function copy(text, label = T.copied) {
   try {
     await navigator.clipboard.writeText(String(text));
     toast(label);
@@ -554,22 +1065,21 @@ export async function copy(text, label = "已复制") {
   }
 }
 
-export function age(ts) {
-  if (!ts) return "从未";
-  const seconds = Math.max(0, Math.floor((Date.now() - Number(ts)) / 1000));
-  if (seconds < 60) return `${seconds} 秒前`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
-  return `${Math.floor(seconds / 86400)} 天前`;
-}
-
 export function stamp(ts) {
   if (!ts) return "—";
-  const d = new Date(Number(ts) * 1000);
-  return d.toLocaleString();
+  return new Date(Number(ts) * 1000).toLocaleString();
 }
 
-export function stampMs(ts) {
-  if (!ts) return "—";
-  return new Date(Number(ts)).toLocaleString();
+export function legacyMap() {
+  return LEGACY_TERMS;
+}
+
+export function wire(key) {
+  return WIRE[key];
+}
+
+if (import.meta.env.DEV) {
+  // Dev-only hook for layout checks and event-path tests; tree-shaken from the
+  // production bundle.
+  window.__aoaoDebug = { state, prefs, refresh, handleCoreEvent };
 }

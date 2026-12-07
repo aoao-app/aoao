@@ -1,24 +1,73 @@
 <script setup>
 import { computed, nextTick, ref, watch } from "vue";
+import Avatar from "./Avatar.vue";
 import MessageItem from "./MessageItem.vue";
+import { T } from "../terms.js";
 import {
   activeSession,
-  closeSelection,
-  exportRoom,
+  dayKey,
+  dayLabel,
   openDrawer,
-  pullNow,
   sendText,
   state,
-  toast,
 } from "../store.js";
 
 const listEl = ref(null);
+const inputEl = ref(null);
 const text = ref("");
-const sending = ref(false);
 
 const session = computed(() => activeSession.value);
 
-const archived = computed(() => Boolean(session.value?.room?.archived));
+const combined = computed(() => {
+  const { kind, id } = state.selection;
+  const local = state.optimistic.filter((m) =>
+    kind === "room" ? m.room === id : m.peer === id,
+  );
+  return [...state.messages, ...local]
+    .filter((message) => !state.hiddenEvents[message.event_id])
+    .sort((a, b) => a.received_at - b.received_at || (a.seq || 0) - (b.seq || 0));
+});
+
+const feed = computed(() => {
+  const rows = [];
+  let lastDay = "";
+  let previous = null;
+  for (const message of combined.value) {
+    const day = dayKey(message.received_at);
+    if (day !== lastDay) {
+      rows.push({ type: "date", key: `day-${day}`, label: dayLabel(message.received_at) });
+      lastDay = day;
+      previous = null;
+    }
+    if (Number(message.kind) !== 0) {
+      rows.push({ type: "system", key: `sys-${message.event_id}-${message.seq}`, message });
+      previous = null;
+      continue;
+    }
+    const grouped =
+      previous &&
+      previous.writer === message.writer &&
+      message.received_at - previous.received_at <= 300;
+    rows.push({
+      type: "msg",
+      key: message.event_id || `msg-${message.writer}-${message.seq}`,
+      message,
+      grouped: Boolean(grouped),
+      showName:
+        session.value?.kind === "room" &&
+        message.writer !== state.identity?.address &&
+        !grouped,
+    });
+    previous = message;
+  }
+  return rows;
+});
+
+const connectionText = computed(() => {
+  if (state.connection === "connecting") return T.connectionConnecting;
+  if (state.connection === "offline") return T.connectionOffline;
+  return T.connectionOnline;
+});
 
 watch(
   () => state.messagesFor,
@@ -29,12 +78,11 @@ watch(
 );
 
 watch(
-  () => state.messages.length,
+  () => feed.value.length,
   () => {
     const el = listEl.value;
     if (!el) return;
-    // Only follow new messages when the reader is already at the bottom.
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
     if (nearBottom) scrollToBottom();
   },
 );
@@ -44,16 +92,13 @@ function scrollToBottom() {
   if (el) el.scrollTop = el.scrollHeight;
 }
 
-async function submit() {
+function submit() {
   const value = text.value;
-  if (!value.trim() || sending.value) return;
-  sending.value = true;
-  try {
-    const ok = await sendText(value);
-    if (ok) text.value = "";
-  } finally {
-    sending.value = false;
-  }
+  if (!value.trim()) return;
+  if (!sendText(value)) return;
+  text.value = "";
+  resize();
+  nextTick(scrollToBottom);
 }
 
 function onKeydown(event) {
@@ -64,75 +109,68 @@ function onKeydown(event) {
   }
 }
 
-async function onPull() {
-  try {
-    const out = await pullNow();
-    toast(`已同步：新增 ${out.applied} 条`);
-  } catch (e) {
-    toast(`同步失败：${e}`, "error");
-  }
-}
-
-async function onExport() {
-  try {
-    const path = await exportRoom(session.value.id);
-    toast(`已导出条约与历史：${path}`);
-  } catch (e) {
-    toast(`导出失败：${e}`, "error");
-  }
+function resize() {
+  const el = inputEl.value;
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
 }
 </script>
 
 <template>
   <section v-if="session" class="chat" aria-label="消息">
-    <div class="chat-head">
-      <button class="icon" aria-label="返回会话列表" @click="closeSelection">‹</button>
-      <div class="grow">
-        <div class="title">
-          {{ session.name }}
-          <span v-if="session.kind === 'room'" class="pill lock" aria-label="端到端加密">🔒 端到端加密</span>
-          <span v-if="session.room?.owner_is_me" class="pill owner">owner</span>
-          <span v-if="archived" class="pill">已归档</span>
-        </div>
-        <div class="sub">
-          {{ session.kind === "room" ? session.sub : "单聊 · 端到端加密" }}
-        </div>
+    <header class="chat-head">
+      <Avatar :name="session.name" :seed="session.id" :size="42" />
+      <div class="chat-title">
+        <div class="chat-name">{{ session.name }}</div>
+        <div class="chat-sub">{{ session.sub }}</div>
       </div>
-      <button class="ghost" @click="onPull">同步</button>
-      <button class="primary" @click="openDrawer(session.kind === 'room' ? 'members' : 'contact')">
-        详情
+      <span
+        class="conn-dot chat-dot"
+        :class="state.connection"
+        role="img"
+        :aria-label="connectionText"
+        :title="connectionText"
+      ></span>
+      <button class="detail-btn" :aria-label="T.chatDetails" @click="openDrawer()">
+        {{ T.details }}
       </button>
-    </div>
+    </header>
 
-    <div v-if="archived" class="banner warn" role="status">
-      <span class="grow">房间已归档：政策不再更新，历史仍可读。</span>
-      <button class="ghost small" @click="onExport">导出条约与历史</button>
-    </div>
-    <div v-else-if="session.kind === 'room' && !session.room?.owner_is_me" class="banner info">
-      <span class="grow">房间政策由 owner 维护；owner 长期不可达时政策可能停止更新。</span>
-      <button class="ghost small" @click="onExport">导出条约与历史</button>
-    </div>
+    <div v-if="session.archived" class="banner" role="status">房间已归档，历史仍可浏览。</div>
 
     <div ref="listEl" class="messages" role="log" aria-live="polite">
-      <p v-if="state.messages.length === 0" class="muted" style="text-align: center; margin-top: 40px">
-        {{ state.loadingMessages ? "正在加载…" : "还没有消息" }}
+      <p v-if="combined.length === 0" class="chat-empty muted">
+        {{ state.loadingMessages ? "正在加载消息…" : "还没有消息，从一句问候开始吧。" }}
       </p>
-      <MessageItem v-for="m in state.messages" :key="`${m.writer}-${m.seq}`" :message="m" />
+      <template v-for="item in feed" :key="item.key">
+        <div v-if="item.type === 'date'" class="day" role="separator">{{ item.label }}</div>
+        <MessageItem
+          v-else-if="item.type === 'msg'"
+          :message="item.message"
+          :grouped="item.grouped"
+          :show-name="item.showName"
+        />
+        <MessageItem v-else :message="item.message" />
+      </template>
+    </div>
+
+    <div v-if="state.outboxLen > 0" class="retry-note" role="status">
+      {{ T.retrying(state.outboxLen) }}
     </div>
 
     <form class="composer" @submit.prevent="submit">
       <textarea
+        ref="inputEl"
         v-model="text"
         rows="1"
-        placeholder="输入消息"
-        aria-label="输入消息"
+        placeholder="写消息…"
+        aria-label="消息输入框"
         autocomplete="off"
         @keydown="onKeydown"
+        @input="resize"
       ></textarea>
-      <div class="hint">
-        <span><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行 · <kbd>Esc</kbd> 关闭详情</span>
-        <button class="primary" type="submit" :disabled="!text.trim() || sending">发送</button>
-      </div>
+      <button class="send" type="submit" :disabled="!text.trim()" aria-label="发送消息">➤</button>
     </form>
   </section>
 </template>

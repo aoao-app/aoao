@@ -1,20 +1,29 @@
 <script setup>
-import { onBeforeUnmount, onMounted } from "vue";
-import AppHeader from "./components/AppHeader.vue";
+import { computed, onBeforeUnmount, onMounted } from "vue";
 import AddContactDialog from "./components/AddContactDialog.vue";
-import BackupKeyDialog from "./components/BackupKeyDialog.vue";
-import CardDialog from "./components/CardDialog.vue";
 import ChatPane from "./components/ChatPane.vue";
 import DrawerShell from "./components/DrawerShell.vue";
-import EmptyState from "./components/EmptyState.vue";
-import EndpointsDialog from "./components/EndpointsDialog.vue";
+import EmptyChat from "./components/EmptyChat.vue";
 import JoinDialog from "./components/JoinDialog.vue";
 import NewRoomDialog from "./components/NewRoomDialog.vue";
+import Onboarding from "./components/Onboarding.vue";
 import RemoveMemberDialog from "./components/RemoveMemberDialog.vue";
-import RotateApDialog from "./components/RotateApDialog.vue";
 import SessionList from "./components/SessionList.vue";
+import SettingsPage from "./components/SettingsPage.vue";
 import Toast from "./components/Toast.vue";
-import { activeSession, boot, closeDialog, closeDrawer, state, toast } from "./store.js";
+import {
+  activeSession,
+  boot,
+  closeDialog,
+  closeDrawer,
+  closeSettings,
+  needsOnboarding,
+  state,
+  stopCoreEvents,
+  stopLoop,
+} from "./store.js";
+
+const session = computed(() => activeSession.value);
 
 function onKeydown(event) {
   if (event.key !== "Escape") return;
@@ -22,37 +31,45 @@ function onKeydown(event) {
     closeDialog();
     return;
   }
-  if (state.drawer.open) closeDrawer();
-  else if (state.plusOpen) state.plusOpen = false;
+  if (state.drawer.open) {
+    closeDrawer();
+    return;
+  }
+  if (state.plusOpen) {
+    state.plusOpen = false;
+    return;
+  }
+  if (state.view === "settings") closeSettings();
 }
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   await boot();
-  if (state.previewMode) toast("预览模式：数据为示例");
 });
 
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeydown);
+  stopLoop();
+  stopCoreEvents();
+});
 </script>
 
 <template>
   <div class="app">
-    <AppHeader />
-    <div class="workspace">
-      <SessionList />
-      <ChatPane v-if="activeSession" />
-      <EmptyState v-else />
-    </div>
+    <SessionList />
+
+    <main class="main">
+      <Onboarding v-if="state.ready && needsOnboarding" />
+      <SettingsPage v-else-if="state.ready && state.view === 'settings'" />
+      <ChatPane v-else-if="session" />
+      <EmptyChat v-else />
+    </main>
 
     <DrawerShell />
 
-    <CardDialog v-if="state.dialog === 'card'" />
     <AddContactDialog v-if="state.dialog === 'add-contact'" />
     <NewRoomDialog v-if="state.dialog === 'new-room'" />
     <JoinDialog v-if="state.dialog === 'join'" />
-    <RotateApDialog v-if="state.dialog === 'rotate-ap'" />
-    <EndpointsDialog v-if="state.dialog === 'endpoints'" />
-    <BackupKeyDialog v-if="state.dialog === 'backup'" />
     <RemoveMemberDialog v-if="state.dialog === 'remove-member'" />
 
     <Toast />

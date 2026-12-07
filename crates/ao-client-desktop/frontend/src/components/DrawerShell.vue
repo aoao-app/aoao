@@ -1,40 +1,46 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import ApprovalsPanel from "./ApprovalsPanel.vue";
-import ContactPanel from "./ContactPanel.vue";
-import DevicesPanel from "./DevicesPanel.vue";
-import EndpointsPanel from "./EndpointsPanel.vue";
-import MembersPanel from "./MembersPanel.vue";
-import TreatyPanel from "./TreatyPanel.vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import Avatar from "./Avatar.vue";
+import { T, W_IS_OWNER, W_OWNER_IS_ME } from "../terms.js";
 import {
   activeSession,
+  approveJoin,
   closeDrawer,
-  drawerTabs,
-  roomName,
+  copy,
+  leaveRoom,
+  listTime,
+  makeInvite,
+  openDialog,
+  prefs,
+  rejectJoin,
+  sendCard,
   state,
+  toast,
+  toggleArchiveRoom,
+  toggleMuteRoom,
 } from "../store.js";
 
 const panelEl = ref(null);
 const closeEl = ref(null);
+const inviteBusy = ref(false);
+const cardBusy = ref(false);
+const busyRequest = ref("");
+const confirmLeave = ref(false);
 let lastFocus = null;
 
-const tabs = computed(() => drawerTabs());
 const session = computed(() => activeSession.value);
-const tab = computed(() => state.drawer.tab);
+const treaty = computed(() => (state.drawer.open ? state.drawer.treaty : null));
+const pending = computed(() => state.drawer.pending || []);
+const sentInvites = computed(() =>
+  session.value ? state.sentInvites.filter((row) => row.room_id === session.value.id) : [],
+);
+const isOwner = computed(() => Boolean(treaty.value?.[W_OWNER_IS_ME]));
 
-const title = computed(() => {
-  if (!session.value) return "详情";
-  return session.value.kind === "room"
-    ? `「${roomName(session.value.id)}」详情`
-    : `与 ${session.value.name} 的单聊`;
-});
-
-const subtitle = computed(() => {
-  if (!session.value) return "";
-  return session.value.kind === "room"
-    ? "成员、设备、接入点与条约都在这里"
-    : "联系人详情与投递路径";
-});
+function isHead(member) {
+  return Boolean(member?.[W_IS_OWNER]);
+}
+const muted = computed(() => Boolean(session.value && prefs.mutedRooms[session.value.id]));
+const archived = computed(() => Boolean(session.value?.archived));
 
 function onKeydown(event) {
   if (event.key !== "Tab" || !panelEl.value) return;
@@ -62,19 +68,74 @@ watch(
       lastFocus = document.activeElement;
       await nextTick();
       closeEl.value?.focus();
-    } else if (lastFocus && typeof lastFocus.focus === "function") {
-      lastFocus.focus();
+    } else {
+      confirmLeave.value = false;
+      if (lastFocus && typeof lastFocus.focus === "function") lastFocus.focus();
     }
   },
 );
 
-onMounted(() => {
-  if (state.drawer.open) closeEl.value?.focus();
-});
-
 onBeforeUnmount(() => {
   if (lastFocus && typeof lastFocus.focus === "function") lastFocus.focus();
 });
+
+async function generateInvite() {
+  if (!session.value || inviteBusy.value) return;
+  inviteBusy.value = true;
+  try {
+    await makeInvite(session.value.id);
+    toast("邀请链接已生成，点复制发给对方");
+  } catch (e) {
+    toast(`生成失败：${e}`, "error");
+  } finally {
+    inviteBusy.value = false;
+  }
+}
+
+async function decide(request, approve) {
+  if (!session.value || busyRequest.value) return;
+  busyRequest.value = request.request_id;
+  try {
+    if (approve) await approveJoin(session.value.id, request.request_id);
+    else await rejectJoin(session.value.id, request.request_id);
+  } catch (e) {
+    toast(`操作失败：${e}`, "error");
+  } finally {
+    busyRequest.value = "";
+  }
+}
+
+function toggleMute() {
+  const next = toggleMuteRoom(session.value.id);
+  toast(next ? "已静音" : "已取消静音");
+}
+
+function toggleArchive() {
+  const next = toggleArchiveRoom(session.value.id);
+  toast(next ? "已归档" : "已取消归档");
+}
+
+async function sendMyCard() {
+  if (!session.value || cardBusy.value) return;
+  cardBusy.value = true;
+  try {
+    await sendCard(session.value.id);
+  } catch (e) {
+    toast(`名片发送失败：${e}`, "error");
+  } finally {
+    cardBusy.value = false;
+  }
+}
+
+async function doLeave() {
+  try {
+    await leaveRoom(session.value.id);
+  } catch (e) {
+    toast(`退出失败：${e}`, "error");
+  } finally {
+    confirmLeave.value = false;
+  }
+}
 </script>
 
 <template>
@@ -86,45 +147,159 @@ onBeforeUnmount(() => {
       :class="{ open: state.drawer.open }"
       role="dialog"
       aria-modal="true"
-      :aria-label="title"
+      :aria-label="T.chatDetails"
       :aria-hidden="!state.drawer.open"
       :inert="!state.drawer.open"
       @keydown="onKeydown"
     >
-      <div class="drawer-head">
-        <div class="grow">
-          <h2>{{ title }}</h2>
-          <p class="muted small" style="margin: 0 0 10px">{{ subtitle }}</p>
-        </div>
-        <button ref="closeEl" class="icon" aria-label="关闭详情" @click="closeDrawer">✕</button>
-      </div>
+      <template v-if="session">
+        <header class="drawer-head">
+          <Avatar :name="session.name" :seed="session.id" :size="54" />
+          <div class="drawer-title">
+            <h2>{{ session.name }}</h2>
+            <p>{{ session.sub }}</p>
+          </div>
+          <button ref="closeEl" class="icon" aria-label="关闭详情" @click="closeDrawer">✕</button>
+        </header>
 
-      <div class="tabs" role="tablist" aria-label="详情分页">
-        <button
-          v-for="item in tabs"
-          :key="item.id"
-          class="tab"
-          :class="{ active: tab === item.id }"
-          role="tab"
-          :aria-selected="tab === item.id"
-          @click="state.drawer.tab = item.id"
-        >
-          {{ item.label }}
-        </button>
-      </div>
-
-      <div v-if="state.drawer.open" class="drawer-body" role="tabpanel">
-        <template v-if="session">
+        <div class="drawer-body">
           <template v-if="session.kind === 'room'">
-            <MembersPanel v-if="tab === 'members'" :room-id="session.id" />
-            <DevicesPanel v-else-if="tab === 'devices'" :room-id="session.id" />
-            <EndpointsPanel v-else-if="tab === 'handoff'" :room-id="session.id" />
-            <TreatyPanel v-else-if="tab === 'treaty'" :room-id="session.id" />
-            <ApprovalsPanel v-else-if="tab === 'invites'" :room-id="session.id" />
+            <section class="drawer-section">
+              <h3>{{ T.members }}</h3>
+              <p v-if="state.drawer.loading && !treaty" class="muted small">正在加载…</p>
+              <ul v-else-if="treaty" class="member-list">
+                <li v-for="m in treaty.members" :key="m.address" class="member-row">
+                  <Avatar :name="m.display_name || '成员'" :seed="m.address" :size="38" />
+                  <div class="member-meta">
+                    <span class="member-name">
+                      {{ m.display_name || "成员" }}
+                      <span v-if="m.is_me" class="tag">{{ T.meTag }}</span>
+                      <span v-if="isHead(m)" class="tag head-tag">{{ T.leadTag }}</span>
+                    </span>
+                  </div>
+                  <button
+                    v-if="isOwner && !isHead(m) && !m.is_me"
+                    class="ghost small"
+                    @click="openDialog('remove-member', { roomId: session.id, address: m.address, name: m.display_name })"
+                  >
+                    {{ T.remove }}
+                  </button>
+                </li>
+              </ul>
+            </section>
+
+            <section class="drawer-section">
+              <div class="section-head">
+                <h3>{{ T.invites }}</h3>
+                <button class="ghost small" :disabled="inviteBusy" @click="generateInvite">
+                  {{ inviteBusy ? "生成中…" : T.generateInvite }}
+                </button>
+              </div>
+
+              <template v-if="pending.length">
+                <h4 class="subhead">{{ T.pendingRequests }}</h4>
+                <ul class="member-list">
+                  <li v-for="request in pending" :key="request.request_id" class="member-row">
+                    <Avatar :name="request.display_name || '申请人'" :seed="request.requester" :size="38" />
+                    <div class="member-meta">
+                      <span class="member-name">{{ request.display_name || "申请人" }}</span>
+                      <span class="muted small">{{ listTime(request.created_at) }}</span>
+                    </div>
+                    <div class="row-actions">
+                      <button
+                        class="ghost small"
+                        :disabled="busyRequest === request.request_id"
+                        @click="decide(request, false)"
+                      >
+                        {{ T.reject }}
+                      </button>
+                      <button
+                        class="primary small"
+                        :disabled="busyRequest === request.request_id"
+                        @click="decide(request, true)"
+                      >
+                        {{ T.approve }}
+                      </button>
+                    </div>
+                  </li>
+                </ul>
+              </template>
+
+              <template v-if="sentInvites.length">
+                <h4 class="subhead">{{ T.sentInvites }}</h4>
+                <ul class="invite-list">
+                  <li v-for="invite in sentInvites" :key="invite.id" class="invite-row">
+                    <span class="invite-time">{{ listTime(invite.created_at / 1000) }}</span>
+                    <button class="ghost small" @click="copy(invite.link, '邀请链接已复制')">
+                      {{ T.copy }}
+                    </button>
+                  </li>
+                </ul>
+              </template>
+              <p v-if="!pending.length && !sentInvites.length" class="muted small">
+                还没有待处理申请。生成链接后可发给想加入的人。
+              </p>
+            </section>
+
+            <section class="drawer-section">
+              <h3>{{ T.notifications }}</h3>
+              <label class="switch-row">
+                <span>
+                  <span class="switch-title">{{ T.mute }}</span>
+                  <span class="muted small">静音后仍有未读计数，不弹出提醒。</span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  :checked="muted"
+                  aria-label="静音此房间"
+                  @change="toggleMute"
+                />
+              </label>
+            </section>
+
+            <section class="drawer-section danger-zone">
+              <h3>{{ T.dangerZone }}</h3>
+              <div class="danger-row">
+                <div>
+                  <span class="switch-title">{{ archived ? T.unarchive : T.archive }}</span>
+                  <span class="muted small">归档后会话移到列表底部，历史仍可浏览。</span>
+                </div>
+                <button class="ghost small" @click="toggleArchive">
+                  {{ archived ? T.unarchive : T.archive }}
+                </button>
+              </div>
+              <div class="danger-row">
+                <div>
+                  <span class="switch-title">{{ T.leave }}</span>
+                  <span class="muted small">退出后不再接收这个房间的新消息。</span>
+                </div>
+                <button v-if="!confirmLeave" class="danger small" @click="confirmLeave = true">
+                  {{ T.leave }}
+                </button>
+                <div v-else class="row-actions">
+                  <button class="ghost small" @click="confirmLeave = false">取消</button>
+                  <button class="danger small" @click="doLeave">确认退出</button>
+                </div>
+              </div>
+            </section>
           </template>
-          <ContactPanel v-else :address="session.id" />
-        </template>
-      </div>
+
+          <template v-else>
+            <section class="drawer-section">
+              <h3>资料</h3>
+              <p class="muted small">联系人只通过名片建立，不显示手机号或邮箱。</p>
+              <button class="primary" :disabled="cardBusy" @click="sendMyCard">
+                {{ cardBusy ? "发送中…" : "发送我的名片" }}
+              </button>
+            </section>
+            <section class="drawer-section">
+              <h3>{{ T.notifications }}</h3>
+              <p class="muted small">单聊通知跟随系统设置；房间静音在房间详情里调整。</p>
+            </section>
+          </template>
+        </div>
+      </template>
     </aside>
   </div>
 </template>

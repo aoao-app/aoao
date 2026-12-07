@@ -1,208 +1,359 @@
 /*
  * Dev-only IPC stand-in used when the page is opened in a plain browser
  * (`npm run dev` without Tauri). It exists so layout and keyboard work can be
- * reviewed without a Windows build; it is never bundled into a release, and the
- * UI shows a "预览数据" banner whenever it is active.
+ * reviewed without a Windows build and is never bundled into a release.
+ *
+ * Query flags: ?empty (fresh install), ?stall (snapshot never answers, to test
+ * the timeout and connection indicator), ?offline (every call rejects),
+ * ?slow=10000 (delay every call).
  */
 
+import { W_EPOCH, W_IS_OWNER, W_OWNER, W_OWNER_IS_ME, W_OWNER_ROLE } from "./terms.js";
+
 const hex = (n) => n.toString(16).padStart(2, "0").repeat(32);
+const now = () => Math.floor(Date.now() / 1000);
 
 const ME = "ao1qexampleselfaddress0000000000000000";
 const ALICE = "ao1qexamplealiceaddress00000000000000";
 const BOB = "ao1qexamplebobaddress000000000000000";
+const CAROL = "ao1qexamplecaroladdress00000000000000";
 
-const now = () => Math.floor(Date.now() / 1000);
+const people = {
+  [ME]: "林小满",
+  [ALICE]: "艾琳",
+  [BOB]: "鲍勃",
+  [CAROL]: "卡罗",
+};
+const nameOf = (address) => people[address] || "成员";
 
-const rooms = [
-  {
-    room_id: hex(11),
-    epoch: 3,
-    archived: false,
-    owner: ME,
-    owner_is_me: true,
-    members: 3,
-  },
-  {
-    room_id: hex(12),
-    epoch: 1,
-    archived: false,
-    owner: ALICE,
-    owner_is_me: false,
-    members: 2,
-  },
-];
+const roomOne = hex(11);
+const roomTwo = hex(12);
+const empty = new URL(location.href).searchParams.has("empty");
+const stall = new URL(location.href).searchParams.has("stall");
+const offline = new URL(location.href).searchParams.has("offline");
+const slow = Number(new URL(location.href).searchParams.get("slow") || 0);
+
+const identity = {
+  address: ME,
+  member: hex(81),
+  device: hex(61),
+  display_name: empty ? "" : "林小满",
+  avatar: null,
+};
+
+const contacts = empty
+  ? []
+  : [
+      { address: ALICE, display_name: "艾琳", avatar: null, endpoints: 2 },
+      { address: BOB, display_name: "鲍勃", avatar: null, endpoints: 1 },
+    ];
+
+let roomSeq = 13;
+const roomDefs = empty
+  ? []
+  : [
+      { room_id: roomOne, [W_OWNER]: ME, mine: true, [W_EPOCH]: 3 },
+      { room_id: roomTwo, [W_OWNER]: ALICE, mine: false, [W_EPOCH]: 1 },
+    ];
+
+const roomMembers = {
+  [roomOne]: [ME, ALICE, BOB],
+  [roomTwo]: [ALICE, ME],
+};
 
 const messages = {
-  [hex(11)]: [
+  [roomOne]: [
+    {
+      writer: BOB,
+      seq: 1,
+      kind: 8,
+      text: "",
+      room: roomOne,
+      received_at: now() - 900,
+      event_id: hex(30),
+      confirmed: 1,
+    },
     {
       writer: ALICE,
-      seq: 4,
+      seq: 2,
       kind: 0,
-      text: "条约版本已更新，接入点那边应该同步了。",
-      room: hex(11),
-      received_at: now() - 300,
+      text: "周末的行程定下来了吗？",
+      room: roomOne,
+      received_at: now() - 420,
       event_id: hex(31),
       confirmed: 2,
     },
     {
       writer: ME,
-      seq: 5,
+      seq: 3,
       kind: 0,
-      text: "收到。我这边已确认两位成员的设备。",
-      room: hex(11),
-      received_at: now() - 240,
+      text: "定了，周六早上出发。",
+      room: roomOne,
+      received_at: now() - 360,
       event_id: hex(32),
       confirmed: 2,
     },
     {
       writer: BOB,
-      seq: 6,
+      seq: 4,
       kind: 0,
-      text: "新设备已加入，历史消息还能读到。",
-      room: hex(11),
-      received_at: now() - 120,
+      text: "我带相机，顺便看看天气。",
+      room: roomOne,
+      received_at: now() - 300,
       event_id: hex(33),
       confirmed: 1,
     },
     {
       writer: ME,
-      seq: 7,
+      seq: 5,
       kind: 0,
-      text: "这条还在队列里，接入点暂时不可达。",
-      room: hex(11),
-      received_at: now() - 20,
+      text: "这条还在路上，马上到。",
+      room: roomOne,
+      received_at: now() - 60,
       event_id: hex(99),
       confirmed: 0,
     },
     {
-      writer: ALICE,
-      seq: 8,
+      writer: BOB,
+      seq: 6,
       kind: 24,
       text: "",
-      room: hex(11),
-      received_at: now() - 10,
+      room: roomOne,
+      received_at: now() - 30,
       event_id: hex(34),
       confirmed: 1,
     },
   ],
-  [hex(12)]: [
-    {
-      writer: ALICE,
-      seq: 1,
-      kind: 0,
-      text: "邀请链接 24 小时内有效，接受后需要 owner 批准。",
-      room: hex(12),
-      received_at: now() - 900,
-      event_id: hex(41),
-      confirmed: 0,
-    },
-  ],
+  [roomTwo]: empty
+    ? []
+    : [
+        {
+          writer: ALICE,
+          seq: 1,
+          kind: 0,
+          text: "邀请链接 24 小时内有效，接受后需要群主批准。",
+          room: roomTwo,
+          received_at: now() - 1500,
+          event_id: hex(41),
+          confirmed: 0,
+        },
+      ],
 };
 
-const direct = [
-  {
-    writer: ALICE,
-    seq: 2,
-    kind: 0,
-    text: "这是我的名片，先加联系人。",
-    room: null,
-    received_at: now() - 1800,
-    event_id: hex(51),
-    confirmed: 0,
-  },
-];
+const direct = empty
+  ? []
+  : [
+      {
+        writer: ALICE,
+        seq: 2,
+        kind: 0,
+        text: "名片已经发你了，记得存一下。",
+        room: null,
+        received_at: now() - 1800,
+        event_id: hex(51),
+        confirmed: 0,
+      },
+      {
+        writer: BOB,
+        seq: 3,
+        kind: 0,
+        text: "下次一起吃饭。",
+        room: null,
+        received_at: now() - 2400,
+        event_id: hex(52),
+        confirmed: 0,
+      },
+    ];
 
-const devices = [
-  { member: ME, device: hex(61), hint: hex(71), has_key_package: true, is_current: true },
-  { member: ME, device: hex(62), hint: null, has_key_package: true, is_current: false },
-  { member: ALICE, device: hex(63), hint: hex(72), has_key_package: true, is_current: false },
-  { member: BOB, device: hex(64), hint: null, has_key_package: false, is_current: false },
-];
+const devices = empty
+  ? []
+  : [
+      { member: ME, device: hex(61), hint: hex(71), has_key_package: true, is_current: true },
+      { member: ME, device: hex(62), hint: null, has_key_package: true, is_current: false },
+      { member: ALICE, device: hex(63), hint: hex(72), has_key_package: true, is_current: false },
+      { member: BOB, device: hex(64), hint: null, has_key_package: false, is_current: false },
+    ];
 
-const treaty = (roomId) => {
-  const room = rooms.find((r) => r.room_id === roomId) || rooms[0];
-  return {
+let pending = empty
+  ? []
+  : [
+      {
+        request_id: "req-1001",
+        room_id: roomOne,
+        requester: CAROL,
+        display_name: "卡罗",
+        avatar: null,
+        created_at: now() - 600,
+        inviter: ME,
+        state: "pending",
+      },
+    ];
+
+const sentEvents = new Set();
+
+let outboxRows = empty
+  ? []
+  : [
+      {
+        id: 7,
+        event: hex(99),
+        room: roomOne,
+        attempts: 2,
+        next_try_at: now() + 20,
+        targets: 2,
+      },
+    ];
+
+const outboxView = () => outboxRows.map((row) => ({ ...row }));
+
+function roomRows() {
+  return roomDefs.map((room) => ({
     room_id: room.room_id,
-    owner: room.owner,
-    owner_is_me: room.owner_is_me,
+    [W_EPOCH]: room[W_EPOCH],
+    archived: false,
+    [W_OWNER]: room[W_OWNER],
+    [W_OWNER_IS_ME]: room.mine,
+    members: (roomMembers[room.room_id] || []).length,
+  }));
+}
+
+function treaty(roomId) {
+  const room = roomDefs.find((r) => r.room_id === roomId);
+  if (!room) throw new Error("no such room");
+  const members = (roomMembers[roomId] || []).map((address) => ({
+    address,
+    role: address === room[W_OWNER] ? W_OWNER_ROLE : "member",
+    [W_IS_OWNER]: address === room[W_OWNER],
+    is_me: address === ME,
+    joined_at: now() - 86400 * 10,
+    display_name: nameOf(address),
+    avatar: null,
+  }));
+  return {
+    room_id: roomId,
+    [W_OWNER]: room[W_OWNER],
+    [W_OWNER_IS_ME]: room.mine,
     version: 4,
-    epoch: room.epoch,
-    archived: room.archived,
-    join_mode: room.owner_is_me ? "approval" : "open",
-    approvers: room.owner_is_me ? 1 : 0,
+    [W_EPOCH]: room[W_EPOCH],
+    archived: false,
+    join_mode: room.mine ? "approval" : "open",
+    approvers: room.mine ? 1 : 0,
     access_points: [hex(71), hex(72)],
-    members: [
-      {
-        address: room.owner,
-        role: "owner",
-        is_owner: true,
-        is_me: room.owner === ME,
-        joined_at: now() - 86400 * 30,
-      },
-      {
-        address: ALICE,
-        role: "member",
-        is_owner: false,
-        is_me: false,
-        joined_at: now() - 86400 * 12,
-      },
-      {
-        address: BOB,
-        role: "member",
-        is_owner: false,
-        is_me: false,
-        joined_at: now() - 86400 * 3,
-      },
-    ].slice(0, room.members),
+    members,
   };
-};
+}
+
+function recentRows() {
+  const flat = [];
+  for (const rows of Object.values(messages)) flat.push(...rows);
+  flat.push(...direct);
+  return flat.sort((a, b) => b.received_at - a.received_at);
+}
+
+function nextSeq(rows) {
+  return rows.reduce((max, row) => Math.max(max, row.seq), 0) + 1;
+}
+
+function sendView(ok = true, event = hex(160 + sentEvents.size)) {
+  return ok
+    ? { event, state: "delivered", accepted: 2, attempted: 2, rejected: [], errors: [] }
+    : { event, state: "queued", accepted: 0, attempted: 2, rejected: [4], errors: [] };
+}
+
+function roomDevices(roomId) {
+  const members = new Set(roomMembers[roomId] || []);
+  return devices
+    .filter((d) => members.has(d.member))
+    .map((d) => ({
+      ...d,
+      display_name: nameOf(d.member),
+      avatar: null,
+    }));
+}
 
 export function installMock() {
-  const empty = new URL(location.href).searchParams.has("empty");
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const listeners = new Map();
+  const emit = (name, payload) => {
+    for (const handler of listeners.get(name) || []) {
+      try {
+        handler({ event: name, payload });
+      } catch {
+        /* a listener must not break the mock dispatcher */
+      }
+    }
+  };
   self.__TAURI__ = {
+    event: {
+      listen: async (name, handler) => {
+        const rows = listeners.get(name) || [];
+        rows.push(handler);
+        listeners.set(name, rows);
+        return () => {
+          listeners.set(
+            name,
+            (listeners.get(name) || []).filter((row) => row !== handler),
+          );
+        };
+      },
+      emit: async (name, payload) => emit(name, payload),
+    },
     core: {
       invoke: async (cmd, args = {}) => {
-        await new Promise((r) => setTimeout(r, 40));
+        if (offline) throw new Error("network offline");
+        if (stall && cmd === "snapshot") return new Promise(() => {});
+        const isSend = ["send_message", "room_send", "send_card", "add_member"].includes(cmd);
+        await wait(slow || (isSend ? 350 : 20));
         switch (cmd) {
           case "identity_status":
-            return { address: ME, member: hex(81), device: hex(61), display_name: "本机" };
+            return { ...identity };
+          case "snapshot":
+            return {
+              identity: { ...identity },
+              contacts: contacts.slice(),
+              rooms: roomRows(),
+              outbox_len: outboxRows.length,
+              outbox: outboxView(),
+              recent: recentRows(),
+            };
+          case "set_profile":
+            identity.display_name = String(args.display_name ?? identity.display_name);
+            identity.avatar = args.avatar ?? null;
+            return null;
+          case "set_display_name":
+            identity.display_name = String(args.name ?? identity.display_name);
+            return null;
           case "list_contacts":
-            return empty
-              ? []
-              : [
-                  { address: ALICE, endpoints: 2 },
-                  { address: BOB, endpoints: 1 },
-                ];
+            return contacts.slice();
           case "list_rooms":
-            return empty ? [] : rooms;
+            return roomRows();
           case "recent_messages":
-            return direct;
+            return recentRows().slice(0, Number(args.limit) || 200);
           case "room_messages":
-            return messages[args.roomId] || [];
+            return (messages[args.roomId] || []).slice(-Number(args.limit || 200));
           case "room_treaty":
             return treaty(args.roomId);
           case "room_devices":
-            return devices;
+            return roomDevices(args.roomId);
+          case "pending_joins":
+            return pending.filter((row) => !args.roomId || row.room_id === args.roomId);
+          case "approve_join": {
+            const row = pending.find((r) => r.request_id === args.requestId);
+            if (row && !(roomMembers[row.room_id] || []).includes(row.requester)) {
+              roomMembers[row.room_id] = [...(roomMembers[row.room_id] || []), row.requester];
+            }
+            pending = pending.filter((r) => r.request_id !== args.requestId);
+            return { accepted: 1, attempted: 1, rejected: [], state: "delivered" };
+          }
+          case "reject_join":
+            pending = pending.filter((r) => r.request_id !== args.requestId);
+            return { accepted: 0, attempted: 1, rejected: [], state: "delivered" };
           case "home_ap_view":
-            return [
-              { hint: hex(71), ap_id: hex(91) },
-              { hint: hex(72), ap_id: hex(92) },
-            ];
+            return empty ? [] : [{ hint: hex(71), ap_id: hex(91) }, { hint: hex(72), ap_id: hex(92) }];
           case "outbox_items":
-            return args.unused
-              ? []
-              : [
-                  {
-                    id: 7,
-                    event: hex(99),
-                    room: hex(11),
-                    attempts: 3,
-                    next_try_at: now() + 30,
-                    targets: 2,
-                  },
-                ];
+            return outboxView();
           case "outbox_len":
-            return empty ? 0 : 1;
+            return outboxRows.length;
           case "contact_detail":
             return {
               address: args.address,
@@ -216,48 +367,77 @@ export function installMock() {
             return "aoao://invite/2/example-token-8f2c91";
           case "accept_invite":
             return {
-              room_id: hex(12),
+              room_id: roomTwo,
               entry_aps: [hex(72)],
               inviter: ALICE,
               card_sent: true,
               expires_at: now() + 86400,
             };
-          case "create_room":
+          case "create_room": {
+            const id = hex(roomSeq++);
+            roomDefs.push({ room_id: id, [W_OWNER]: ME, mine: true, [W_EPOCH]: 0 });
+            const picked = Array.isArray(args.members) ? args.members : [];
+            roomMembers[id] = [ME, ...picked.filter((m) => m !== ME)];
+            messages[id] = [];
             return {
-              room_id: hex(13),
-              epoch: 0,
+              room_id: id,
+              [W_EPOCH]: 0,
               archived: false,
-              owner: ME,
-              owner_is_me: true,
-              members: (args.members || []).length + 1,
+              [W_OWNER]: ME,
+              [W_OWNER_IS_ME]: true,
+              members: roomMembers[id].length,
             };
-          case "send_message":
-          case "room_send":
+          }
+          case "send_message": {
+            const rows = direct;
+            const event = hex(160 + sentEvents.size);
+            const failed = String(args.text || "").startsWith("失败");
+            rows.push({
+              writer: ME,
+              seq: nextSeq(rows),
+              kind: 0,
+              text: String(args.text || ""),
+              room: null,
+              received_at: now(),
+              event_id: event,
+              confirmed: failed ? 0 : 2,
+            });
+            sentEvents.add(event);
+            return sendView(!failed, event);
+          }
+          case "room_send": {
+            const rows = messages[args.roomId] || (messages[args.roomId] = []);
+            const event = hex(160 + sentEvents.size);
+            const failed = String(args.text || "").startsWith("失败");
+            rows.push({
+              writer: ME,
+              seq: nextSeq(rows),
+              kind: 0,
+              text: String(args.text || ""),
+              room: args.roomId,
+              received_at: now(),
+              event_id: event,
+              confirmed: failed ? 0 : 2,
+            });
+            sentEvents.add(event);
+            return sendView(!failed, event);
+          }
           case "send_card":
           case "add_member":
           case "announce_device":
           case "add_device":
-            return {
-              event: hex(99),
-              state: "delivered",
-              accepted: 2,
-              attempted: 2,
-              rejected: [],
-              errors: [],
-            };
-          case "remove_identity":
-            return {
-              devices: [hex(63)],
-              leaves: 1,
-              outcome: {
-                event: hex(98),
-                state: "delivered",
-                accepted: 1,
-                attempted: 1,
-                rejected: [],
-                errors: [],
-              },
-            };
+            return sendView();
+          case "remove_identity": {
+            if (args.address === ME) {
+              const index = roomDefs.findIndex((r) => r.room_id === args.roomId);
+              if (index >= 0) roomDefs.splice(index, 1);
+            } else {
+              roomMembers[args.roomId] = (roomMembers[args.roomId] || []).filter(
+                (m) => m !== args.address,
+              );
+            }
+            return { devices: [], leaves: 1, outcome: sendView() };
+          }
           case "attach_home_ap":
           case "rotate_home_ap":
           case "finish_rotation":
@@ -272,10 +452,14 @@ export function installMock() {
             return { applied: 2, sources: 1, acked: 1 };
           case "tick_now":
             return { events: 1, queued: 0 };
-          case "add_contact":
+          case "add_contact": {
+            if (!contacts.some((c) => c.address === BOB)) {
+              contacts.push({ address: BOB, display_name: "鲍勃", avatar: null, endpoints: 1 });
+            }
             return BOB;
+          }
           case "export_room":
-            return "/tmp/aoao/exports/example-room.json";
+            return "/tmp/aoao/exports/room-history.json";
           case "app_data_dir":
             return "/tmp/aoao/app-data";
           default:
@@ -284,4 +468,12 @@ export function installMock() {
       },
     },
   };
+  self.__aoaoEmit = (payload) => {
+    if (payload?.type === "delivered" && payload.event_id) {
+      outboxRows = outboxRows.filter((row) => row.event !== payload.event_id);
+    }
+    emit("aoao://core-event", payload);
+  };
 }
+
+export { nameOf };

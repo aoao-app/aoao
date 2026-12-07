@@ -3,7 +3,7 @@ import BaseDialog from "./BaseDialog.vue";
 import { addContact, closeDialog } from "../store.js";
 import { ref } from "vue";
 
-const hex = ref("");
+const cardHex = ref("");
 const error = ref("");
 const busy = ref(false);
 
@@ -11,7 +11,7 @@ async function submit() {
   error.value = "";
   busy.value = true;
   try {
-    await addContact(hex.value);
+    await addContact(cardHex.value);
     closeDialog();
   } catch (e) {
     error.value = `名片无效：${e}`;
@@ -24,22 +24,22 @@ async function submit() {
 <template>
   <BaseDialog
     title="加联系人"
-    lead="粘贴对方发给你的名片。aoao 没有用户搜索，关系只能凭名片或邀请码建立。"
+    lead="把对方发来的名片文本粘贴到这里。联系人只能靠交换名片建立，没有用户搜索。"
     @close="closeDialog"
   >
     <form class="stack" @submit.prevent="submit">
       <textarea
-        v-model="hex"
+        v-model="cardHex"
         data-autofocus
-        placeholder="名片内容（hex）"
+        placeholder="粘贴名片文本"
         aria-label="对方名片"
-        style="min-height: 110px; font-family: 'Cascadia Mono', monospace; font-size: 11px"
+        class="card-input"
       ></textarea>
       <div v-if="error" class="note danger" role="alert">{{ error }}</div>
     </form>
     <template #actions>
       <button class="ghost" @click="closeDialog">取消</button>
-      <button class="primary" :disabled="!hex.trim() || busy" @click="submit">添加联系人</button>
+      <button class="primary" :disabled="!cardHex.trim() || busy" @click="submit">添加</button>
     </template>
   </BaseDialog>
 </template>

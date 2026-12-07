@@ -1,0 +1,398 @@
+<script setup>
+import { computed, reactive, ref, watch } from "vue";
+import Avatar from "./Avatar.vue";
+import { T } from "../terms.js";
+import {
+  appDataDir,
+  attachServiceNode,
+  closeSettings,
+  copy,
+  exportHistory,
+  loadDevices,
+  loadServiceNodes,
+  myCard,
+  prefs,
+  roomName,
+  savePrefs,
+  saveProfile,
+  stamp,
+  state,
+  syncNow,
+  toast,
+  toggleMuteRoom,
+} from "../store.js";
+
+const sections = [
+  { id: "profile", label: T.sectionProfile },
+  { id: "card", label: T.sectionCard },
+  { id: "devices", label: T.sectionDevices },
+  { id: "notifications", label: T.sectionNotifications },
+  { id: "backup", label: T.sectionBackup },
+  { id: "advanced", label: T.sectionAdvanced },
+  { id: "about", label: T.sectionAbout },
+];
+
+const profile = reactive({
+  name: state.identity?.display_name || "",
+  bio: prefs.bio || "",
+  busy: false,
+  error: "",
+});
+
+const card = ref("");
+const cardLoading = ref(false);
+const devices = ref([]);
+const devicesLoading = ref(false);
+const backupPath = ref("");
+const backupError = ref("");
+const nodeHint = ref("");
+const nodesLoaded = ref(false);
+const nodesBusy = ref(false);
+const syncBusy = ref(false);
+const exportRoomId = ref(state.rooms[0]?.room_id || "");
+const exportPath = ref("");
+const exportError = ref("");
+
+const me = computed(() => state.identity || {});
+const hidePreview = computed(() => prefs.hidePreview);
+const lastSyncLabel = computed(() =>
+  prefs.lastSyncAt ? stamp(prefs.lastSyncAt / 1000) : "尚未同步",
+);
+
+function choose(id) {
+  state.settingsSection = id;
+}
+
+async function save() {
+  if (profile.busy) return;
+  profile.busy = true;
+  profile.error = "";
+  try {
+    await saveProfile(profile.name, profile.bio);
+  } catch (e) {
+    profile.error = String(e);
+  } finally {
+    profile.busy = false;
+  }
+}
+
+async function loadCard() {
+  if (card.value || cardLoading.value) return;
+  cardLoading.value = true;
+  try {
+    card.value = await myCard();
+  } catch {
+    card.value = "";
+  } finally {
+    cardLoading.value = false;
+  }
+}
+
+async function loadDeviceRows() {
+  if (devicesLoading.value) return;
+  devicesLoading.value = true;
+  try {
+    devices.value = await loadDevices();
+  } catch {
+    devices.value = [];
+  } finally {
+    devicesLoading.value = false;
+  }
+}
+
+async function loadNodes() {
+  if (nodesBusy.value) return;
+  nodesBusy.value = true;
+  try {
+    await loadServiceNodes();
+    nodesLoaded.value = true;
+  } catch {
+    /* the section shows the empty state */
+  } finally {
+    nodesBusy.value = false;
+  }
+}
+
+async function loadBackup() {
+  try {
+    backupPath.value = await appDataDir();
+    backupError.value = "";
+  } catch (e) {
+    backupError.value = String(e);
+  }
+}
+
+async function registerNode() {
+  if (!nodeHint.value.trim() || nodesBusy.value) return;
+  nodesBusy.value = true;
+  try {
+    await attachServiceNode(nodeHint.value);
+    nodeHint.value = "";
+  } catch (e) {
+    toast(`登记失败：${e}`, "error");
+  } finally {
+    nodesBusy.value = false;
+  }
+}
+
+async function runSync() {
+  if (syncBusy.value) return;
+  syncBusy.value = true;
+  try {
+    await syncNow();
+  } catch (e) {
+    toast(`同步失败：${e}`, "error");
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+async function runExport() {
+  if (!exportRoomId.value) return;
+  exportError.value = "";
+  try {
+    exportPath.value = await exportHistory(exportRoomId.value);
+    await copy(exportPath.value, "导出路径已复制");
+  } catch (e) {
+    exportError.value = String(e);
+  }
+}
+
+function setHidePreview(event) {
+  prefs.hidePreview = event.target.checked;
+  savePrefs();
+}
+
+function setMute(roomId) {
+  toggleMuteRoom(roomId);
+}
+
+function loadSection(id) {
+  if (id === "card") loadCard();
+  else if (id === "devices") loadDeviceRows();
+  else if (id === "backup") loadBackup();
+  else if (id === "advanced") loadNodes();
+}
+
+watch(() => state.settingsSection, loadSection, { immediate: true });
+watch(
+  () => state.rooms.map((r) => r.room_id).join(","),
+  () => {
+    if (!exportRoomId.value && state.rooms[0]) exportRoomId.value = state.rooms[0].room_id;
+  },
+);
+</script>
+
+<template>
+  <section class="settings" aria-label="设置">
+    <header class="settings-head">
+      <button class="icon" aria-label="返回聊天" @click="closeSettings">‹</button>
+      <h1>{{ T.settings }}</h1>
+    </header>
+
+    <div class="settings-body">
+      <nav class="settings-nav" aria-label="设置分节">
+        <button
+          v-for="section in sections"
+          :key="section.id"
+          class="settings-link"
+          :class="{ active: state.settingsSection === section.id }"
+          :aria-current="state.settingsSection === section.id ? 'page' : undefined"
+          @click="choose(section.id)"
+        >
+          {{ section.label }}
+        </button>
+      </nav>
+
+      <div class="settings-content">
+        <section v-if="state.settingsSection === 'profile'" class="settings-card">
+          <h2>{{ T.sectionProfile }}</h2>
+          <div class="profile-head">
+            <Avatar :name="profile.name || '我'" :seed="me.address || 'me'" :size="76" />
+            <div class="profile-avatar-actions">
+              <button class="ghost small" disabled aria-label="上传头像（暂未开放）">上传头像</button>
+              <span class="muted small">
+                {{ me.avatar ? "已设置头像，当前仍显示昵称首字母。" : "未设置头像，暂时显示昵称首字母。" }}
+              </span>
+            </div>
+          </div>
+
+          <label class="field">
+            <span>昵称</span>
+            <input v-model="profile.name" maxlength="32" data-autofocus aria-label="昵称" />
+          </label>
+          <label class="field">
+            <span>简介</span>
+            <textarea v-model="profile.bio" rows="3" maxlength="140" aria-label="简介" placeholder="一句话介绍自己"></textarea>
+          </label>
+
+          <div v-if="profile.error" class="note danger" role="alert">{{ profile.error }}</div>
+          <button class="primary" :disabled="!profile.name.trim() || profile.busy" @click="save">
+            {{ profile.busy ? "保存中…" : "保存" }}
+          </button>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'card'" class="settings-card">
+          <h2>{{ T.sectionCard }}</h2>
+          <p class="muted">
+            把名片文本发给对方，对方粘贴后即可添加你。名片不含手机号或邮箱，也不需要二维码。
+          </p>
+          <div class="copy-box">
+            <textarea readonly :value="card" aria-label="我的名片" placeholder="正在生成…"></textarea>
+            <button class="ghost" :disabled="!card" @click="copy(card, '名片已复制')">
+              {{ T.copy }}
+            </button>
+          </div>
+          <details class="fold">
+            <summary>显示身份地址</summary>
+            <code class="addr-text">{{ me.address || "—" }}</code>
+            <button class="ghost small" :disabled="!me.address" @click="copy(me.address, '地址已复制')">
+              复制地址
+            </button>
+          </details>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'devices'" class="settings-card">
+          <h2>{{ T.sectionDevices }}</h2>
+          <p class="muted">已在这个身份下登记的设备。新设备加入房间后会自动出现在这里。</p>
+          <p v-if="devicesLoading" class="muted small">正在加载…</p>
+          <ul v-else-if="devices.length" class="device-list">
+            <li v-for="device in devices" :key="device.device" class="device-row">
+              <Avatar :name="device.name" :seed="device.device" :size="40" />
+              <div class="device-meta">
+                <span class="device-name">
+                  {{ device.name }}
+                  <span v-if="device.is_current" class="tag">本机</span>
+                </span>
+                <span class="muted small">
+                  {{ device.is_current ? "本机设备" : "已登记设备" }} ·
+                  {{ device.rooms.length ? `在 ${device.rooms.length} 个房间中` : "尚未加入房间" }}
+                </span>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="muted small">还没有可显示的设备。</p>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'notifications'" class="settings-card">
+          <h2>{{ T.sectionNotifications }}</h2>
+          <label class="switch-row">
+            <span>
+              <span class="switch-title">隐藏消息内容</span>
+              <span class="muted small">通知默认只提示「有新消息」，不显示正文。</span>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              :checked="hidePreview"
+              aria-label="通知中隐藏消息内容"
+              @change="setHidePreview"
+            />
+          </label>
+
+          <h3 class="subhead">房间静音</h3>
+          <p v-if="!state.rooms.length" class="muted small">还没有房间。</p>
+          <label v-for="room in state.rooms" :key="room.room_id" class="switch-row room-switch">
+            <span class="switch-title">{{ roomName(room.room_id) }}</span>
+            <input
+              type="checkbox"
+              role="switch"
+              :checked="Boolean(prefs.mutedRooms[room.room_id])"
+              :aria-label="`静音 ${roomName(room.room_id)}`"
+              @change="setMute(room.room_id)"
+            />
+          </label>
+          <p class="muted small">桌面通知尚未接入系统托盘，此偏好会保存在本机。</p>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'backup'" class="settings-card">
+          <h2>{{ T.sectionBackup }}</h2>
+          <div class="note warn">
+            <strong>群主密钥丢失 = 房间停止更新。</strong>
+            历史仍可读，但成员变更、房间设置升级与加入审批都会停止。
+          </div>
+          <p class="muted">
+            备份方式是退出应用后，离线复制本机应用数据目录中的身份文件。不要把密钥文件放进公开链接或聊天记录。
+          </p>
+          <div class="copy-box">
+            <input readonly :value="backupPath" aria-label="应用数据目录" placeholder="点击下方按钮读取" />
+            <button class="ghost" :disabled="!backupPath" @click="copy(backupPath, '路径已复制')">
+              复制路径
+            </button>
+          </div>
+          <div v-if="backupError" class="note danger" role="alert">{{ backupError }}</div>
+          <button class="ghost" @click="loadBackup">查看备份位置</button>
+          <ul class="plain-list">
+            <li>换机前先备份，再在新机恢复，最后用旧机确认房间状态。</li>
+            <li>密钥文件等同身份，不要发送给任何人。</li>
+          </ul>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'advanced'" class="settings-card">
+          <h2>{{ T.sectionAdvanced }}</h2>
+
+          <details class="fold">
+            <summary>身份地址</summary>
+            <code class="addr-text">{{ me.address || "—" }}</code>
+            <button class="ghost small" :disabled="!me.address" @click="copy(me.address, '地址已复制')">
+              复制地址
+            </button>
+          </details>
+
+          <h3 class="subhead">{{ T.serviceNodes }}</h3>
+          <p class="muted small">消息通过这里列出的服务节点投递。地址只在本页显示。</p>
+          <ul v-if="state.serviceNodes.length" class="node-list">
+            <li v-for="node in state.serviceNodes" :key="node.hint" class="node-row">
+              <code>{{ node.hint }}</code>
+              <button class="ghost small" @click="copy(node.hint, '服务节点地址已复制')">
+                {{ T.copy }}
+              </button>
+            </li>
+          </ul>
+          <p v-else-if="nodesLoaded" class="muted small">还没有登记服务节点。</p>
+          <form class="inline-form" @submit.prevent="registerNode">
+            <input v-model="nodeHint" placeholder="服务节点地址" aria-label="服务节点地址" autocomplete="off" />
+            <button :disabled="!nodeHint.trim() || nodesBusy">登记</button>
+          </form>
+
+          <h3 class="subhead">消息诊断</h3>
+          <div class="kv">
+            <span class="k">连接状态</span>
+            <span class="v">
+              {{ state.connection === "online" ? T.connectionOnline : state.connection === "connecting" ? T.connectionConnecting : T.connectionOffline }}
+            </span>
+            <span class="k">队列</span><span class="v">{{ state.outboxLen }} 条</span>
+            <span class="k">最近同步</span><span class="v">{{ lastSyncLabel }}</span>
+          </div>
+          <button class="ghost" :disabled="syncBusy" @click="runSync">
+            {{ syncBusy ? "同步中…" : "立即同步" }}
+          </button>
+
+          <h3 class="subhead">导出房间历史</h3>
+          <div class="inline-form">
+            <select v-model="exportRoomId" aria-label="选择要导出的房间">
+              <option v-for="room in state.rooms" :key="room.room_id" :value="room.room_id">
+                {{ roomName(room.room_id) }}
+              </option>
+            </select>
+            <button :disabled="!exportRoomId" @click="runExport">导出</button>
+          </div>
+          <p v-if="exportPath" class="muted small">已导出：{{ exportPath }}</p>
+          <p v-if="exportError" class="danger-text small">{{ exportError }}</p>
+        </section>
+
+        <section v-else class="settings-card">
+          <h2>{{ T.sectionAbout }}</h2>
+          <div class="about-mark">aoao</div>
+          <p class="muted">桌面预览版 · 本地优先</p>
+          <ul class="plain-list">
+            <li>消息在参与者设备之间端到端加密。</li>
+            <li>身份与密钥只保存在本机，不设账号系统。</li>
+            <li>联系人靠名片或邀请码建立。</li>
+          </ul>
+          <p class="muted small">版本 {{ "0.0.0-preview" }}</p>
+        </section>
+      </div>
+    </div>
+  </section>
+</template>
