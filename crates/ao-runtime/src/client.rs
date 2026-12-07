@@ -568,9 +568,13 @@ impl Client {
                             if let Ok(p) =
                                 ao_core::finalize::FinalizePayload::from_bytes(&d.event.payload)
                             {
-                                let list = stamps.entry(p.event_id).or_default();
-                                if !list.contains(&p.ap_id) {
-                                    list.push(p.ap_id);
+                                // A batch stamp votes for every event it
+                                // covers (§7.1); field 0 is just the first.
+                                for event_id in p.stamped_events() {
+                                    let list = stamps.entry(event_id).or_default();
+                                    if !list.contains(&p.ap_id) {
+                                        list.push(p.ap_id);
+                                    }
                                 }
                             }
                             continue;

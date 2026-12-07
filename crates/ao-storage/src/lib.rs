@@ -270,6 +270,11 @@ pub trait Storage: Send + Sync {
     fn set_join_pending_state(&self, room_id: &Key32, request_id: &Key32, state: u64)
         -> Result<()>;
 
+    /// Delete decided presentations (`state != 0`) created before
+    /// `decided_before`. Pending rows are never pruned: the owner may still
+    /// approve them. Returns the number of rows removed.
+    fn prune_join_pending(&self, decided_before: u64) -> Result<u64>;
+
     /// All cached presentations; used at startup to apply approvals that were
     /// logged before the process restarted.
     fn load_join_pending(&self) -> Result<Vec<JoinPending>>;

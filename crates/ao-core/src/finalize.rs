@@ -5,6 +5,10 @@
 //! from the event. Callers must therefore verify that the event writer's
 //! device certificate belongs to `ap_id` before calling [`Quorum::record`];
 //! this module only counts distinct `ap_id`s, which is what the spec requires.
+//!
+//! Field 4 lets one stamp cover a batch of events (§16 G13). Batch stamps only
+//! reduce the k-fold amplification; they do not change what solidifying means:
+//! each event in the batch independently earns that access point's vote.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -23,16 +27,35 @@ pub struct FinalizePayload {
     /// The access point's log Merkle root when it stamped.
     pub seen_root: [u8; 32],
     pub ap_id: [u8; 32],
+    /// Field 4: other events confirmed by the same stamp (§7.1, batch stamps).
+    ///
+    /// Empty is the normal case and is omitted from the encoding, so a
+    /// single-event stamp is byte-identical to a payload that predates batch.
+    /// Field 0 stays the primary event; [`Self::stamped_events`] is what
+    /// counting uses.
+    pub batch: Vec<[u8; 32]>,
 }
 
 impl FinalizePayload {
     pub fn to_value(&self) -> Value {
-        Value::int_map(vec![
+        let mut entries = vec![
             (0, Value::Bytes(self.event_id.to_vec())),
             (1, Value::Uint(self.epoch)),
             (2, Value::Bytes(self.seen_root.to_vec())),
             (3, Value::Bytes(self.ap_id.to_vec())),
-        ])
+        ];
+        if !self.batch.is_empty() {
+            entries.push((
+                4,
+                Value::Array(
+                    self.batch
+                        .iter()
+                        .map(|id| Value::Bytes(id.to_vec()))
+                        .collect(),
+                ),
+            ));
+        }
+        Value::int_map(entries)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
@@ -49,12 +72,43 @@ impl FinalizePayload {
             epoch: v.get(1).and_then(Value::as_uint).ok_or(missing("epoch"))?,
             seen_root: fixed32(v.get(2).ok_or(missing("seen_root"))?)?,
             ap_id: fixed32(v.get(3).ok_or(missing("ap_id"))?)?,
+            batch: batch_list(v.get(4))?,
         })
+    }
+
+    /// Every event this stamp covers: field 0 first, then the batch entries in
+    /// encoded order, with duplicates dropped (§7.2).
+    ///
+    /// One stamp is one vote per event, so a payload that repeats an id in its
+    /// batch still counts once for that id.
+    pub fn stamped_events(&self) -> Vec<[u8; 32]> {
+        let mut out = Vec::with_capacity(self.batch.len() + 1);
+        out.push(self.event_id);
+        for id in &self.batch {
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        out
     }
 }
 
 fn missing(field: &'static str) -> cbor::Error {
     cbor::Error::UnsupportedType(field)
+}
+
+/// Field 4 is optional: an absent key is an empty batch, which is how payloads
+/// written before batch stamps decode. A present batch must be an array of
+/// 32-byte strings — anything else is a malformed payload, not a tolerant one,
+/// because silently dropping entries would lose votes an AP meant to cast.
+fn batch_list(v: Option<&Value>) -> Result<Vec<[u8; 32]>, cbor::Error> {
+    let Some(value) = v else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or(cbor::Error::UnsupportedType("batch"))?;
+    items.iter().map(fixed32).collect()
 }
 
 fn fixed32(v: &Value) -> Result<[u8; 32], cbor::Error> {
@@ -134,12 +188,25 @@ impl Quorum {
         quorum_of(self.k)
     }
 
-    /// Record one finalize. Returns the current distinct count for the event.
-    /// Recording the same `ap_id` twice does not increase the count (§7.2).
+    /// Record one finalize. Returns the current distinct count for the
+    /// payload's primary event (field 0).
+    ///
+    /// A batch stamp casts one vote for every event it covers, so each id from
+    /// [`FinalizePayload::stamped_events`] gets the `ap_id` counted once — a
+    /// duplicate inside the batch, or a batch that repeats field 0, changes
+    /// nothing. Recording the same `ap_id` twice does not increase any count
+    /// (§7.2).
     pub fn record(&mut self, p: &FinalizePayload) -> usize {
-        let set = self.votes.entry(p.event_id).or_default();
-        set.insert(p.ap_id);
-        set.len()
+        let ids = p.stamped_events();
+        let mut primary = 0;
+        for id in &ids {
+            let set = self.votes.entry(*id).or_default();
+            set.insert(p.ap_id);
+            if id == &p.event_id {
+                primary = set.len();
+            }
+        }
+        primary
     }
 
     pub fn count(&self, event_id: &[u8; 32]) -> usize {
@@ -232,6 +299,7 @@ mod tests {
             epoch: 0,
             seen_root: [0; 32],
             ap_id: ap,
+            batch: vec![],
         };
         assert!(verify_stamp(&p, &device, &cert, 150, &treaty).is_ok());
     }
@@ -246,6 +314,7 @@ mod tests {
             epoch: 0,
             seen_root: [0; 32],
             ap_id: ap,
+            batch: vec![],
         };
         assert_eq!(
             verify_stamp(&p, &device, &cert, 150, &treaty).unwrap_err(),
@@ -271,6 +340,7 @@ mod tests {
             epoch: 0,
             seen_root: [0; 32],
             ap_id: ap,
+            batch: vec![],
         };
         let other_writer = key(5).verifying_key().to_bytes();
         assert!(matches!(
@@ -289,6 +359,14 @@ mod tests {
             epoch: 1,
             seen_root: [0; 32],
             ap_id: [ap; 32],
+            batch: vec![],
+        }
+    }
+
+    fn f_batch(event: u8, ap: u8, batch: Vec<[u8; 32]>) -> FinalizePayload {
+        FinalizePayload {
+            batch,
+            ..f(event, ap)
         }
     }
 
@@ -299,6 +377,89 @@ mod tests {
             FinalizePayload::from_bytes(&p.to_bytes().unwrap()).unwrap(),
             p
         );
+    }
+
+    #[test]
+    fn empty_batch_encodes_like_a_pre_batch_payload() {
+        let p = f(1, 2);
+        // Field 4 is omitted when empty, so the encoding is byte-for-byte what
+        // an implementation that predates batch stamps writes.
+        let v = p.to_value();
+        assert!(v.get(4).is_none());
+        assert_eq!(v.as_map().unwrap().len(), 4);
+        // An explicit empty array decodes to the same payload.
+        let entries = match p.to_value() {
+            Value::Map(entries) => entries,
+            _ => unreachable!(),
+        };
+        let mut with_key = entries;
+        with_key.push((Value::Uint(4), Value::Array(vec![])));
+        assert_eq!(
+            FinalizePayload::from_value(&Value::Map(with_key)).unwrap(),
+            p
+        );
+        assert_eq!(p.stamped_events(), vec![[1u8; 32]]);
+    }
+
+    #[test]
+    fn batch_roundtrips_and_expands_in_order() {
+        let p = f_batch(1, 2, vec![[2; 32], [3; 32]]);
+        let bytes = p.to_bytes().unwrap();
+        assert_eq!(FinalizePayload::from_bytes(&bytes).unwrap(), p);
+        assert_eq!(
+            p.stamped_events(),
+            vec![[1u8; 32], [2u8; 32], [3u8; 32]],
+            "primary first, then batch order"
+        );
+    }
+
+    #[test]
+    fn batch_repeating_its_primary_or_itself_expands_once() {
+        let p = f_batch(1, 2, vec![[1; 32], [2; 32], [1; 32], [2; 32]]);
+        assert_eq!(p.stamped_events(), vec![[1u8; 32], [2u8; 32]]);
+    }
+
+    #[test]
+    fn quorum_counts_every_batched_event_once() {
+        let mut q = Quorum::new(3);
+        assert_eq!(q.threshold(), 2);
+        let p = f_batch(1, 10, vec![[2; 32], [3; 32]]);
+        assert_eq!(q.record(&p), 1, "return is the primary event's count");
+        assert_eq!(q.count(&[2; 32]), 1);
+        assert_eq!(q.count(&[3; 32]), 1);
+        assert!(!q.solidified(&[3; 32]));
+
+        // The same AP in the same batch changes nothing.
+        q.record(&p);
+        assert_eq!(q.count(&[2; 32]), 1);
+
+        // A second AP stamps the same batch.
+        q.record(&f_batch(1, 11, vec![[2; 32], [3; 32]]));
+        assert_eq!(q.count(&[1; 32]), 2);
+        assert_eq!(q.count(&[2; 32]), 2);
+        assert_eq!(q.count(&[3; 32]), 2);
+        assert!(q.solidified(&[3; 32]));
+    }
+
+    #[test]
+    fn batch_with_duplicates_counts_each_ap_once() {
+        let mut q = Quorum::new(3);
+        let p = f_batch(1, 10, vec![[2; 32], [2; 32], [2; 32]]);
+        q.record(&p);
+        assert_eq!(q.count(&[2; 32]), 1);
+        q.record(&f_batch(1, 10, vec![[2; 32]]));
+        assert_eq!(q.count(&[2; 32]), 1, "same ap, same event, once");
+    }
+
+    #[test]
+    fn quorum_without_batch_behaves_as_before() {
+        let mut q = Quorum::new(3);
+        assert_eq!(q.record(&f(1, 10)), 1);
+        assert_eq!(q.record(&f(1, 10)), 1);
+        assert!(!q.solidified(&[1; 32]));
+        assert_eq!(q.record(&f(1, 11)), 2);
+        assert!(q.solidified(&[1; 32]));
+        assert_eq!(q.count(&[2; 32]), 0, "no unrelated events were touched");
     }
 
     #[test]

@@ -41,6 +41,24 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], u8> {
 /// How many inbox events one PULL returns. Large rooms pull in pages.
 pub const PULL_LIMIT: usize = 500;
 
+/// How many extra events one kind=11 finalize may cover (§16 G13). Field 0 is
+/// the primary event, so one stamp covers at most `BATCH_STAMP_MAX + 1`.
+pub const BATCH_STAMP_MAX: usize = 64;
+
+/// Decided join presentations are kept this long so a late retransmission
+/// still answers the same; pending rows are never pruned (§10.4).
+pub const JOIN_PENDING_RETENTION_DAYS: u64 = 30;
+
+const DAY_SECS: u64 = 86_400;
+
+/// What one peer room sync ingested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    pub accepted: usize,
+    pub stored: usize,
+    pub rejected: usize,
+}
+
 pub struct ApCore {
     now_override: Option<u64>,
     attachments: AttachmentTable,
@@ -100,6 +118,11 @@ impl ApCore {
         // request; replaying the rooms above is what makes them visible.
         core.refresh_pending_rooms();
         core.settle_all_pending();
+        // Decided presentations from before the retention window are no
+        // longer useful: a token that old cannot still be approved. Pending
+        // rows stay, because the owner may approve them at any time.
+        let now = core.now();
+        core.prune_join_pending(now, true);
         Ok(core)
     }
 
@@ -466,20 +489,22 @@ impl ApCore {
             .ok_or(ErrorCode::NotAttached.as_u8())?;
         let outcome = room.push(&auth.identity, &auth.writer, &push.events)?;
 
-        // Stamp every newly stored event as this access point (§7.1). The
-        // stamps are ordinary kind=11 events in the room log, so members pick
-        // them up through the same pull they use for everything else.
+        // Stamp the newly stored events as this access point (§7.1). One
+        // kind=11 event carries a batch of up to BATCH_STAMP_MAX others
+        // (§16 G13), so a page of events costs one stamp instead of N.
         let mut stamped: Vec<(u64, Vec<u8>)> = Vec::new();
         if let (Some(identity), Some(device), Some(cert)) = (
             self.ap_identity.as_ref(),
             self.ap_device.as_ref(),
             self.ap_cert.as_ref(),
         ) {
-            for (event_id, _, _) in &outcome.stored {
-                let writer = device.verifying_key().to_bytes();
+            let writer = device.verifying_key().to_bytes();
+            let ids: Vec<[u8; 32]> = outcome.stored.iter().map(|(id, _, _)| *id).collect();
+            for chunk in ids.chunks(BATCH_STAMP_MAX + 1) {
+                // `chunks` never yields an empty slice, so field 0 exists.
                 let seq = room.writer_next_seq(&writer);
                 let raw = room
-                    .finalize(identity, device, cert, *event_id, seq, now)
+                    .finalize(identity, device, cert, chunk, seq, now)
                     .map_err(|_| ErrorCode::BadSignature.as_u8())?;
                 stamped.push((seq, raw));
             }
@@ -594,6 +619,110 @@ impl ApCore {
         .to_frame()
         .and_then(|f| f.encode())
         .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Ingest a peer's ROOM_SYNC reply into this access point's room log
+    /// (§16 G8).
+    ///
+    /// `fetch` performs the ROOM_SYNC round trip; the core stays transport
+    /// independent, so the caller hands it its own client. Only a treaty-
+    /// delegated access point is accepted — peering alone grants relay, not the
+    /// room log — and every returned event must belong to this room's scope and
+    /// be writable by its author (a member, or a delegated AP's finalize stamp).
+    /// A learner catching up after a rotation enters through this same path.
+    pub fn sync_from_peer<F>(
+        &mut self,
+        peer: &[u8; 32],
+        room_id: [u8; 32],
+        fetch: F,
+    ) -> Result<SyncStats, u8>
+    where
+        F: FnOnce(&RoomSync) -> Result<RoomSyncReply, u8>,
+    {
+        let now = self.now();
+        let room = self
+            .rooms
+            .get(&room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        if !room.ap_delegated(peer) {
+            return Err(if room.is_member(peer) {
+                ErrorCode::NotMember.as_u8()
+            } else {
+                ErrorCode::NoPeer.as_u8()
+            });
+        }
+        let cursors = room.cursors();
+        let reply = fetch(&RoomSync { room_id, cursors })?;
+        if reply.room_id != room_id {
+            return Err(ErrorCode::BadEncoding.as_u8());
+        }
+
+        let (outcome, treaty_bytes) = {
+            let room = self.rooms.get_mut(&room_id).expect("checked above");
+            let before = (room.treaty().version, room.treaty().epoch);
+            let outcome = room.ingest_sync(&reply.events);
+            let after = (room.treaty().version, room.treaty().epoch);
+            let bytes = if after != before {
+                room.treaty().to_bytes().ok()
+            } else {
+                None
+            };
+            (outcome, bytes)
+        };
+
+        if let Some(store) = &self.storage {
+            for (writer, seq, kind, raw) in &outcome.stored {
+                store
+                    .append_room_event(&room_id, writer, *seq, *kind, raw, now)
+                    .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+            }
+        }
+        if let Some(bytes) = &treaty_bytes {
+            // The synced log carried a treaty revision; keep the stored row in
+            // step so retention and a restart see the same revision.
+            self.persist_treaty(&room_id, bytes, now)?;
+        }
+
+        Ok(SyncStats {
+            accepted: outcome.accepted.len(),
+            stored: outcome.stored.len(),
+            rejected: outcome.rejected.len(),
+        })
+    }
+
+    /// One housekeeping pass: rotation timeout alerts and the daily join
+    /// presentation prune. Nothing here changes a room's phase.
+    pub fn tick(&mut self, now: u64) {
+        for room in self.rooms.values_mut() {
+            room.rotation_tick(now);
+        }
+        self.prune_join_pending(now, false);
+    }
+
+    /// Delete decided join presentations older than the retention window.
+    /// `force` runs it regardless of the daily gate; startup does, the tick
+    /// does not.
+    fn prune_join_pending(&mut self, now: u64, force: bool) -> u64 {
+        let Some(store) = self.storage.clone() else {
+            return 0;
+        };
+        if !force {
+            let last = store
+                .meta("join_pending_pruned_at")
+                .ok()
+                .flatten()
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes);
+            if let Some(last) = last {
+                if now < last.saturating_add(DAY_SECS) {
+                    return 0;
+                }
+            }
+        }
+        let cutoff = now.saturating_sub(JOIN_PENDING_RETENTION_DAYS * DAY_SECS);
+        let removed = store.prune_join_pending(cutoff).unwrap_or(0);
+        let _ = store.set_meta("join_pending_pruned_at", &now.to_be_bytes());
+        removed
     }
 
     /// Register a token presentation (§10.4).
@@ -1037,6 +1166,9 @@ impl ApCore {
     /// Run one retention pass. Room events are purged here, not in storage,
     /// because the Merkle checkpoint must be taken from the live tree first.
     pub fn cleanup(&mut self, now: u64) -> Result<CleanupStats, String> {
+        // Rotation timeout warnings and the daily presentation prune ride the
+        // same maintenance pass; neither changes a room phase.
+        self.tick(now);
         let Some(store) = self.storage.clone() else {
             return Ok(CleanupStats::default());
         };

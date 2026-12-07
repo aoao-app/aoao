@@ -22,15 +22,11 @@ pub type TokenHash = [u8; 32];
 
 /// `invite_grant` payload (protocol-00 §10.3), already verified as signed by
 /// an owner or admin of the room.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grant {
-    pub token_hash: TokenHash,
-    pub kind: u64,
-    pub role_hint: u64,
-    pub expires_at: u64,
-    pub max_uses: u64,
-    pub issuer: [u8; 32],
-}
+///
+/// The canonical codec and the field numbers live in [`crate::join`]; the token
+/// table uses the same type so the lifecycle and the wire format cannot drift
+/// apart.
+pub use crate::join::InviteGrant as Grant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {

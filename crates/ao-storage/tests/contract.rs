@@ -373,6 +373,41 @@ fn join_presentations_round_trip_and_keep_their_state() {
 }
 
 #[test]
+fn prune_join_pending_removes_only_decided_rows_before_cutoff() {
+    let (_dir, store) = db();
+    let room = key(23);
+    let row = |request: u8, created_at: u64, state: u64| JoinPending {
+        room_id: room,
+        request_id: key(request),
+        token_hash: key(24),
+        requester: key(40 + request),
+        profile_raw: b"self-signed".to_vec(),
+        created_at,
+        state,
+    };
+
+    // One undecided row and three decided rows, two of them old.
+    store.put_join_pending(&row(1, 100, 0)).unwrap();
+    store.put_join_pending(&row(2, 100, 1)).unwrap();
+    store.put_join_pending(&row(3, 200, 2)).unwrap();
+    store.put_join_pending(&row(4, 2_000, 1)).unwrap();
+
+    assert_eq!(store.prune_join_pending(1_000).unwrap(), 2);
+    // Pending rows survive regardless of age: they still await the log.
+    assert!(store.join_pending(&room, &key(1)).unwrap().is_some());
+    assert!(store.join_pending(&room, &key(2)).unwrap().is_none());
+    assert!(store.join_pending(&room, &key(3)).unwrap().is_none());
+    assert!(
+        store.join_pending(&room, &key(4)).unwrap().is_some(),
+        "decided but newer than the cutoff"
+    );
+    assert_eq!(store.load_join_pending().unwrap().len(), 2);
+
+    // A second pass is a no-op.
+    assert_eq!(store.prune_join_pending(1_000).unwrap(), 0);
+}
+
+#[test]
 fn credentials_expire_with_grace() {
     let (_dir, store) = db();
     let member = key(1);

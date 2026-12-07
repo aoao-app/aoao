@@ -4,7 +4,10 @@
   "version": "0.0.0",
   "identifier": "app.aoao.desktop",
   "build": {
-    "frontendDist": "frontend"
+    "beforeDevCommand": { "cwd": "frontend", "script": "npm run dev", "wait": false },
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": { "cwd": "frontend", "script": "npm run build", "wait": true },
+    "frontendDist": "../frontend/dist"
   },
   "app": {
     "withGlobalTauri": true,
@@ -14,13 +17,13 @@
         "title": "aoao",
         "width": 1040,
         "height": 720,
-        "minWidth": 720,
-        "minHeight": 520,
+        "minWidth": 760,
+        "minHeight": 540,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost http://localhost:5173 ws://localhost:5173"
     }
   },
   "bundle": {

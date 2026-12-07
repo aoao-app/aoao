@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ao_core::event;
 use ao_core::finalize::{self, FinalizePayload};
 use ao_core::identity::DeviceCert;
+use ao_core::join::{InviteGrant, JoinApprove};
 use ao_core::merkle;
 use ao_core::policy::{self, CommitPayload, PolicyPayload};
+use ao_core::rotation::{Phase, Rotation, RotationEvent};
 use ao_core::treaty::{Treaty, ROLE_ADMIN, ROLE_OWNER};
 use ao_core::ErrorCode;
 use ed25519_dalek::SigningKey;
-
-use crate::join::{self, InviteGrant, JoinApprove};
 
 #[derive(Default)]
 struct WriterLog {
@@ -69,6 +69,13 @@ pub struct RoomStore {
     /// Request ids an approver approved (kind 8) or rejected (kind 9).
     approved: HashSet<[u8; 32]>,
     rejected: HashSet<[u8; 32]>,
+    /// Current rotation round, rebuilt from kind=17 log events (§6.7).
+    rotation: Option<Rotation>,
+    /// Latched joint-timeout warning from [`Rotation::tick`]; never a phase.
+    rotation_alert: bool,
+    /// Kind=17 readiness/acks seen before their proposal during a replay. They
+    /// are applied once the round exists, so log order cannot lose a phase.
+    pending_rotation: Vec<Vec<u8>>,
 }
 
 pub struct PushOutcome {
@@ -76,6 +83,16 @@ pub struct PushOutcome {
     pub rejected: Vec<u64>,
     /// Events accepted in this call, in order: (id, raw, epoch).
     pub stored: Vec<([u8; 32], Vec<u8>, u64)>,
+}
+
+/// What ingesting a peer's ROOM_SYNC reply brought in. `stored` carries enough
+/// to write the same rows a local push would have written.
+#[derive(Default)]
+pub struct IngestOutcome {
+    pub accepted: Vec<([u8; 32], u64)>,
+    pub rejected: Vec<u64>,
+    /// Newly stored events in order: (writer, seq, kind, raw).
+    pub stored: Vec<([u8; 32], u64, u64, Vec<u8>)>,
 }
 
 impl RoomStore {
@@ -93,6 +110,9 @@ impl RoomStore {
             revoked: HashSet::new(),
             approved: HashSet::new(),
             rejected: HashSet::new(),
+            rotation: None,
+            rotation_alert: false,
+            pending_rotation: Vec::new(),
         }
     }
 
@@ -149,7 +169,10 @@ impl RoomStore {
         writer: &[u8; 32],
         events: &[Vec<u8>],
     ) -> Result<PushOutcome, u8> {
-        if !self.treaty.is_member(identity) {
+        // A member may push; a delegated access point may only write the two
+        // roles the log gives it (finalize stamps and rotation readiness), and
+        // those are gated per event in `accept_event`.
+        if !self.treaty.is_member(identity) && !self.ap_event_writer(identity) {
             return Err(ErrorCode::NotMember.as_u8());
         }
         let mut out = PushOutcome {
@@ -169,59 +192,12 @@ impl RoomStore {
                     continue;
                 }
             };
-            if &decoded.event.writer != writer {
-                out.rejected.push(ErrorCode::UnknownWriter.as_u8() as u64);
-                continue;
-            }
-            // §5.1 v1: an event is bound to exactly one scope. Accepting an
-            // event under a different scope would make cross-room replay work.
-            if decoded.event.scope != self.treaty.room_id {
-                out.rejected.push(ErrorCode::BadEncoding.as_u8() as u64);
-                continue;
-            }
-            if let Some(mode) = self.archived {
-                if mode == 1 {
-                    out.rejected.push(ErrorCode::Archived.as_u8() as u64);
-                    continue;
-                }
-            }
-            let kind = decoded.event.kind;
-            if !self.kind_allowed(kind) {
-                out.rejected.push(ErrorCode::UnsupportedKind.as_u8() as u64);
-                continue;
-            }
-            self.devices.insert(decoded.event.writer, decoded.author);
-            if kind == 3 {
-                if let Err(code) = self.apply_policy(&decoded, identity) {
-                    out.rejected.push(code as u64);
-                    continue;
-                }
-            }
-            if kind == 2 {
-                if let Err(code) = self.check_commit(&decoded) {
-                    out.rejected.push(code as u64);
-                    continue;
-                }
-            }
-            let log = self.logs.entry(decoded.event.writer).or_default();
-            match log.add(decoded.event.seq, decoded.id, raw.clone()) {
+            match self.accept_event(&decoded, raw, identity, Some(writer)) {
                 Ok(true) => {
                     changed = true;
                     out.accepted.push((decoded.event.writer, decoded.event.seq));
                     out.stored
                         .push((decoded.id, raw.clone(), self.treaty.epoch));
-                    if kind == 11 {
-                        self.note_finalize(&decoded);
-                    }
-                    if kind == 14 {
-                        self.note_archive(&decoded);
-                    }
-                    // Invite control events (6/8/9/10) only count when an owner
-                    // or admin signed them, so this runs after the signature
-                    // gate above and never for a rejected event.
-                    if matches!(kind, 6 | 8 | 9 | 10) {
-                        self.note_control(&decoded);
-                    }
                 }
                 Ok(false) => {}
                 Err(code) => out.rejected.push(code as u64),
@@ -231,6 +207,99 @@ impl RoomStore {
             self.rebuild_tree();
         }
         Ok(out)
+    }
+
+    /// True when `identity` may write log events as an access point: either it
+    /// is delegated for this room, or the open rotation round names it.
+    fn ap_event_writer(&self, identity: &[u8; 32]) -> bool {
+        self.ap_delegated(identity)
+            || self.rotation.as_ref().is_some_and(|r| {
+                r.proposal().old_set.contains(identity) || r.proposal().new_set.contains(identity)
+            })
+    }
+
+    /// Persist one verified event after the gates. `identity` is the party the
+    /// access point authenticated (a member connection, or the author of a
+    /// synced event); `require_writer` pins the writer on a direct push.
+    ///
+    /// Returns true when the event was newly stored, false for an exact
+    /// retransmission.
+    fn accept_event(
+        &mut self,
+        decoded: &event::Decoded,
+        raw: &[u8],
+        identity: &[u8; 32],
+        require_writer: Option<&[u8; 32]>,
+    ) -> Result<bool, u8> {
+        if let Some(writer) = require_writer {
+            if &decoded.event.writer != writer {
+                return Err(ErrorCode::UnknownWriter.as_u8());
+            }
+        }
+        // §5.1 v1: an event is bound to exactly one scope. Accepting an event
+        // under a different scope would make cross-room replay work.
+        if decoded.event.scope != self.treaty.room_id {
+            return Err(ErrorCode::BadEncoding.as_u8());
+        }
+        if let Some(mode) = self.archived {
+            if mode == 1 {
+                return Err(ErrorCode::Archived.as_u8());
+            }
+        }
+        let kind = decoded.event.kind;
+        if !self.kind_allowed(kind) {
+            return Err(ErrorCode::UnsupportedKind.as_u8());
+        }
+        if !self.authorized(identity, kind) {
+            return Err(ErrorCode::NotMember.as_u8());
+        }
+        self.devices.insert(decoded.event.writer, decoded.author);
+        if kind == 3 {
+            self.apply_policy(decoded, identity)?;
+        }
+        if kind == 2 {
+            self.check_commit(decoded)?;
+        }
+        let log = self.logs.entry(decoded.event.writer).or_default();
+        match log.add(decoded.event.seq, decoded.id, raw.to_vec()) {
+            Ok(true) => {
+                if kind == 11 {
+                    self.note_finalize(decoded);
+                }
+                if kind == 14 {
+                    self.note_archive(decoded);
+                }
+                // Invite control events (6/8/9/10) only count when an owner
+                // or admin signed them, so this runs after the signature gate
+                // above and never for a rejected event.
+                if matches!(kind, 6 | 8 | 9 | 10) {
+                    self.note_control(decoded);
+                }
+                if kind == 17 {
+                    self.note_rotation(decoded, raw);
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(code) => Err(code),
+        }
+    }
+
+    /// Which identities may write which kinds. Members write everything a
+    /// normal log carries. A delegated access point may stamp (kind 11) and a
+    /// rotation round's old/new sets may write readiness/ack (kind 17); any
+    /// other kind from a non-member is refused.
+    fn authorized(&self, identity: &[u8; 32], kind: u64) -> bool {
+        if self.treaty.is_member(identity) {
+            return true;
+        }
+        match kind {
+            11 => self.ap_delegated(identity),
+            17 => self.rotation.as_ref().is_some_and(|r| {
+                r.proposal().old_set.contains(identity) || r.proposal().new_set.contains(identity)
+            }),
+            _ => false,
+        }
     }
 
     /// Pull everything at or after each writer's cursor.
@@ -296,27 +365,38 @@ impl RoomStore {
     }
 
     /// Adopt a newer revision of the treaty (already verified by the caller).
+    /// A revision that advances the epoch is a rotation commit (§6.7).
     pub fn update_treaty(&mut self, treaty: Treaty) {
+        let advanced = treaty.epoch > self.treaty.epoch;
+        let epoch = treaty.epoch;
         self.treaty = treaty;
+        if advanced {
+            self.observe_commit(epoch);
+        }
     }
 
-    /// Stamp one event as this access point (§7.1). The caller supplies the
-    /// access point identity (also the ap_id in the payload), its device key
-    /// and that device's certificate.
+    /// Stamp events as this access point (§7.1). One stamp may cover a batch
+    /// (§16 G13): `stamped[0]` is field 0 and the rest become field 4.
+    /// The caller supplies the access point identity (also the ap_id in the
+    /// payload), its device key and that device's certificate.
     pub fn finalize(
         &mut self,
         identity: &SigningKey,
         device: &SigningKey,
         cert: &DeviceCert,
-        event_id: [u8; 32],
+        stamped: &[[u8; 32]],
         seq: u64,
         client_time: u64,
     ) -> Result<Vec<u8>, String> {
+        let Some((&event_id, batch)) = stamped.split_first() else {
+            return Err("a stamp must cover at least one event".into());
+        };
         let payload = FinalizePayload {
             event_id,
             epoch: self.treaty.epoch,
             seen_root: self.tree.root(),
             ap_id: identity.verifying_key().to_bytes(),
+            batch: batch.to_vec(),
         };
         let bytes = payload.to_bytes().map_err(|e| e.to_string())?;
         let mut ev = event::Event {
@@ -362,10 +442,11 @@ impl RoomStore {
     }
 
     fn note_finalize_payload(&mut self, payload: &FinalizePayload) {
-        self.finals
-            .entry(payload.event_id)
-            .or_default()
-            .insert(payload.ap_id);
+        // A batch stamp casts one vote per covered event (§7.2), so expand it
+        // exactly as `Quorum::record` does.
+        for id in payload.stamped_events() {
+            self.finals.entry(id).or_default().insert(payload.ap_id);
+        }
     }
 
     fn note_archive(&mut self, decoded: &event::Decoded) {
@@ -386,7 +467,7 @@ impl RoomStore {
                 if !owner_or_admin {
                     return;
                 }
-                if let Some(grant) = InviteGrant::from_bytes(&decoded.event.payload) {
+                if let Ok(grant) = InviteGrant::from_bytes(&decoded.event.payload) {
                     // The payload names its issuer; it has to be the signer.
                     if grant.issuer == decoded.author {
                         self.grants.insert(grant.token_hash, grant);
@@ -399,7 +480,7 @@ impl RoomStore {
                 if !approver {
                     return;
                 }
-                if let Some(a) = JoinApprove::from_bytes(&decoded.event.payload) {
+                if let Ok(a) = JoinApprove::from_bytes(&decoded.event.payload) {
                     self.approved.insert(a.request_id);
                 }
             }
@@ -409,7 +490,7 @@ impl RoomStore {
                 if !approver {
                     return;
                 }
-                if let Some(id) = join::reject_request_id(&decoded.event.payload) {
+                if let Some(id) = crate::join::reject_request_id(&decoded.event.payload) {
                     self.rejected.insert(id);
                 }
             }
@@ -417,7 +498,7 @@ impl RoomStore {
                 if !owner_or_admin {
                     return;
                 }
-                if let Some(hash) = join::revoked_token_hash(&decoded.event.payload) {
+                if let Some(hash) = crate::join::revoked_token_hash(&decoded.event.payload) {
                     self.revoked.insert(hash);
                 }
             }
@@ -430,6 +511,242 @@ impl RoomStore {
     /// member, so membership is checked by the caller against `access_points`.
     pub fn sync_since(&self, cursors: &[([u8; 32], u64)]) -> Vec<Vec<u8>> {
         self.collect_since(cursors)
+    }
+
+    /// `(writer, next_seq)` for every writer this room holds, for a ROOM_SYNC.
+    pub fn cursors(&self) -> Vec<([u8; 32], u64)> {
+        self.logs.iter().map(|(w, l)| (*w, l.next)).collect()
+    }
+
+    /// Ingest a ROOM_SYNC reply from a delegated access point (§16 G8).
+    ///
+    /// Each event is checked for its own room scope and authority: members may
+    /// have written it, or a delegated access point may have written a finalize
+    /// stamp. Events that already exist are harmless retransmissions. The
+    /// caller has already verified that the peer itself is delegated.
+    pub fn ingest_sync(&mut self, events: &[Vec<u8>]) -> IngestOutcome {
+        let mut out = IngestOutcome::default();
+        for raw in events {
+            let decoded = match event::decode_and_verify(raw) {
+                Ok(d) => d,
+                Err(e) => {
+                    out.rejected.push(match e {
+                        event::Error::BadSignature => ErrorCode::BadSignature.as_u8() as u64,
+                        _ => ErrorCode::BadEncoding.as_u8() as u64,
+                    });
+                    continue;
+                }
+            };
+            match self.accept_event(&decoded, raw, &decoded.author, None) {
+                Ok(true) => {
+                    out.accepted.push((decoded.event.writer, decoded.event.seq));
+                    out.stored.push((
+                        decoded.event.writer,
+                        decoded.event.seq,
+                        decoded.event.kind,
+                        raw.clone(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(code) => out.rejected.push(code as u64),
+            }
+        }
+        if !out.stored.is_empty() {
+            self.rebuild_tree();
+        }
+        out
+    }
+
+    /// Current rotation phase, rebuilt from kind=17 log events; `None` until a
+    /// proposal round is observable.
+    pub fn rotation_phase(&self) -> Option<&Phase> {
+        self.rotation.as_ref().map(Rotation::phase)
+    }
+
+    pub fn rotation_proposal_id(&self) -> Option<[u8; 32]> {
+        self.rotation.as_ref().map(Rotation::proposal_id)
+    }
+
+    pub fn rotation_proposal(&self) -> Option<&ao_core::rotation::RotationProposal> {
+        self.rotation.as_ref().map(Rotation::proposal)
+    }
+
+    /// True once joint has stayed open past the alert threshold. Only a
+    /// warning: the phase does not move on a local clock (§6.7).
+    pub fn rotation_expired_alert(&self) -> bool {
+        self.rotation_alert
+    }
+
+    /// Periodic rotation check; it must never roll a phase back.
+    pub fn rotation_tick(&mut self, now: u64) {
+        if let Some(rotation) = &mut self.rotation {
+            rotation.tick(now);
+            self.rotation_alert = rotation.expired_alert();
+        }
+    }
+
+    /// A treaty commit at `new_epoch` reached the log or a room push: advance
+    /// the round to its switched phase (§6.7, decision 74). Replays and commits
+    /// that do not advance this round are ignored.
+    pub fn observe_commit(&mut self, new_epoch: u64) {
+        if let Some(rotation) = &mut self.rotation {
+            if rotation.switch_by_commit(new_epoch).is_ok() {
+                self.rotation_alert = false;
+            }
+        }
+    }
+
+    /// Apply a kind=17 rotation body from the log. Every field is re-checked
+    /// against the event author, so a relayed copy cannot speak for somebody
+    /// else: readiness names its AP, an ack names its signer, a proposal and an
+    /// abort carry their own signature.
+    ///
+    /// The log is ordered by (writer, seq), not by time, so readiness can be
+    /// replayed before its proposal. Those events wait here until the round
+    /// exists and are then applied; otherwise a restart would lose the phase.
+    fn note_rotation(&mut self, decoded: &event::Decoded, raw: &[u8]) {
+        self.apply_rotation(decoded, raw, true);
+    }
+
+    fn apply_rotation(&mut self, decoded: &event::Decoded, raw: &[u8], buffer: bool) {
+        let Ok(rotation_event) = RotationEvent::from_bytes(&decoded.event.payload) else {
+            return;
+        };
+        let has_round = self.rotation.is_some();
+        match rotation_event {
+            RotationEvent::Proposal(proposal) => {
+                if proposal.room_id != self.treaty.room_id {
+                    return;
+                }
+                if proposal.verify(&decoded.author).is_err() {
+                    return;
+                }
+                let k = self.treaty.access_points.len();
+                let base_epoch = self.treaty.epoch;
+                if let Ok(rotation) =
+                    Rotation::new(proposal, k, base_epoch, decoded.event.client_time)
+                {
+                    self.rotation = Some(rotation);
+                    self.rotation_alert = false;
+                    // Apply the readiness/acks that arrived before this
+                    // proposal in log order.
+                    self.drain_pending_rotation();
+                }
+            }
+            RotationEvent::Ready { ap_id, info, .. } => {
+                if ap_id != decoded.author {
+                    return;
+                }
+                if !has_round {
+                    self.buffer_rotation(buffer, raw);
+                    return;
+                }
+                let applied = match &mut self.rotation {
+                    Some(rotation) => rotation.ready(&ap_id, info).is_ok(),
+                    None => false,
+                };
+                if applied {
+                    // An ack may have arrived before this readiness in log
+                    // order; now it can be applied.
+                    self.drain_pending_rotation();
+                }
+            }
+            RotationEvent::Ack { by, ready_ap, root } => {
+                if by != decoded.author {
+                    return;
+                }
+                if !has_round {
+                    self.buffer_rotation(buffer, raw);
+                    return;
+                }
+                let ready_not_seen = match &mut self.rotation {
+                    Some(rotation) => {
+                        let ack = rotation.ack(&by, &ready_ap, root);
+                        if ack.is_ok()
+                            && rotation.can_enter_joint()
+                            && matches!(rotation.phase(), Phase::Proposed | Phase::Learner)
+                        {
+                            let _ = rotation.enter_joint(decoded.event.client_time);
+                        }
+                        matches!(ack, Err(ao_core::rotation::Error::ReadyNotSeen))
+                    }
+                    None => false,
+                };
+                if ready_not_seen {
+                    // The readiness report is later in this log order; hold the
+                    // ack until it arrives.
+                    self.buffer_rotation(buffer, raw);
+                }
+            }
+            RotationEvent::Switch { .. } => {
+                if !has_round {
+                    self.buffer_rotation(buffer, raw);
+                    return;
+                }
+                // `joint_enter` confirms in the log that both sets are stamping;
+                // if the ack is still later in log order, wait for it.
+                let waiting = self.rotation.as_ref().is_some_and(|rotation| {
+                    matches!(rotation.phase(), Phase::Proposed | Phase::Learner)
+                        && !rotation.can_enter_joint()
+                });
+                if waiting {
+                    self.buffer_rotation(buffer, raw);
+                    return;
+                }
+                if let Some(rotation) = &mut self.rotation {
+                    if matches!(rotation.phase(), Phase::Proposed | Phase::Learner)
+                        && rotation.can_enter_joint()
+                    {
+                        let _ = rotation.enter_joint(decoded.event.client_time);
+                    }
+                }
+            }
+            RotationEvent::Abort(abort) => {
+                if abort.verify(&decoded.author).is_err() {
+                    return;
+                }
+                if !has_round {
+                    self.buffer_rotation(buffer, raw);
+                    return;
+                }
+                if let Some(rotation) = &mut self.rotation {
+                    if rotation.observe_abort(&abort.proposal_id) {
+                        self.rotation_alert = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hold a non-proposal rotation event seen before its round. Capped so a
+    /// hostile log cannot grow it without limit.
+    fn buffer_rotation(&mut self, buffer: bool, raw: &[u8]) {
+        if buffer && self.pending_rotation.len() < 64 {
+            self.pending_rotation.push(raw.to_vec());
+        }
+    }
+
+    /// Retry the buffered kind=17 events now that the round (or the readiness
+    /// they need) exists. Readiness must be applied before the ack that refers
+    /// to it, and (writer, seq) order does not guarantee that, so the batch is
+    /// ordered by event type first.
+    fn drain_pending_rotation(&mut self) {
+        if self.pending_rotation.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.pending_rotation);
+        pending.sort_by_key(|buffered| {
+            event::decode_and_verify(buffered)
+                .ok()
+                .and_then(|d| RotationEvent::from_bytes(&d.event.payload).ok())
+                .map(|e| e.kind())
+                .unwrap_or(u64::MAX)
+        });
+        for buffered in pending {
+            if let Ok(replayed) = event::decode_and_verify(&buffered) {
+                self.apply_rotation(&replayed, &buffered, false);
+            }
+        }
     }
 
     /// Rebuild state from storage: events were verified when accepted, so
@@ -451,6 +768,17 @@ impl RoomStore {
         }
         if matches!(decoded.event.kind, 6 | 8 | 9 | 10) {
             self.note_control(&decoded);
+        }
+        if decoded.event.kind == 17 {
+            self.note_rotation(&decoded, raw);
+        }
+        // A policy event carries the epoch the treaty committed at. On replay
+        // the stored treaty already reflects it, but the rotation round still
+        // needs the commit to reach its switched phase.
+        if decoded.event.kind == 3 {
+            if let Ok(payload) = PolicyPayload::from_bytes(&decoded.event.payload) {
+                self.observe_commit(payload.epoch);
+            }
         }
         // The certificate travels inside the event, so the writer→identity
         // binding survives restarts without extra storage.
@@ -512,6 +840,7 @@ impl RoomStore {
         }
         self.treaty = revised;
         self.policies.insert(decoded.id, payload);
+        self.observe_commit(self.treaty.epoch);
         Ok(())
     }
 

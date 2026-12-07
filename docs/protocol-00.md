@@ -572,7 +572,7 @@
   kind=17 的 payload：
 
     rotation = {
-      0: uint,    ; type：0=propose, 1=ready, 2=ready_ack, 3=joint_enter
+      0: uint,    ; type：0=propose, 1=ready, 2=ready_ack, 3=joint_enter, 4=abort
       1: bstr,    ; body：该 type 的 canonical CBOR
     }
 
@@ -600,6 +600,16 @@
   不随之改变 —— 固化判定只看 (epoch, event_id) 的 finalize 集合，不看本地
   joint 阶段。由日志事件推进生效点的长期方案见 §16 G7。
   切换本身由一条 Commit 与对应 policy 事件（§6.4）共同完成，不单独发 kind=17。
+  生效点由日志推进，不由本地时钟判定（对标 Raft joint consensus，§16 G7）：
+
+    - 观察到新 epoch 的条约 commit（且 policy 绑定正确）→ switch 到 new_set；
+    - 收到同一 proposal_id 的 abort（kind=17 type=4）→ 回到 old_set，joint 结束；
+    - joint 超过 72 小时未切换只置告警，不自动回滚：本地超时不能决定安全性。
+
+  abort payload（与 rotation 外层同构）：
+
+    abort = { 0: hash32 proposal_id, 1: uint epoch, 2: tstr reason, 3: signature }
+            ; 任一成员可签；不同 proposal_id 的 abort MUST 忽略
 
 ---
 
@@ -612,7 +622,11 @@
     1: uint,       ; epoch：确认时的房间 epoch
     2: hash32,     ; seen_root：该接入点当时的日志 Merkle 根
     3: pubkey,     ; ap_id：签章接入点
+    4: [* hash32], ; batch：可选。同一接入点一次确认的其余事件（批量盖章，§16 G13）
   }
+
+  batch 缺省为空；实现 MUST 把 field 0 与 batch 合并去重后逐条计数。批量只为
+  降低 k 倍放大，不改变固化含义：batch 里的事件各自独立获得该 AP 的一票。
 
   finalize 事件本身是一条普通事件：kind=11，writer = 该接入点的设备公钥。
   它因此走正常的日志与同步通道，不需要单独的协议。
@@ -625,7 +639,8 @@
   一条事件获得 quorum 个来自不同 ap_id 的 finalize 即固化。
 
   MUST 按 (epoch, event_id) 归组计数：同一 event_id 在不同 epoch 的 finalize
-  MUST NOT 合并。同一 ap_id 的多个 finalize 只计一次。
+  MUST NOT 合并。同一 ap_id 的多个 finalize 只计一次；一条批量 finalize 对
+  batch 内每个 event_id 各计一票，批内重复 MUST 去重。
   MUST 验证 finalize 的 writer 设备证书属于该 ap_id。
 
   finalize、checkpoint、archive、ap_peer、ap_unpeer、rotation 等基础设施事件
@@ -1363,7 +1378,8 @@
   finalize 盖章的证书→ap_id→条约三段绑定、媒体 manifest 与两条取数规则、
   归属表/可达性/迁移指针、换届阶段机（learner→joint→switch→超时回滚）、
   order 线性化（因果链/并发/缺父）、Negentropy 指纹、JOIN/ROOM_SYNC/RECONCILE 帧、
-  challenge 签名、welcome join_cursors。
+  challenge 签名、welcome join_cursors、finalize 批量（batch 字段）、rotation abort、
+  join grant/approve codec。
 
   RBSR 的索引、Negentropy 式区间指纹与差集缩小算法在 crates/ao-core/src/rbsr.rs；
   RECONCILE(24/25) 线格式与指纹样例见向量 [rbsr]/[frames]。
@@ -1430,14 +1446,16 @@
   G7  joint 生效点与回滚
       换届的 joint→switch 由本地 72 小时计时回滚，不是日志事件推进；不同节点的
       回滚时刻可以不同。方向：对标 Raft joint consensus，把生效点写成日志条目
-      （switch/abort 事件），本地计时只作提示。状态：非阻塞当前 k=3，阻塞换届自动化。
+      （switch/abort 事件），本地计时只作提示。状态：结构已落地（Abort type=4、
+      switch_by_commit、observe_abort、tick 只告警）；运行时已接线（replay 重建、
+      commit 切换、abort 回滚、过期只告警）；ready/ready_ack 的签名字段对齐待做。
 
   G8  接入点之间的房间同步与建交语义冲突
       房间 k 个 AP 需要互相补齐副本、learner 需要追平，但建交（§10.5）只授予
       代投与可达性查询，不授予内容可见性；实现没有任何 AP↔AP 房间事件同步帧。
       方向：为「同房间委托」增加独立的、按 room_id 限定的同步授权，而不是扩大
-      建交语义。状态：ROOM_SYNC(28/29) 已接线（按 treaty.ap_decl 授权）；rotation
-      learner 的 new_set 授权待接。
+      建交语义。状态：ROOM_SYNC(28/29) 已接线（按 treaty.ap_decl 授权），ROOM_SYNC_REPLY
+      经 sync_from_peer 摄入本地日志；learner 追平走同一路径。
 
   G9  新成员的条约链不可验证
       新成员只拿最新条约，不拿 policy 历史，无法验证 version 链与 owner 变更。
@@ -1469,7 +1487,8 @@
       finalize 作为普通事件进入日志，每条消息产生 k 条事件；k=9 时放大 9 倍，
       且所有人同步这些事件。方向：批量盖章（一棵子树一个 finalize）或让
       finalize 不进入房间日志（独立可验证收据，对标 SCT 不进日志）。状态：
-      非阻塞 1000 人以下，容量评估前必须定。
+      已定批量盖章（§7.1 field 4 batch，§7.2 展开计数）；已落地（每批最多 65 条
+      事件一条 finalize，测试 9 行替代 24 行）。
 
 ---
 

@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use ao_client_core::Client;
@@ -43,6 +44,10 @@ struct MessageView {
     text: String,
     room: Option<String>,
     received_at: u64,
+    /// Event id, so the UI can match a queued outbox row to a message.
+    event_id: String,
+    /// Access points that stamped this event (§7.1), shown as "已确认 N 次".
+    confirmed: usize,
 }
 
 #[derive(Serialize)]
@@ -50,6 +55,9 @@ struct RoomView {
     room_id: String,
     epoch: u64,
     archived: bool,
+    owner: String,
+    owner_is_me: bool,
+    members: usize,
 }
 
 #[derive(Serialize)]
@@ -84,6 +92,71 @@ struct SessionView {
     session_id: String,
     ap_set: Vec<String>,
     state: &'static str,
+}
+
+#[derive(Serialize)]
+struct MemberView {
+    address: String,
+    role: &'static str,
+    is_owner: bool,
+    is_me: bool,
+    joined_at: u64,
+}
+
+#[derive(Serialize)]
+struct TreatyView {
+    room_id: String,
+    owner: String,
+    owner_is_me: bool,
+    version: u64,
+    epoch: u64,
+    archived: bool,
+    join_mode: &'static str,
+    approvers: usize,
+    access_points: Vec<String>,
+    members: Vec<MemberView>,
+}
+
+#[derive(Serialize)]
+struct DeviceView {
+    member: String,
+    device: String,
+    /// Endpoint hint the device announced, hex; `None` when it announced none.
+    hint: Option<String>,
+    /// The announcement carried a KeyPackage the owner can add to the group.
+    has_key_package: bool,
+    is_current: bool,
+}
+
+#[derive(Serialize)]
+struct RemovalView {
+    devices: Vec<String>,
+    leaves: usize,
+    outcome: SendView,
+}
+
+#[derive(Serialize)]
+struct OutboxView {
+    id: u64,
+    event: String,
+    room: Option<String>,
+    attempts: u32,
+    next_try_at: u64,
+    targets: usize,
+}
+
+#[derive(Serialize)]
+struct ApView {
+    hint: String,
+    ap_id: String,
+}
+
+#[derive(Serialize)]
+struct ContactDetail {
+    address: String,
+    endpoints: Vec<String>,
+    has_key_package: bool,
+    updated_at: u64,
 }
 
 fn send_view(out: &ao_client_core::SendOutcome) -> SendView {
@@ -354,6 +427,7 @@ fn recent_messages(state: State<'_, AppState>, limit: usize) -> Result<Vec<Messa
     let rows = c.recent(limit.min(200)).map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
+        .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
         .filter_map(|row| {
             let decoded = ao_core::event::decode(&row.raw).ok()?;
             Some(MessageView {
@@ -363,6 +437,8 @@ fn recent_messages(state: State<'_, AppState>, limit: usize) -> Result<Vec<Messa
                 text: String::from_utf8_lossy(&decoded.event.payload).into_owned(),
                 room: row.room.map(|r| hex(&r)),
                 received_at: row.received_at,
+                event_id: hex(&decoded.id),
+                confirmed: 0,
             })
         })
         .collect())
@@ -371,13 +447,23 @@ fn recent_messages(state: State<'_, AppState>, limit: usize) -> Result<Vec<Messa
 #[tauri::command]
 fn list_rooms(state: State<'_, AppState>) -> Result<Vec<RoomView>, String> {
     let c = lock(&state)?;
+    let me = c.member();
     c.rooms()
         .map(|rows| {
             rows.into_iter()
-                .map(|r| RoomView {
-                    room_id: hex(&r.room_id),
-                    epoch: r.epoch,
-                    archived: r.archived.is_some(),
+                .map(|r| {
+                    let treaty = ao_core::treaty::Treaty::from_bytes(&r.treaty_raw).ok();
+                    RoomView {
+                        room_id: hex(&r.room_id),
+                        epoch: r.epoch,
+                        archived: r.archived.is_some(),
+                        owner: treaty
+                            .as_ref()
+                            .map(|t| ao_core::identity::address(&t.owner))
+                            .unwrap_or_default(),
+                        owner_is_me: treaty.as_ref().is_some_and(|t| t.owner == me),
+                        members: treaty.as_ref().map(|t| t.members.len()).unwrap_or(0),
+                    }
                 })
                 .collect()
         })
@@ -463,6 +549,9 @@ fn create_room(
         room_id: hex(&created.room_id),
         epoch: 0,
         archived: false,
+        owner: c.address(),
+        owner_is_me: true,
+        members: 1,
     })
 }
 
@@ -512,9 +601,16 @@ fn room_messages(
     let mut c = lock(&state)?;
     let room = key32(&room_id)?;
     // Sealed room events are opened here: the UI shows plaintext bodies.
-    let rows = c.room_messages(room, limit.min(200)).map_err(|e| e.to_string())?;
+    let confirmed = confirmed_counts(&c, room);
+    let rows = c
+        .room_messages(room, limit.min(200))
+        .map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
+        // Only kinds the transcript can render: plain messages plus the three
+        // system rows a room log carries (treaty update, join approval, device
+        // declaration). Commits and finalize stamps stay out of the timeline.
+        .filter(|m| matches!(m.kind, 0 | 3 | 8 | 24))
         .map(|m| MessageView {
             writer: ao_core::identity::address(&m.writer),
             seq: m.seq,
@@ -522,8 +618,287 @@ fn room_messages(
             text: String::from_utf8_lossy(&m.body).into_owned(),
             room: Some(hex(&room)),
             received_at: 0,
+            event_id: hex(&m.event_id),
+            confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
         })
         .collect())
+}
+
+/// Distinct access points that stamped each event, from kind 11 finalize rows
+/// in the room log (§7.1). Batch stamps count for every event they cover.
+fn confirmed_counts(c: &Client, room: [u8; 32]) -> HashMap<[u8; 32], usize> {
+    let mut stamps: HashMap<[u8; 32], HashSet<[u8; 32]>> = HashMap::new();
+    let Ok(rows) = c.room_events(room, 4096) else {
+        return HashMap::new();
+    };
+    for row in rows {
+        if row.kind != ao_client_core::client::KIND_FINALIZE {
+            continue;
+        }
+        let Ok(decoded) = ao_core::event::decode(&row.raw) else {
+            continue;
+        };
+        let Ok(stamp) = ao_core::finalize::FinalizePayload::from_bytes(&decoded.event.payload)
+        else {
+            continue;
+        };
+        stamps.entry(stamp.event_id).or_default().insert(stamp.ap_id);
+        for id in stamp.stamped_events() {
+            stamps.entry(id).or_default().insert(stamp.ap_id);
+        }
+    }
+    stamps
+        .into_iter()
+        .map(|(event, aps)| (event, aps.len()))
+        .collect()
+}
+
+#[tauri::command]
+fn room_treaty(state: State<'_, AppState>, room_id: String) -> Result<TreatyView, String> {
+    let c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let row = c
+        .rooms()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.room_id == room)
+        .ok_or_else(|| "no such room".to_string())?;
+    let treaty = ao_core::treaty::Treaty::from_bytes(&row.treaty_raw).map_err(|e| e.to_string())?;
+    let me = c.member();
+    Ok(TreatyView {
+        room_id: hex(&room),
+        owner: ao_core::identity::address(&treaty.owner),
+        owner_is_me: treaty.owner == me,
+        version: treaty.version,
+        epoch: row.epoch,
+        archived: row.archived.is_some(),
+        join_mode: if treaty.join_policy.mode == ao_core::treaty::JOIN_APPROVAL {
+            "approval"
+        } else {
+            "open"
+        },
+        approvers: treaty.join_policy.approvers.len(),
+        access_points: treaty
+            .access_points
+            .iter()
+            .map(|ap| hex(&ap.ap_id))
+            .collect(),
+        members: treaty
+            .members
+            .iter()
+            .map(|m| MemberView {
+                address: ao_core::identity::address(&m.identity),
+                role: match m.role {
+                    ao_core::treaty::ROLE_OWNER => "owner",
+                    ao_core::treaty::ROLE_ADMIN => "admin",
+                    ao_core::treaty::ROLE_OBSERVER => "observer",
+                    _ => "member",
+                },
+                is_owner: m.role == ao_core::treaty::ROLE_OWNER,
+                is_me: m.identity == me,
+                joined_at: m.joined_at,
+            })
+            .collect(),
+    })
+}
+
+#[tauri::command]
+fn room_devices(state: State<'_, AppState>, room_id: String) -> Result<Vec<DeviceView>, String> {
+    let mut c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let me = c.device_id();
+    c.room_devices(room)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|d| DeviceView {
+                    member: ao_core::identity::address(&d.member),
+                    device: hex(&d.device),
+                    hint: d.hint.as_ref().map(|h| hex(h)),
+                    has_key_package: d.key_package.is_some(),
+                    is_current: d.device == me,
+                })
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn announce_device(state: State<'_, AppState>, room_id: String) -> Result<SendView, String> {
+    let mut c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let now = c.now();
+    let out = c.announce_device(room, now).map_err(|e| e.to_string())?;
+    Ok(send_view(&out))
+}
+
+#[tauri::command]
+fn add_device(
+    state: State<'_, AppState>,
+    room_id: String,
+    device: String,
+) -> Result<SendView, String> {
+    let mut c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let device = key32(&device)?;
+    let now = c.now();
+    let out = c
+        .add_device(room, device, now)
+        .map_err(|e| e.to_string())?;
+    Ok(send_view(&out))
+}
+
+#[tauri::command]
+fn remove_identity(
+    state: State<'_, AppState>,
+    room_id: String,
+    address: String,
+) -> Result<RemovalView, String> {
+    let mut c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
+    let now = c.now();
+    let out = c
+        .remove_identity(room, member, now)
+        .map_err(|e| e.to_string())?;
+    Ok(RemovalView {
+        devices: out.devices.iter().map(|d| hex(d)).collect(),
+        leaves: out.leaves,
+        outcome: send_view(&out.outcome),
+    })
+}
+
+#[tauri::command]
+fn invite_link(
+    state: State<'_, AppState>,
+    room_id: Option<String>,
+    ttl: u64,
+) -> Result<String, String> {
+    let mut c = lock(&state)?;
+    let hints = c.home_aps().map_err(|e| e.to_string())?;
+    if hints.is_empty() {
+        return Err("先设置接入点".into());
+    }
+    let room = match room_id {
+        Some(id) => Some(key32(&id)?),
+        None => None,
+    };
+    let kind = if room.is_some() { 2 } else { 1 };
+    let now = c.now();
+    let ttl = if ttl == 0 { 86_400 } else { ttl };
+    c.invite_link(kind, room, &hints, ttl, now)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn outbox_items(state: State<'_, AppState>) -> Result<Vec<OutboxView>, String> {
+    let c = lock(&state)?;
+    Ok(c
+        .outbox()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| OutboxView {
+            id: row.id,
+            event: ao_core::event::decode(&row.event_raw)
+                .map(|d| hex(&d.id))
+                .unwrap_or_default(),
+            room: row.room.map(|r| hex(&r)),
+            attempts: row.attempts,
+            next_try_at: row.next_try_at,
+            targets: row.targets.len(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn home_ap_view(state: State<'_, AppState>) -> Result<Vec<ApView>, String> {
+    let c = lock(&state)?;
+    Ok(c
+        .home_aps()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|hint| ApView {
+            ap_id: hex(&ap_id_of(&hint)),
+            hint: hex(&hint),
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn contact_detail(
+    state: State<'_, AppState>,
+    address: String,
+) -> Result<ContactDetail, String> {
+    let c = lock(&state)?;
+    let member = ao_core::identity::parse_address(&address).map_err(|e| e.to_string())?;
+    let contact = c
+        .contact(&member)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未找到该联系人".to_string())?;
+    Ok(ContactDetail {
+        address,
+        endpoints: contact
+            .card
+            .home_ap_endpoints
+            .iter()
+            .map(|h| hex(h))
+            .collect(),
+        has_key_package: contact.card.key_package.is_some(),
+        updated_at: contact.updated_at,
+    })
+}
+
+#[tauri::command]
+fn app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
+    app.path()
+        .app_data_dir()
+        .map(|p| p.display().to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// Write the room's public, signed history to a JSON file under the app data
+/// directory. No key material is included: treaty and event bytes only.
+#[tauri::command]
+fn export_room(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    room_id: String,
+) -> Result<String, String> {
+    let c = lock(&state)?;
+    let room = key32(&room_id)?;
+    let row = c
+        .rooms()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.room_id == room)
+        .ok_or_else(|| "no such room".to_string())?;
+    let events = c.room_events(room, 4096).map_err(|e| e.to_string())?;
+    let body = serde_json::json!({
+        "exported_at": c.now(),
+        "room_id": hex(&room),
+        "treaty": hex(&row.treaty_raw),
+        "events": events
+            .iter()
+            .map(|e| serde_json::json!({
+                "writer": hex(&e.writer),
+                "seq": e.seq,
+                "kind": e.kind,
+                "raw": hex(&e.raw),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}-{}.json", hex(&room)[..16].to_string(), c.now()));
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
 }
 
 #[tauri::command]
@@ -585,6 +960,17 @@ fn main() {
             room_send,
             room_pull,
             room_messages,
+            room_treaty,
+            room_devices,
+            announce_device,
+            add_device,
+            remove_identity,
+            invite_link,
+            outbox_items,
+            home_ap_view,
+            contact_detail,
+            app_data_dir,
+            export_room,
             outbox_len
         ])
         .run(tauri::generate_context!())

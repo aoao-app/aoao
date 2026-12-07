@@ -14,6 +14,7 @@ pub mod hint;
 pub mod home;
 pub mod identity;
 pub mod invite;
+pub mod join;
 pub mod log;
 pub mod media;
 pub mod merkle;

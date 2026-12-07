@@ -596,6 +596,16 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
+    fn prune_join_pending(&self, decided_before: u64) -> Result<u64> {
+        // Only decided rows age out: a pending presentation still waits on the
+        // room log, so deleting it would lose the owner's chance to approve it.
+        let n = self.write().execute(
+            "DELETE FROM join_pending WHERE state != 0 AND created_at < ?1",
+            params![decided_before as i64],
+        )?;
+        Ok(n as u64)
+    }
+
     fn load_join_pending(&self) -> Result<Vec<crate::JoinPending>> {
         let conn = self.read();
         let mut stmt = conn.prepare(

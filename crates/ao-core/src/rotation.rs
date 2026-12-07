@@ -1,4 +1,4 @@
-//! Access point rotation: the local phase machine.
+//! Access point rotation: the local phase machine and its kind=17 payloads.
 //!
 //! Rotation changes which access points a room delegates, never who peers with
 //! whom, and never involves handing over a secret — access points hold no room
@@ -7,19 +7,40 @@
 //!
 //! ```text
 //! proposed -> learner -> joint -> switched
-//!                     \-> rolled_back (joint timeout)
+//!                        \-----> rolled_back (abort event for this proposal)
 //! ```
 //!
-//! One node at a time: a proposal swaps exactly one access point. The caller
-//! feeds observations; nothing here invents wire formats — proposals and
-//! readiness reports ride kind=17 events defined by the deployment.
+//! The effective point is advanced by the log, not by a local clock (§6.7,
+//! decision 74): a committed treaty at a new epoch reaches us as
+//! [`Rotation::switch_by_commit`], and a cancellation reaches us as an
+//! [`RotationEvent::Abort`] carrying our proposal id. [`Rotation::tick`] only
+//! raises [`Rotation::expired_alert`] once joint has been open for
+//! [`JOINT_TIMEOUT_SECS`]; it never changes a phase, because a local timeout
+//! must not decide safety. One node at a time: a proposal swaps exactly one
+//! access point.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::cbor::{self, Value};
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
 
-/// Joint phase timeout: past this, the room falls back to the old set.
+use crate::cbor::{self, Value};
+use crate::identity;
+
+/// Joint phase alert threshold: past this, the room warns that joint has been
+/// open for 72 hours. It is only an alert (§6.7, decision 74).
 pub const JOINT_TIMEOUT_SECS: u64 = 72 * 3600;
+
+/// kind=17 payload type: proposal.
+pub const ROTATION_PROPOSE: u64 = 0;
+/// kind=17 payload type: a new access point reports it caught up.
+pub const ROTATION_READY: u64 = 1;
+/// kind=17 payload type: a current access point acknowledges readiness.
+pub const ROTATION_READY_ACK: u64 = 2;
+/// kind=17 payload type: joint entered.
+pub const ROTATION_JOINT_ENTER: u64 = 3;
+/// kind=17 payload type: proposal cancelled (§6.7).
+pub const ROTATION_ABORT: u64 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotationProposal {
@@ -30,6 +51,9 @@ pub struct RotationProposal {
     pub reason: String,
     /// After this timestamp the proposal is void.
     pub deadline: u64,
+    /// Field 5. Any member may sign, not only the owner; the signature is part
+    /// of the proposal id so a proposal cannot be rewritten under its id.
+    pub sig: [u8; 64],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +68,8 @@ pub enum ProposalError {
     DuplicateAp,
     /// Proposal deadline already passed.
     DeadlinePassed,
+    /// The proposal cannot be canonically encoded, so it has no id.
+    Encoding(cbor::Error),
 }
 
 impl std::fmt::Display for ProposalError {
@@ -58,11 +84,110 @@ impl std::fmt::Display for ProposalError {
             }
             ProposalError::DuplicateAp => write!(f, "duplicate access point in a set"),
             ProposalError::DeadlinePassed => write!(f, "proposal deadline passed"),
+            ProposalError::Encoding(e) => write!(f, "proposal cannot be encoded: {e}"),
         }
     }
 }
 
 impl std::error::Error for ProposalError {}
+
+impl From<cbor::Error> for ProposalError {
+    fn from(e: cbor::Error) -> Self {
+        ProposalError::Encoding(e)
+    }
+}
+
+impl RotationProposal {
+    /// Canonical body: fields 0..=5 of `propose` (§6.7).
+    pub fn to_value(&self) -> Value {
+        let mut entries = self.unsigned_value_entries();
+        entries.push((Value::Uint(5), Value::Bytes(self.sig.to_vec())));
+        Value::Map(entries)
+    }
+
+    fn unsigned_value_entries(&self) -> Vec<(Value, Value)> {
+        vec![
+            (Value::Uint(0), Value::Bytes(self.room_id.to_vec())),
+            (
+                Value::Uint(1),
+                Value::Array(
+                    self.old_set
+                        .iter()
+                        .map(|a| Value::Bytes(a.to_vec()))
+                        .collect(),
+                ),
+            ),
+            (
+                Value::Uint(2),
+                Value::Array(
+                    self.new_set
+                        .iter()
+                        .map(|a| Value::Bytes(a.to_vec()))
+                        .collect(),
+                ),
+            ),
+            (Value::Uint(3), Value::Text(self.reason.clone())),
+            (Value::Uint(4), Value::Uint(self.deadline)),
+        ]
+    }
+
+    /// The bytes the signer signs: everything but field 5.
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(cbor::to_bytes(&Value::Map(self.unsigned_value_entries()))?)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.to_value())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let value = cbor::decode(bytes).map_err(|_| Error::BadField("cbor"))?;
+        Self::from_value(&value)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self, Error> {
+        let mut proposal = Self {
+            version: 0,
+            room_id: fixed32(v.get(0).ok_or(Error::BadField("room_id"))?)?,
+            old_set: ap_list(v.get(1).ok_or(Error::BadField("old_set"))?)?,
+            new_set: ap_list(v.get(2).ok_or(Error::BadField("new_set"))?)?,
+            reason: v
+                .get(3)
+                .and_then(Value::as_text)
+                .ok_or(Error::BadField("reason"))?
+                .to_string(),
+            deadline: v
+                .get(4)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("deadline"))?,
+            sig: [0; 64],
+        };
+        // Field 5 is required by §6.7, but decoding an unsigned proposal is
+        // useful (drafts in tests, and the id is still well defined); the
+        // signature is the caller's to verify.
+        if let Some(sig) = v.get(5) {
+            proposal.sig = fixed64(sig)?;
+        }
+        Ok(proposal)
+    }
+
+    pub fn sign(&mut self, key: &SigningKey) -> Result<(), Error> {
+        self.sig = key.sign(&self.unsigned_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// Check the proposal against the member the event attributes it to.
+    pub fn verify(&self, signer: &[u8; 32]) -> Result<(), Error> {
+        identity::verify(signer, &self.unsigned_bytes()?, &self.sig)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    /// `proposal_id = SHA-256(canonical(propose))`, signature included, so an
+    /// abort can name exactly this proposal (§6.7).
+    pub fn id(&self) -> Result<[u8; 32], cbor::Error> {
+        Ok(Sha256::digest(self.to_bytes()?).into())
+    }
+}
 
 impl RotationProposal {
     /// Check the proposal against the treaty's delegated set size `k`.
@@ -109,11 +234,12 @@ pub enum Phase {
     Proposed,
     /// Some new access points report ready; none is acknowledged yet.
     Learner,
-    /// Both sets must stamp; clock started at `since`.
+    /// Both sets must stamp; clock started at `since`. Only an alert, never a
+    /// rollback, depends on `since`.
     Joint { since: u64 },
     /// New set only, from `epoch` onward.
     Switched { epoch: u64 },
-    /// Joint timed out; old set is authoritative again.
+    /// An abort event cancelled this proposal; old set is authoritative again.
     RolledBack,
 }
 
@@ -134,6 +260,10 @@ pub enum Error {
     EpochNotAdvanced,
     /// kind=17 payload field is missing or malformed.
     BadField(&'static str),
+    /// A kind=17 body cannot be canonically encoded.
+    Encoding(cbor::Error),
+    /// A signed kind=17 body does not verify against its author.
+    BadSignature,
 }
 
 impl std::fmt::Display for Error {
@@ -147,7 +277,15 @@ impl std::fmt::Display for Error {
             Error::DeadlinePassed => write!(f, "proposal deadline passed"),
             Error::EpochNotAdvanced => write!(f, "new epoch does not advance the proposal epoch"),
             Error::BadField(n) => write!(f, "bad or missing rotation field: {n}"),
+            Error::Encoding(e) => write!(f, "bad encoding: {e}"),
+            Error::BadSignature => write!(f, "bad signature"),
         }
+    }
+}
+
+impl From<cbor::Error> for Error {
+    fn from(e: cbor::Error) -> Self {
+        Error::Encoding(e)
     }
 }
 
@@ -172,6 +310,8 @@ pub struct Rotation {
     base_epoch: u64,
     ready: HashMap<[u8; 32], ReadyInfo>,
     acked: HashSet<[u8; 32]>,
+    proposal_id: [u8; 32],
+    expired_alert: bool,
 }
 
 impl Rotation {
@@ -187,6 +327,7 @@ impl Rotation {
         if now > proposal.deadline {
             return Err(ProposalError::DeadlinePassed);
         }
+        let proposal_id = proposal.id()?;
         Ok(Self {
             proposal,
             k,
@@ -194,11 +335,24 @@ impl Rotation {
             base_epoch,
             ready: HashMap::new(),
             acked: HashSet::new(),
+            proposal_id,
+            expired_alert: false,
         })
     }
 
     pub fn proposal(&self) -> &RotationProposal {
         &self.proposal
+    }
+
+    /// `SHA-256(canonical(propose))` of this round; an abort names this value.
+    pub fn proposal_id(&self) -> [u8; 32] {
+        self.proposal_id
+    }
+
+    /// True once joint has been open past [`JOINT_TIMEOUT_SECS`] without a
+    /// commit. Only a warning: the phase stays joint (§6.7).
+    pub fn expired_alert(&self) -> bool {
+        self.expired_alert
     }
 
     pub fn phase(&self) -> &Phase {
@@ -274,20 +428,31 @@ impl Rotation {
             return Err(Error::ReadyNotSeen);
         }
         self.phase = Phase::Joint { since: now };
+        self.expired_alert = false;
         Ok(())
     }
 
-    /// Timeout check; rolls back to the old set. Call periodically.
+    /// Timeout check; it only raises [`Self::expired_alert`] and never changes
+    /// the phase. Call periodically (decision 74).
+    ///
+    /// A local clock cannot decide whether joint succeeded: peers that saw the
+    /// commit earlier are already switched, and rolling back here would split
+    /// the room. The phase moves on [`Self::switch_by_commit`] or
+    /// [`Self::observe_abort`] alone.
     pub fn tick(&mut self, now: u64) -> &Phase {
         if let Phase::Joint { since } = self.phase {
-            if now >= since + JOINT_TIMEOUT_SECS {
-                self.phase = Phase::RolledBack;
+            if now >= since.saturating_add(JOINT_TIMEOUT_SECS) {
+                self.expired_alert = true;
             }
         }
         &self.phase
     }
 
     /// Atomic switch: the new epoch must advance past the base epoch.
+    ///
+    /// This applies a commit directly, from joint only. A deployment that
+    /// learns the commit from the log uses [`Self::switch_by_commit`], which
+    /// also works before joint was entered locally.
     pub fn switch(&mut self, new_epoch: u64) -> Result<(), Error> {
         if !matches!(self.phase, Phase::Joint { .. }) {
             return Err(Error::WrongPhase { expected: "joint" });
@@ -296,7 +461,58 @@ impl Rotation {
             return Err(Error::EpochNotAdvanced);
         }
         self.phase = Phase::Switched { epoch: new_epoch };
+        self.expired_alert = false;
         Ok(())
+    }
+
+    /// Switch because a treaty commit at `new_epoch` was observed in the log
+    /// (§6.7, decision 74). This is the log-driven replacement for the old
+    /// local timer: the commit may arrive before every readiness report, so
+    /// the switch is accepted from proposed, learner, or joint.
+    ///
+    /// Replaying the same commit is idempotent. A commit for an epoch that does
+    /// not advance past the proposal's base epoch, or one that arrives after
+    /// the round already rolled back, is rejected: the new set is not the one
+    /// the room agreed to.
+    pub fn switch_by_commit(&mut self, new_epoch: u64) -> Result<(), Error> {
+        if new_epoch <= self.base_epoch {
+            return Err(Error::EpochNotAdvanced);
+        }
+        match self.phase {
+            Phase::Switched { epoch } if epoch == new_epoch => return Ok(()),
+            Phase::Switched { .. } | Phase::RolledBack => {
+                return Err(Error::WrongPhase {
+                    expected: "proposed, learner or joint",
+                })
+            }
+            Phase::Proposed | Phase::Learner | Phase::Joint { .. } => {}
+        }
+        self.phase = Phase::Switched { epoch: new_epoch };
+        self.expired_alert = false;
+        Ok(())
+    }
+
+    /// An abort event for this proposal arrived (§6.7): joint ends and the old
+    /// set is authoritative again.
+    ///
+    /// Returns `true` when the phase moved to [`Phase::RolledBack`]. An abort
+    /// naming a different proposal is ignored, and so is one that arrives after
+    /// the round already settled — a late cancellation cannot undo a switch or
+    /// a previous rollback. The caller verifies the abort's signature against
+    /// its author before calling this ([`RotationAbort::verify`]).
+    pub fn observe_abort(&mut self, proposal_id: &[u8; 32]) -> bool {
+        if *proposal_id != self.proposal_id {
+            return false;
+        }
+        if !matches!(
+            self.phase,
+            Phase::Proposed | Phase::Learner | Phase::Joint { .. }
+        ) {
+            return false;
+        }
+        self.phase = Phase::RolledBack;
+        self.expired_alert = false;
+        true
     }
 
     /// What finalize must satisfy right now.
@@ -311,6 +527,79 @@ impl Rotation {
     /// Access points whose finalize stamps count in the current phase.
     pub fn active_sets(&self) -> (&[[u8; 32]], &[[u8; 32]]) {
         (&self.proposal.old_set, &self.proposal.new_set)
+    }
+}
+
+/// kind=17 type=4 `abort` (§6.7): any member may sign it, and it cancels the
+/// proposal it names.
+///
+/// The signature covers fields 0..=2 — proposal id, epoch, reason — and lives
+/// in field 3. An abort for a different proposal id MUST be ignored, which is
+/// what [`Rotation::observe_abort`] enforces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationAbort {
+    pub proposal_id: [u8; 32],
+    /// Epoch the abort was issued in.
+    pub epoch: u64,
+    pub reason: String,
+    pub sig: [u8; 64],
+}
+
+impl RotationAbort {
+    /// Canonical body: fields 0..=3 of `abort`.
+    pub fn to_value(&self) -> Value {
+        let mut entries = self.unsigned_value_entries();
+        entries.push((Value::Uint(3), Value::Bytes(self.sig.to_vec())));
+        Value::Map(entries)
+    }
+
+    fn unsigned_value_entries(&self) -> Vec<(Value, Value)> {
+        vec![
+            (Value::Uint(0), Value::Bytes(self.proposal_id.to_vec())),
+            (Value::Uint(1), Value::Uint(self.epoch)),
+            (Value::Uint(2), Value::Text(self.reason.clone())),
+        ]
+    }
+
+    /// The bytes the signer signs: everything but field 3.
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(cbor::to_bytes(&Value::Map(self.unsigned_value_entries()))?)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.to_value())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let value = cbor::decode(bytes).map_err(|_| Error::BadField("cbor"))?;
+        Self::from_value(&value)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self, Error> {
+        Ok(Self {
+            proposal_id: fixed32(v.get(0).ok_or(Error::BadField("proposal_id"))?)?,
+            epoch: v
+                .get(1)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("epoch"))?,
+            reason: v
+                .get(2)
+                .and_then(Value::as_text)
+                .ok_or(Error::BadField("reason"))?
+                .to_string(),
+            sig: fixed64(v.get(3).ok_or(Error::BadField("sig"))?)?,
+        })
+    }
+
+    pub fn sign(&mut self, key: &SigningKey) -> Result<(), Error> {
+        self.sig = key.sign(&self.unsigned_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// Check against the signer the event attributes the abort to.
+    pub fn verify(&self, signer: &[u8; 32]) -> Result<(), Error> {
+        identity::verify(signer, &self.unsigned_bytes()?, &self.sig)
+            .map_err(|_| Error::BadSignature)
     }
 }
 
@@ -333,57 +622,55 @@ pub enum RotationEvent {
         ready_ap: [u8; 32],
         root: [u8; 32],
     },
+    /// Type 3. §6.7 names this body `joint_enter`; the body here carries the
+    /// epoch joint was entered at.
     Switch {
         new_epoch: u64,
     },
+    Abort(RotationAbort),
 }
 
 impl RotationEvent {
+    /// Outer payload type (§6.7 field 1).
+    pub fn kind(&self) -> u64 {
+        match self {
+            RotationEvent::Proposal(_) => ROTATION_PROPOSE,
+            RotationEvent::Ready { .. } => ROTATION_READY,
+            RotationEvent::Ack { .. } => ROTATION_READY_ACK,
+            RotationEvent::Switch { .. } => ROTATION_JOINT_ENTER,
+            RotationEvent::Abort(_) => ROTATION_ABORT,
+        }
+    }
+
     pub fn to_value(&self) -> Value {
-        let (kind, body) = match self {
-            RotationEvent::Proposal(p) => (
-                0,
-                Value::int_map(vec![
-                    (0, Value::Bytes(p.room_id.to_vec())),
-                    (
-                        1,
-                        Value::Array(p.old_set.iter().map(|a| Value::Bytes(a.to_vec())).collect()),
-                    ),
-                    (
-                        2,
-                        Value::Array(p.new_set.iter().map(|a| Value::Bytes(a.to_vec())).collect()),
-                    ),
-                    (3, Value::Text(p.reason.clone())),
-                    (4, Value::Uint(p.deadline)),
-                ]),
-            ),
+        let body = match self {
+            RotationEvent::Proposal(p) => p.to_value(),
             RotationEvent::Ready {
                 ap_id,
                 info,
                 ready_at,
-            } => (
-                1,
-                Value::int_map(vec![
-                    (0, Value::Bytes(ap_id.to_vec())),
-                    (1, Value::Uint(info.epoch)),
-                    (2, Value::Uint(info.tree_size)),
-                    (3, Value::Bytes(info.root.to_vec())),
-                    (4, Value::Uint(*ready_at)),
-                ]),
-            ),
-            RotationEvent::Ack { by, ready_ap, root } => (
-                2,
-                Value::int_map(vec![
-                    (0, Value::Bytes(by.to_vec())),
-                    (1, Value::Bytes(ready_ap.to_vec())),
-                    (2, Value::Bytes(root.to_vec())),
-                ]),
-            ),
+            } => Value::int_map(vec![
+                (0, Value::Bytes(ap_id.to_vec())),
+                (1, Value::Uint(info.epoch)),
+                (2, Value::Uint(info.tree_size)),
+                (3, Value::Bytes(info.root.to_vec())),
+                (4, Value::Uint(*ready_at)),
+            ]),
+            RotationEvent::Ack { by, ready_ap, root } => Value::int_map(vec![
+                (0, Value::Bytes(by.to_vec())),
+                (1, Value::Bytes(ready_ap.to_vec())),
+                (2, Value::Bytes(root.to_vec())),
+            ]),
             RotationEvent::Switch { new_epoch } => {
-                (3, Value::int_map(vec![(0, Value::Uint(*new_epoch))]))
+                Value::int_map(vec![(0, Value::Uint(*new_epoch))])
             }
+            RotationEvent::Abort(a) => a.to_value(),
         };
-        Value::int_map(vec![(0, Value::Uint(0)), (1, Value::Uint(kind)), (2, body)])
+        Value::int_map(vec![
+            (0, Value::Uint(0)),
+            (1, Value::Uint(self.kind())),
+            (2, body),
+        ])
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
@@ -402,22 +689,8 @@ impl RotationEvent {
             .ok_or(Error::BadField("type"))?;
         let body = v.get(2).ok_or(Error::BadField("body"))?;
         Ok(match kind {
-            0 => RotationEvent::Proposal(RotationProposal {
-                version: 0,
-                room_id: fixed32(body.get(0).ok_or(Error::BadField("room_id"))?)?,
-                old_set: ap_list(body.get(1).ok_or(Error::BadField("old_set"))?)?,
-                new_set: ap_list(body.get(2).ok_or(Error::BadField("new_set"))?)?,
-                reason: body
-                    .get(3)
-                    .and_then(Value::as_text)
-                    .ok_or(Error::BadField("reason"))?
-                    .to_string(),
-                deadline: body
-                    .get(4)
-                    .and_then(Value::as_uint)
-                    .ok_or(Error::BadField("deadline"))?,
-            }),
-            1 => RotationEvent::Ready {
+            ROTATION_PROPOSE => RotationEvent::Proposal(RotationProposal::from_value(body)?),
+            ROTATION_READY => RotationEvent::Ready {
                 ap_id: fixed32(body.get(0).ok_or(Error::BadField("ap_id"))?)?,
                 info: ReadyInfo {
                     epoch: body
@@ -435,17 +708,18 @@ impl RotationEvent {
                     .and_then(Value::as_uint)
                     .ok_or(Error::BadField("ready_at"))?,
             },
-            2 => RotationEvent::Ack {
+            ROTATION_READY_ACK => RotationEvent::Ack {
                 by: fixed32(body.get(0).ok_or(Error::BadField("by"))?)?,
                 ready_ap: fixed32(body.get(1).ok_or(Error::BadField("ready_ap"))?)?,
                 root: fixed32(body.get(2).ok_or(Error::BadField("root"))?)?,
             },
-            3 => RotationEvent::Switch {
+            ROTATION_JOINT_ENTER => RotationEvent::Switch {
                 new_epoch: body
                     .get(0)
                     .and_then(Value::as_uint)
                     .ok_or(Error::BadField("new_epoch"))?,
             },
+            ROTATION_ABORT => RotationEvent::Abort(RotationAbort::from_value(body)?),
             _ => return Err(Error::BadField("type")),
         })
     }
@@ -455,6 +729,12 @@ fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
     v.as_bytes()
         .and_then(|b| b.try_into().ok())
         .ok_or(Error::BadField("fixed32"))
+}
+
+fn fixed64(v: &Value) -> Result<[u8; 64], Error> {
+    v.as_bytes()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(Error::BadField("fixed64"))
 }
 
 fn ap_list(v: &Value) -> Result<Vec<[u8; 32]>, Error> {
@@ -478,6 +758,23 @@ mod tests {
             new_set: vec![ap(1), ap(2), ap(4)],
             reason: "termin expired".into(),
             deadline: 10_000,
+            sig: [0; 64],
+        }
+    }
+
+    fn signed_proposal() -> (RotationProposal, SigningKey) {
+        let key = SigningKey::from_bytes(&[0x70; 32]);
+        let mut p = proposal();
+        p.sign(&key).unwrap();
+        (p, key)
+    }
+
+    fn abort_for(proposal_id: [u8; 32]) -> RotationAbort {
+        RotationAbort {
+            proposal_id,
+            epoch: 1,
+            reason: "term revoked".into(),
+            sig: [0; 64],
         }
     }
 
@@ -544,15 +841,91 @@ mod tests {
     }
 
     #[test]
-    fn joint_times_out_back_to_old_set() {
+    fn joint_expiry_only_alerts_never_rolls_back() {
         let mut r = joint_ready();
         r.enter_joint(100).unwrap();
+        assert!(!r.expired_alert());
         assert_eq!(
             r.tick(100 + JOINT_TIMEOUT_SECS - 1),
             &Phase::Joint { since: 100 }
         );
-        assert_eq!(r.tick(100 + JOINT_TIMEOUT_SECS), &Phase::RolledBack);
+        assert!(!r.expired_alert(), "alert starts only at the threshold");
+
+        // Past 72h the phase stays joint and quorum still needs both sets: a
+        // local clock cannot decide the effective point (§6.7, decision 74).
+        assert_eq!(
+            r.tick(100 + JOINT_TIMEOUT_SECS),
+            &Phase::Joint { since: 100 }
+        );
+        assert!(r.expired_alert());
+        assert_eq!(r.quorum_requirement(), QuorumRequirement::Joint);
+
+        // The commit finally arrives: switch clears the warning.
+        r.switch_by_commit(1).unwrap();
+        assert_eq!(r.phase(), &Phase::Switched { epoch: 1 });
+        assert!(!r.expired_alert());
+        assert_eq!(r.quorum_requirement(), QuorumRequirement::New);
+    }
+
+    #[test]
+    fn commit_advances_the_effective_point() {
+        let mut r = joint_ready();
+        r.enter_joint(100).unwrap();
+        r.tick(100 + JOINT_TIMEOUT_SECS);
+        assert!(r.expired_alert());
+
+        // A commit for an epoch that does not advance is not a switch.
+        assert_eq!(r.switch_by_commit(0).unwrap_err(), Error::EpochNotAdvanced);
+        assert_eq!(r.phase(), &Phase::Joint { since: 100 });
+
+        r.switch_by_commit(1).unwrap();
+        assert_eq!(r.phase(), &Phase::Switched { epoch: 1 });
+        // Replaying the same commit is idempotent; a later epoch is not ours.
+        r.switch_by_commit(1).unwrap();
+        assert!(matches!(
+            r.switch_by_commit(2).unwrap_err(),
+            Error::WrongPhase { .. }
+        ));
+    }
+
+    #[test]
+    fn commit_can_switch_before_joint_is_entered() {
+        // Peers ahead of us already committed; readiness never arrives here.
+        let mut r = Rotation::new(proposal(), 3, 0, 0).unwrap();
+        r.switch_by_commit(1).unwrap();
+        assert_eq!(r.phase(), &Phase::Switched { epoch: 1 });
+        assert_eq!(r.quorum_requirement(), QuorumRequirement::New);
+    }
+
+    #[test]
+    fn abort_for_this_proposal_rolls_back_and_foreign_aborts_are_ignored() {
+        let mut r = joint_ready();
+        r.enter_joint(100).unwrap();
+        let ours = r.proposal_id();
+
+        // An abort naming another proposal changes nothing.
+        assert!(!r.observe_abort(&[0xee; 32]));
+        assert_eq!(r.phase(), &Phase::Joint { since: 100 });
+
+        assert!(r.observe_abort(&ours));
+        assert_eq!(r.phase(), &Phase::RolledBack);
         assert_eq!(r.quorum_requirement(), QuorumRequirement::Old);
+        // A repeat is a no-op, and a late commit cannot resurrect the round.
+        assert!(!r.observe_abort(&ours));
+        assert!(matches!(
+            r.switch_by_commit(1).unwrap_err(),
+            Error::WrongPhase { .. }
+        ));
+    }
+
+    #[test]
+    fn abort_after_a_switch_is_ignored() {
+        let mut r = joint_ready();
+        r.enter_joint(0).unwrap();
+        r.switch_by_commit(1).unwrap();
+        let ours = r.proposal_id();
+        assert!(!r.observe_abort(&ours));
+        assert_eq!(r.phase(), &Phase::Switched { epoch: 1 });
     }
 
     #[test]
@@ -578,9 +951,12 @@ mod tests {
     }
 
     #[test]
-    fn rotation_event_round_trips_all_four_bodies() {
+    fn rotation_event_round_trips_all_five_bodies() {
+        let (proposal, key) = signed_proposal();
+        let mut abort = abort_for([0x33; 32]);
+        abort.sign(&key).unwrap();
         let events = vec![
-            RotationEvent::Proposal(proposal()),
+            RotationEvent::Proposal(proposal),
             RotationEvent::Ready {
                 ap_id: ap(1),
                 info: ready_info(),
@@ -592,10 +968,96 @@ mod tests {
                 root: [3; 32],
             },
             RotationEvent::Switch { new_epoch: 9 },
+            RotationEvent::Abort(abort),
         ];
         for ev in events {
             let bytes = ev.to_bytes().unwrap();
             assert_eq!(RotationEvent::from_bytes(&bytes).unwrap(), ev);
         }
+    }
+
+    #[test]
+    fn abort_signature_covers_the_body_but_not_the_sig_field() {
+        let key = SigningKey::from_bytes(&[0x71; 32]);
+        let signer = key.verifying_key().to_bytes();
+        let mut abort = abort_for([0x33; 32]);
+        abort.sign(&key).unwrap();
+        abort.verify(&signer).unwrap();
+
+        // The signed domain is fields 0..=2: three keys, no signature.
+        let unsigned = cbor::decode(&abort.unsigned_bytes().unwrap()).unwrap();
+        assert_eq!(unsigned.as_map().unwrap().len(), 3);
+        assert!(unsigned.get(3).is_none());
+        // The full body carries the signature in field 3.
+        let full = abort.to_value();
+        assert_eq!(full.as_map().unwrap().len(), 4);
+        assert_eq!(
+            full.get(3).and_then(Value::as_bytes),
+            Some(&abort.sig[..]),
+            "field 3 is the signature"
+        );
+
+        // A rewritten reason or proposal id no longer verifies, while the
+        // signature bytes themselves are untouched.
+        let mut rewritten = abort.clone();
+        rewritten.reason = "never mind".into();
+        assert!(rewritten.verify(&signer).is_err());
+        let mut renamed = abort.clone();
+        renamed.proposal_id = [0x34; 32];
+        assert!(renamed.verify(&signer).is_err());
+        assert!(abort.verify(&[0x72; 32]).is_err(), "wrong signer");
+
+        // The wire form round-trips, signature included.
+        let bytes = abort.to_bytes().unwrap();
+        assert_eq!(RotationAbort::from_bytes(&bytes).unwrap(), abort);
+        assert_eq!(
+            RotationEvent::from_bytes(&RotationEvent::Abort(abort.clone()).to_bytes().unwrap())
+                .unwrap(),
+            RotationEvent::Abort(abort)
+        );
+    }
+
+    #[test]
+    fn proposal_id_covers_the_signature() {
+        let (signed, key) = signed_proposal();
+        let signer = key.verifying_key().to_bytes();
+        signed.verify(&signer).unwrap();
+
+        let id = signed.id().unwrap();
+        assert_eq!(
+            Rotation::new(signed.clone(), 3, 0, 0)
+                .unwrap()
+                .proposal_id(),
+            id
+        );
+
+        // Same body, different signer: different id. Same signed proposal:
+        // stable id.
+        let mut other_signature = signed.clone();
+        other_signature
+            .sign(&SigningKey::from_bytes(&[0x71; 32]))
+            .unwrap();
+        assert_ne!(other_signature.id().unwrap(), id);
+        assert_eq!(signed.id().unwrap(), id);
+
+        // A rewrite under the same signature is a different proposal.
+        let mut rewritten = signed.clone();
+        rewritten.reason = "other reason".into();
+        assert_ne!(rewritten.id().unwrap(), id);
+        assert!(rewritten.verify(&signer).is_err());
+    }
+
+    #[test]
+    fn proposal_wire_form_round_trips_with_and_without_sig() {
+        let (signed, _key) = signed_proposal();
+        assert_eq!(
+            RotationProposal::from_bytes(&signed.to_bytes().unwrap()).unwrap(),
+            signed
+        );
+        let unsigned = proposal();
+        assert_eq!(
+            RotationProposal::from_bytes(&unsigned.to_bytes().unwrap()).unwrap(),
+            unsigned
+        );
     }
 }
