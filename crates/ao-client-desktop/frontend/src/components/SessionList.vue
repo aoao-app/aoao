@@ -4,15 +4,22 @@ import Avatar from "./Avatar.vue";
 import { T } from "../terms.js";
 import {
   listTime,
+  markSessionRead,
   openDialog,
+  openDrawer,
+  openMenu,
   openSettings,
   select,
   sessions,
   state,
+  toast,
+  toggleMuteRoom,
   unreadTotal,
 } from "../store.js";
+import { registerSearchFocus } from "../interaction.js";
 
 const menuEl = ref(null);
+const searchEl = ref(null);
 
 const meName = computed(() => state.identity?.display_name || "我");
 const visible = computed(() =>
@@ -37,8 +44,53 @@ function open(kind, id) {
   select(kind, id);
 }
 
-onMounted(() => document.addEventListener("mousedown", onDocumentClick));
-onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick));
+function onSessionMenu(event, row) {
+  event.preventDefault();
+  const rows = [
+    {
+      label: "标为已读",
+      disabled: row.unread === 0,
+      run: () => {
+        markSessionRead(row.kind, row.id);
+        toast("已标为已读");
+      },
+    },
+    {
+      label: row.muted ? T.unmute : T.mute,
+      disabled: row.kind !== "room",
+      run: () => {
+        const next = toggleMuteRoom(row.id);
+        toast(next ? "已静音" : "已取消静音");
+      },
+    },
+    { separator: true },
+    {
+      label: T.chatDetails,
+      run: () => {
+        select(row.kind, row.id);
+        openDrawer();
+      },
+    },
+  ];
+  openMenu(event.clientX, event.clientY, rows, "session");
+}
+
+function focusSearch() {
+  const el = searchEl.value;
+  if (!el) return;
+  el.focus();
+  el.select();
+}
+
+let unregisterSearch = null;
+onMounted(() => {
+  document.addEventListener("mousedown", onDocumentClick);
+  unregisterSearch = registerSearchFocus(focusSearch);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", onDocumentClick);
+  if (typeof unregisterSearch === "function") unregisterSearch();
+});
 </script>
 
 <template>
@@ -53,6 +105,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
         <label class="search">
           <span class="icon-left" aria-hidden="true">⌕</span>
           <input
+            ref="searchEl"
             v-model="state.search"
             type="search"
             :placeholder="T.searchPlaceholder"
@@ -123,6 +176,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
         :class="{ active: state.selection.kind === row.kind && state.selection.id === row.id, archived: row.archived }"
         :aria-label="`${row.name}，${row.preview}`"
         @click="open(row.kind, row.id)"
+        @contextmenu="onSessionMenu($event, row)"
       >
         <Avatar :name="row.name" :seed="row.id" :size="52" />
         <span class="session-meta">

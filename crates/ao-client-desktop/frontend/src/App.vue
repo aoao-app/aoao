@@ -2,31 +2,92 @@
 import { computed, onBeforeUnmount, onMounted } from "vue";
 import AddContactDialog from "./components/AddContactDialog.vue";
 import ChatPane from "./components/ChatPane.vue";
+import ContextMenu from "./components/ContextMenu.vue";
 import DrawerShell from "./components/DrawerShell.vue";
 import EmptyChat from "./components/EmptyChat.vue";
 import JoinDialog from "./components/JoinDialog.vue";
+import MessageInfoDialog from "./components/MessageInfoDialog.vue";
 import NewRoomDialog from "./components/NewRoomDialog.vue";
 import Onboarding from "./components/Onboarding.vue";
+import QuickSwitch from "./components/QuickSwitch.vue";
 import RemoveMemberDialog from "./components/RemoveMemberDialog.vue";
 import SessionList from "./components/SessionList.vue";
 import SettingsPage from "./components/SettingsPage.vue";
 import Toast from "./components/Toast.vue";
 import {
+  focusSearch,
+  installShellGuards,
+  isSelectable,
+  stepSession,
+} from "./interaction.js";
+import {
   activeSession,
   boot,
   closeDialog,
   closeDrawer,
+  closeMenu,
+  closeQuick,
   closeSettings,
   needsOnboarding,
+  openQuick,
   state,
   stopCoreEvents,
   stopLoop,
+  ui,
 } from "./store.js";
 
 const session = computed(() => activeSession.value);
 
+/*
+ * The surface is an application, not a page: reload, print, save, caret
+ * browsing and native text selection in the chrome are all refused here.
+ */
 function onKeydown(event) {
-  if (event.key !== "Escape") return;
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key;
+  const lower = typeof key === "string" ? key.toLowerCase() : "";
+
+  if (key === "F5" || key === "F7" || (mod && (lower === "r" || lower === "p" || lower === "s"))) {
+    event.preventDefault();
+    return;
+  }
+
+  if (mod && lower === "a") {
+    // Select-all belongs to fields and message text only.
+    if (!isSelectable(event.target)) event.preventDefault();
+    return;
+  }
+
+  if (mod && lower === "f") {
+    event.preventDefault();
+    focusSearch();
+    return;
+  }
+
+  if (mod && lower === "k") {
+    event.preventDefault();
+    if (ui.quickOpen) closeQuick();
+    else openQuick();
+    return;
+  }
+
+  if (event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+    event.preventDefault();
+    stepSession(key === "ArrowDown" ? 1 : -1);
+    return;
+  }
+
+  if (key !== "Escape") return;
+  // Esc closes one layer at a time: menu, then switcher, then dialog, drawer,
+  // the new-session menu and finally the settings page.
+  if (ui.menu.open) {
+    closeMenu();
+    return;
+  }
+  if (ui.quickOpen) {
+    closeQuick();
+    return;
+  }
   if (state.dialog) {
     closeDialog();
     return;
@@ -42,13 +103,17 @@ function onKeydown(event) {
   if (state.view === "settings") closeSettings();
 }
 
+let disposeGuards = null;
+
 onMounted(async () => {
+  disposeGuards = installShellGuards();
   window.addEventListener("keydown", onKeydown);
   await boot();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeydown);
+  if (typeof disposeGuards === "function") disposeGuards();
   stopLoop();
   stopCoreEvents();
 });
@@ -71,6 +136,13 @@ onBeforeUnmount(() => {
     <NewRoomDialog v-if="state.dialog === 'new-room'" />
     <JoinDialog v-if="state.dialog === 'join'" />
     <RemoveMemberDialog v-if="state.dialog === 'remove-member'" />
+    <MessageInfoDialog
+      v-if="state.dialog === 'message-info'"
+      :message="state.dialogPayload.message"
+    />
+
+    <QuickSwitch v-if="ui.quickOpen" />
+    <ContextMenu />
 
     <Toast />
   </div>

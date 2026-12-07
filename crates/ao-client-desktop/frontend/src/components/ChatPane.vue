@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Avatar from "./Avatar.vue";
 import MessageItem from "./MessageItem.vue";
 import { T } from "../terms.js";
@@ -8,13 +8,17 @@ import {
   dayKey,
   dayLabel,
   openDrawer,
+  openMenu,
   sendText,
   state,
 } from "../store.js";
+import { registerComposerFocus, textFieldMenu } from "../interaction.js";
 
 const listEl = ref(null);
 const inputEl = ref(null);
 const text = ref("");
+const showJump = ref(false);
+const swap = ref(false);
 
 const session = computed(() => activeSession.value);
 
@@ -87,9 +91,37 @@ watch(
   },
 );
 
+// Switching conversations fades the feed in; the list, not the shell, moves.
+watch(
+  () => `${state.selection.kind}:${state.selection.id}`,
+  () => {
+    swap.value = false;
+    nextTick(() => {
+      swap.value = true;
+    });
+  },
+);
+
+let unregisterComposer = null;
+onMounted(() => {
+  unregisterComposer = registerComposerFocus(() => {
+    inputEl.value?.focus();
+  });
+});
+onBeforeUnmount(() => {
+  if (typeof unregisterComposer === "function") unregisterComposer();
+});
+
+function onScroll() {
+  const el = listEl.value;
+  if (!el) return;
+  showJump.value = el.scrollHeight - el.scrollTop - el.clientHeight > 300;
+}
+
 function scrollToBottom() {
   const el = listEl.value;
   if (el) el.scrollTop = el.scrollHeight;
+  showJump.value = false;
 }
 
 function submit() {
@@ -107,6 +139,12 @@ function onKeydown(event) {
     event.preventDefault();
     submit();
   }
+}
+
+function onFieldMenu(event) {
+  event.preventDefault();
+  const field = event.currentTarget;
+  openMenu(event.clientX, event.clientY, textFieldMenu(field), "field");
 }
 
 function resize() {
@@ -139,20 +177,40 @@ function resize() {
 
     <div v-if="session.archived" class="banner" role="status">房间已归档，历史仍可浏览。</div>
 
-    <div ref="listEl" class="messages" role="log" aria-live="polite">
-      <p v-if="combined.length === 0" class="chat-empty muted">
-        {{ state.loadingMessages ? "正在加载消息…" : "还没有消息，从一句问候开始吧。" }}
-      </p>
-      <template v-for="item in feed" :key="item.key">
-        <div v-if="item.type === 'date'" class="day" role="separator">{{ item.label }}</div>
-        <MessageItem
-          v-else-if="item.type === 'msg'"
-          :message="item.message"
-          :grouped="item.grouped"
-          :show-name="item.showName"
-        />
-        <MessageItem v-else :message="item.message" />
-      </template>
+    <div class="messages-wrap">
+      <div
+        ref="listEl"
+        class="messages"
+        :class="{ 'swap-in': swap }"
+        role="log"
+        aria-live="polite"
+        @scroll.passive="onScroll"
+        @animationend="swap = false"
+      >
+        <p v-if="combined.length === 0" class="chat-empty muted">
+          {{ state.loadingMessages ? "正在加载消息…" : "还没有消息，从一句问候开始吧。" }}
+        </p>
+        <template v-for="item in feed" :key="item.key">
+          <div v-if="item.type === 'date'" class="day" role="separator">{{ item.label }}</div>
+          <MessageItem
+            v-else-if="item.type === 'msg'"
+            :message="item.message"
+            :grouped="item.grouped"
+            :show-name="item.showName"
+          />
+          <MessageItem v-else :message="item.message" />
+        </template>
+      </div>
+
+      <button
+        v-if="showJump"
+        class="jump-bottom"
+        type="button"
+        aria-label="回到最新消息"
+        @click="scrollToBottom"
+      >
+        ↓
+      </button>
     </div>
 
     <div v-if="state.outboxLen > 0" class="retry-note" role="status">
@@ -169,6 +227,7 @@ function resize() {
         autocomplete="off"
         @keydown="onKeydown"
         @input="resize"
+        @contextmenu="onFieldMenu"
       ></textarea>
       <button class="send" type="submit" :disabled="!text.trim()" aria-label="发送消息">➤</button>
     </form>

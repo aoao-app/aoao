@@ -41,5 +41,5 @@ const style = computed(() => ({
 </script>
 
 <template>
-  <span class="avatar" :style="style" aria-hidden="true">{{ initial }}</span>
+  <span class="avatar" :style="style" aria-hidden="true" draggable="false">{{ initial }}</span>
 </template>

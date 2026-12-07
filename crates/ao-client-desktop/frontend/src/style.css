@@ -51,10 +51,51 @@
   box-sizing: border-box;
 }
 
+/*
+ * The surface behaves like a native window: chrome text is not selectable and
+ * nothing can be dragged out of it. `.bubble`, `.selectable` and form fields
+ * opt back in.
+ */
 html,
 body,
 #app {
   height: 100%;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+img,
+a,
+svg {
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+
+::selection {
+  background: rgba(75, 156, 226, 0.42);
+  color: inherit;
+}
+
+.msg.mine .bubble ::selection {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.bubble,
+.selectable,
+input,
+textarea,
+[contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.msg-author,
+.msg-meta {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
 }
 
 body {
@@ -163,12 +204,14 @@ textarea {
   resize: vertical;
 }
 
-input:focus,
-textarea:focus,
-select:focus,
-button:focus-visible {
+/* Keyboard focus only, and in-app: a rounded accent ring, no engine outline. */
+:focus {
+  outline: none;
+}
+
+:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 code,
@@ -650,13 +693,58 @@ code,
   border-bottom: 1px solid var(--line);
 }
 
+.messages-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
   padding: 18px clamp(18px, 7%, 84px) 20px;
+}
+
+/* 120–160ms fade when the conversation changes; the shell itself never moves. */
+.messages.swap-in {
+  animation: session-swap 140ms ease-out;
+}
+
+@keyframes session-swap {
+  from {
+    opacity: 0.35;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.jump-bottom {
+  position: absolute;
+  right: 22px;
+  bottom: 14px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--panel-2);
+  color: var(--accent);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  animation: fade-in 120ms ease-out;
 }
 
 .chat-empty {
@@ -801,29 +889,153 @@ code,
   justify-content: center;
 }
 
-.retry-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 8;
+/* ---- in-app context menu --------------------------------------------- */
+
+.ctx-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 172px;
+  padding: 6px;
   background: var(--panel-2);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 12px;
   box-shadow: var(--shadow);
-  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  animation: menu-in 90ms ease-out;
 }
 
-.retry-menu button {
-  background: transparent;
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ctx-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 8px 12px;
   border: none;
-  border-radius: 6px;
-  padding: 7px 12px;
-  font-size: 12px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
   white-space: nowrap;
 }
 
-.retry-menu button:hover {
+.ctx-item:hover:not(:disabled),
+.ctx-item.active {
   background: var(--hover);
+}
+
+.ctx-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ctx-item.danger {
+  color: var(--danger);
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+/* ---- quick switcher -------------------------------------------------- */
+
+.quick-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12vh 16px 16px;
+  animation: fade-in 120ms ease-out;
+}
+
+.quick {
+  width: min(460px, 100%);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+
+.quick-input {
+  border: none;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  font-size: 15px;
+  padding: 8px 6px;
+}
+
+.quick-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+}
+
+.quick-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+}
+
+.quick-row.active {
+  background: var(--accent-soft);
+}
+
+.quick-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+}
+
+.quick-kind {
+  flex: none;
+  font-size: 11px;
+}
+
+.quick-empty {
+  padding: 14px 8px;
+  font-size: 12.5px;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .system {
@@ -865,10 +1077,6 @@ code,
   line-height: 1.45;
   resize: none;
   overflow-y: auto;
-}
-
-.composer textarea:focus {
-  outline: none;
 }
 
 .send {
@@ -1628,6 +1836,40 @@ code,
   border-radius: 4px;
 }
 
+/* ---- press feedback -------------------------------------------------- */
+
+/*
+ * Every clickable surface sinks 1px on press. Rows that are not <button>
+ * (labels, summary, list items) get the same treatment so nothing feels inert.
+ */
+button,
+.ctx-item,
+.quick-row {
+  transition: background 0.12s ease, transform 0.06s ease, filter 0.12s ease;
+}
+
+button:active:not(:disabled) {
+  transform: translateY(1px);
+  filter: brightness(0.93);
+}
+
+.session:active,
+.folder:active,
+.me:active,
+.settings-link:active,
+.pick-row:active,
+.switch-row:active,
+.menu button:active:not(:disabled),
+.fold summary:active {
+  transform: translateY(1px);
+  background: var(--panel-2);
+}
+
+.session:active,
+.settings-link:active {
+  background: var(--accent-soft);
+}
+
 /* ---- narrow ---------------------------------------------------------- */
 
 @media (max-width: 900px) {
@@ -1660,5 +1902,23 @@ code,
   .conn-dot.connecting,
   .spinner {
     animation: none;
+  }
+
+  .messages.swap-in,
+  .ctx-menu,
+  .quick-overlay,
+  .jump-bottom {
+    animation: none;
+  }
+
+  button:active:not(:disabled),
+  .session:active,
+  .folder:active,
+  .me:active,
+  .settings-link:active,
+  .pick-row:active,
+  .switch-row:active,
+  .fold summary:active {
+    transform: none;
   }
 }

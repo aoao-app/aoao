@@ -1,11 +1,14 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, ref } from "vue";
 import {
   clockTime,
+  copy,
   dismissMessage,
   displayNameOf,
   isMine,
   messageState,
+  openDialog,
+  openMenu,
   retryMessage,
   systemText,
 } from "../store.js";
@@ -18,7 +21,6 @@ const props = defineProps({
 });
 
 const rootEl = ref(null);
-const menuOpen = ref(false);
 
 const mine = computed(() => isMine(props.message));
 const status = computed(() => messageState(props.message));
@@ -31,24 +33,35 @@ const statusText = computed(() => {
   return T.statusDelivered;
 });
 
-function onDocumentClick(event) {
-  if (menuOpen.value && rootEl.value && !rootEl.value.contains(event.target)) {
-    menuOpen.value = false;
+function menuEntries() {
+  const rows = [
+    { label: "复制文本", run: () => copy(props.message.text || "") },
+    { label: "查看详情", run: () => openDialog("message-info", { message: props.message }) },
+  ];
+  if (mine.value) {
+    rows.push({ separator: true });
+    if (status.value === "failed") {
+      rows.push({ label: T.retryFailed, run: () => retryMessage(props.message) });
+    }
+    rows.push({ label: T.delete, danger: true, run: () => dismissMessage(props.message) });
   }
+  return rows;
 }
 
-function retry() {
-  menuOpen.value = false;
-  retryMessage(props.message);
+function showMenuAt(x, y) {
+  openMenu(x, y, menuEntries(), "message");
 }
 
-function remove() {
-  menuOpen.value = false;
-  dismissMessage(props.message);
+function onContextMenu(event) {
+  event.preventDefault();
+  showMenuAt(event.clientX, event.clientY);
 }
 
-onMounted(() => document.addEventListener("mousedown", onDocumentClick));
-onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick));
+function onFailClick(event) {
+  event.preventDefault();
+  const rect = event.currentTarget.getBoundingClientRect();
+  showMenuAt(rect.left, rect.bottom + 4);
+}
 </script>
 
 <template>
@@ -59,6 +72,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
     ref="rootEl"
     class="msg"
     :class="{ mine, grouped, failed: status === 'failed' }"
+    @contextmenu="onContextMenu"
   >
     <div class="bubble">
       <div v-if="showName" class="msg-author">{{ author }}</div>
@@ -74,18 +88,13 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocumentClick)
               class="fail"
               :aria-label="`${statusText}，打开操作菜单`"
               aria-haspopup="menu"
-              :aria-expanded="menuOpen"
-              @click="menuOpen = !menuOpen"
+              @click="onFailClick"
             >
               !
             </button>
           </template>
         </template>
       </div>
-    </div>
-    <div v-if="menuOpen && status === 'failed'" class="retry-menu" role="menu">
-      <button role="menuitem" @click="retry">{{ T.retryFailed }}</button>
-      <button role="menuitem" class="menu-danger" @click="remove">{{ T.delete }}</button>
     </div>
   </div>
 </template>

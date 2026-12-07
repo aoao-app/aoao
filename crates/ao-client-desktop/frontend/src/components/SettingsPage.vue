@@ -11,6 +11,7 @@ import {
   loadDevices,
   loadServiceNodes,
   myCard,
+  openMenu,
   prefs,
   roomName,
   savePrefs,
@@ -21,6 +22,7 @@ import {
   toast,
   toggleMuteRoom,
 } from "../store.js";
+import { textFieldMenu } from "../interaction.js";
 
 const sections = [
   { id: "profile", label: T.sectionProfile },
@@ -61,6 +63,32 @@ const lastSyncLabel = computed(() =>
 
 function choose(id) {
   state.settingsSection = id;
+}
+
+function onTextMenu(event, value) {
+  event.preventDefault();
+  openMenu(
+    event.clientX,
+    event.clientY,
+    [{ label: "复制", run: () => copy(String(value || ""), "已复制") }],
+    "card",
+  );
+}
+
+function onFieldMenu(event) {
+  event.preventDefault();
+  const field = event.currentTarget;
+  openMenu(event.clientX, event.clientY, textFieldMenu(field), "field");
+}
+
+function onBlockMenu(event) {
+  event.preventDefault();
+  const text = String(event.currentTarget.innerText || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" ");
+  openMenu(event.clientX, event.clientY, [{ label: "复制信息", run: () => copy(text, "已复制") }], "diag");
 }
 
 async function save() {
@@ -238,14 +266,20 @@ watch(
             把名片文本发给对方，对方粘贴后即可添加你。名片不含手机号或邮箱，也不需要二维码。
           </p>
           <div class="copy-box">
-            <textarea readonly :value="card" aria-label="我的名片" placeholder="正在生成…"></textarea>
+            <textarea
+              readonly
+              :value="card"
+              aria-label="我的名片"
+              placeholder="正在生成…"
+              @contextmenu="onFieldMenu"
+            ></textarea>
             <button class="ghost" :disabled="!card" @click="copy(card, '名片已复制')">
               {{ T.copy }}
             </button>
           </div>
           <details class="fold">
             <summary>显示身份地址</summary>
-            <code class="addr-text">{{ me.address || "—" }}</code>
+            <code class="addr-text selectable" @contextmenu="onTextMenu($event, me.address)">{{ me.address || "—" }}</code>
             <button class="ghost small" :disabled="!me.address" @click="copy(me.address, '地址已复制')">
               复制地址
             </button>
@@ -333,7 +367,7 @@ watch(
 
           <details class="fold">
             <summary>身份地址</summary>
-            <code class="addr-text">{{ me.address || "—" }}</code>
+            <code class="addr-text selectable" @contextmenu="onTextMenu($event, me.address)">{{ me.address || "—" }}</code>
             <button class="ghost small" :disabled="!me.address" @click="copy(me.address, '地址已复制')">
               复制地址
             </button>
@@ -356,7 +390,7 @@ watch(
           </form>
 
           <h3 class="subhead">消息诊断</h3>
-          <div class="kv">
+          <div class="kv selectable" @contextmenu="onBlockMenu">
             <span class="k">连接状态</span>
             <span class="v">
               {{ state.connection === "online" ? T.connectionOnline : state.connection === "connecting" ? T.connectionConnecting : T.connectionOffline }}

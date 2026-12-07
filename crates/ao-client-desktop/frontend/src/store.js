@@ -1,4 +1,4 @@
-import { computed, reactive } from "vue";
+import { computed, reactive, shallowReactive } from "vue";
 import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
 
 /*
@@ -95,6 +95,40 @@ export function toast(text, kind = "info") {
   toastTimer = window.setTimeout(() => {
     state.toast = { text: "", kind: "info", at: 0 };
   }, kind === "error" ? 7000 : 3800);
+}
+
+/*
+ * Transient interaction state (in-app context menu, quick switcher). Kept in a
+ * shallow container so menu entries can carry closures without Vue wrapping
+ * them in proxies.
+ */
+export const ui = shallowReactive({
+  menu: { open: false, x: 0, y: 0, items: [], scope: "" },
+  quickOpen: false,
+});
+
+export function openMenu(x, y, items = [], scope = "") {
+  ui.quickOpen = false;
+  ui.menu = { open: true, x: Number(x) || 0, y: Number(y) || 0, items, scope };
+}
+
+export function closeMenu() {
+  if (!ui.menu.open) return;
+  ui.menu = { open: false, x: 0, y: 0, items: [], scope: "" };
+}
+
+export function openQuick() {
+  closeMenu();
+  ui.quickOpen = true;
+}
+
+export function closeQuick() {
+  ui.quickOpen = false;
+}
+
+export function markSessionRead(kind, id) {
+  if (!kind || !id) return;
+  markRead(kind, id);
 }
 
 /* ---- IPC ------------------------------------------------------------- */
@@ -320,6 +354,9 @@ export async function boot() {
   } finally {
     state.ready = true;
   }
+  // Tell the shell the surface has painted so it can show the window. Older
+  // hosts do not have this command: it must fail silently and never delay boot.
+  void call("ui_ready").catch(() => {});
   await subscribeCoreEvents();
   if (state.previewMode) toast("预览数据：示例会话");
   await refresh();
@@ -1071,11 +1108,36 @@ export async function syncNow() {
 /* ---- misc ------------------------------------------------------------ */
 
 export async function copy(text, label = T.copied) {
+  const value = String(text);
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(String(text));
-    toast(label);
+    await navigator.clipboard.writeText(value);
+    ok = true;
   } catch {
-    toast("复制失败：剪贴板不可用", "error");
+    /* WebView clipboard permission can be refused; fall back to the old path */
+  }
+  if (!ok) ok = legacyCopy(value);
+  if (ok) toast(label);
+  else toast("复制失败：剪贴板不可用", "error");
+}
+
+// execCommand copy still works inside a WebView that denies the clipboard API;
+// the temporary node is off-screen and removed immediately.
+function legacyCopy(value) {
+  try {
+    const holder = document.createElement("textarea");
+    holder.value = value;
+    holder.setAttribute("readonly", "");
+    holder.style.position = "fixed";
+    holder.style.top = "-1000px";
+    holder.style.opacity = "0";
+    document.body.appendChild(holder);
+    holder.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(holder);
+    return ok;
+  } catch {
+    return false;
   }
 }
 
