@@ -7,7 +7,7 @@
     "beforeDevCommand": { "cwd": "frontend", "script": "npm run dev", "wait": false },
     "devUrl": "http://localhost:5173",
     "beforeBuildCommand": { "cwd": "frontend", "script": "npm run build", "wait": true },
-    "frontendDist": "../frontend/dist"
+    "frontendDist": "frontend/dist"
   },
   "app": {
     "withGlobalTauri": true,
