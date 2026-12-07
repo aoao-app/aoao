@@ -8,8 +8,9 @@ pub mod client;
 pub mod host;
 
 pub use client::{
-    Client, ClientError, CoreEvent, Deps, InviteAccepted, PullOutcome, RoomCreated,
-    RoomPullOutcome, Rotation, SendOutcome, SendState, SessionNegotiated, SessionState,
+    Client, ClientError, CoreEvent, Deps, InviteAccepted, MemberRemoval, PullOutcome, RoomCreated,
+    RoomDevice, RoomMessage, RoomPullOutcome, Rotation, SendOutcome, SendState, SessionNegotiated,
+    SessionState,
 };
 pub use host::{
     Append, Clock, ContactRow, Endpoint, Error as HostError, EventRow, Keystore, OutboxRow,

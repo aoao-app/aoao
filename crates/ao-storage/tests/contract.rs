@@ -1,7 +1,9 @@
 //! Contract tests for the `Storage` trait. Every backend must pass the same
 //! assertions; SQLite runs them today, PostgreSQL will run this file unchanged.
 
-use ao_storage::{AppendEvent, ArchivedRoom, Key32, PeerRecord, Retention, SqliteStorage, Storage};
+use ao_storage::{
+    AppendEvent, ArchivedRoom, JoinPending, Key32, PeerRecord, Retention, SqliteStorage, Storage,
+};
 use tempfile::TempDir;
 
 const DAY: u64 = 86_400;
@@ -22,10 +24,10 @@ fn schema_is_versioned_and_reopen_is_a_no_op() {
     let path = dir.path().join("ap.db");
     {
         let store = SqliteStorage::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
     }
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
 }
 
 #[test]
@@ -40,20 +42,55 @@ fn v1_database_is_upgraded_in_place() {
         conn.pragma_update(None, "user_version", 1).unwrap();
     }
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let has: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'event_retired'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(has, 1, "startup applied the pending migration");
+    for table in ["event_retired", "join_pending"] {
+        let has: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 1, "startup applied the pending migration for {table}");
+    }
     // The upgraded database is usable, not just version-stamped.
     store
         .append_event(&key(1), &key(2), 0, &key(3), b"x", 1)
         .unwrap();
+}
+
+#[test]
+fn v2_database_gains_the_join_pending_table() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ap.db");
+    {
+        // A database from the release before invite presentation landed.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("../migrations/sqlite/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/sqlite/0002_event_retired.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let store = SqliteStorage::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 3);
+    // The new table is on a runnable code path after the upgrade.
+    store
+        .put_join_pending(&JoinPending {
+            room_id: key(4),
+            request_id: key(5),
+            token_hash: key(6),
+            requester: key(7),
+            profile_raw: b"profile".to_vec(),
+            created_at: 10,
+            state: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        store.join_pending(&key(4), &key(5)).unwrap().unwrap().state,
+        0
+    );
 }
 
 #[test]
@@ -298,6 +335,41 @@ fn treaties_room_events_and_checkpoints_round_trip() {
         .expired_archived_rooms(32 + 91 * DAY, &retention)
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn join_presentations_round_trip_and_keep_their_state() {
+    let (_dir, store) = db();
+    let room = key(20);
+    let token = key(21);
+    let row = |request: u8, requester: u8| JoinPending {
+        room_id: room,
+        request_id: key(request),
+        token_hash: token,
+        requester: key(requester),
+        profile_raw: b"self-signed".to_vec(),
+        created_at: 100 + request as u64,
+        state: 0,
+    };
+
+    store.put_join_pending(&row(1, 30)).unwrap();
+    store.put_join_pending(&row(2, 31)).unwrap();
+    // A repeated presentation is insert-only: it cannot reopen a decided row.
+    store.set_join_pending_state(&room, &key(1), 1).unwrap();
+    store.put_join_pending(&row(1, 30)).unwrap();
+    assert_eq!(
+        store.join_pending(&room, &key(1)).unwrap().unwrap().state,
+        1
+    );
+
+    let rows = store.join_pending_for_token(&room, &token).unwrap();
+    assert_eq!(rows.len(), 2, "both presentations of one token are kept");
+    assert_eq!(rows[0].requester, key(30));
+    assert_eq!(rows[1].state, 0);
+
+    // The table is per room: the same request id in another room is separate.
+    assert!(store.join_pending(&key(22), &key(1)).unwrap().is_none());
+    assert_eq!(store.load_join_pending().unwrap().len(), 2);
 }
 
 #[test]

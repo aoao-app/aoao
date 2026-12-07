@@ -206,16 +206,20 @@ impl Client {
         &self,
         kind: u64,
         payload: Vec<u8>,
+        scope: [u8; 32],
         client_time: u64,
     ) -> Result<Event, Error> {
+        let cert = self.device_cert(client_time)?;
         let mut e = Event {
-            version: 0,
+            version: event::EVENT_VERSION,
             writer: [0; 32],
             seq: self.store.head(&self.writer()),
             parents: vec![],
             kind,
             payload,
             client_time,
+            scope,
+            device_cert: cert.to_bytes().map_err(Error::Cert)?,
             sig: [0; 64],
         };
         e.sign(&self.device).map_err(Error::Event)?;
@@ -232,7 +236,12 @@ impl Client {
         now: u64,
         client_time: u64,
     ) -> Result<SendReport, Error> {
-        let event = self.make_event(kind, payload, client_time)?;
+        let event = self.make_event(
+            kind,
+            payload,
+            ao_core::session::session_id(&self.identity.verifying_key().to_bytes(), &to),
+            client_time,
+        )?;
         let raw = event.to_bytes().map_err(Error::Event)?;
         // Keep our own copy: the sender's log is the last-resort copy (§11.3).
         let decoded = event::decode_and_verify(&raw).map_err(Error::Event)?;
@@ -451,7 +460,7 @@ impl Client {
         now: u64,
         client_time: u64,
     ) -> Result<RoomReport, Error> {
-        let event = self.make_event(kind, payload, client_time)?;
+        let event = self.make_event(kind, payload, room_id, client_time)?;
         let raw = event.to_bytes().map_err(Error::Event)?;
         let decoded = event::decode_and_verify(&raw).map_err(Error::Event)?;
         let _ = self.store.accept(&decoded);

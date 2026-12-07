@@ -26,6 +26,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
         2,
         include_str!("../migrations/sqlite/0002_event_retired.sql"),
     ),
+    (
+        3,
+        include_str!("../migrations/sqlite/0003_join_pending.sql"),
+    ),
 ];
 
 pub struct SqliteStorage {
@@ -119,6 +123,29 @@ fn key32(blob: &[u8], what: &'static str) -> Result<Key32> {
 
 fn seq(v: i64) -> Result<u64> {
     u64::try_from(v).map_err(|_| Error::Corrupt(format!("negative seq {v}")))
+}
+
+/// Map one `join_pending` row; a malformed blob surfaces as a conversion error
+/// rather than a silent zero, like every other 32-byte column here.
+fn join_pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::JoinPending> {
+    let room_id: Vec<u8> = r.get(0)?;
+    let request_id: Vec<u8> = r.get(1)?;
+    let token_hash: Vec<u8> = r.get(2)?;
+    let requester: Vec<u8> = r.get(3)?;
+    let state: i64 = r.get(6)?;
+    let created_at: i64 = r.get(5)?;
+    let convert = |e: Error, column: usize| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Blob, Box::new(e))
+    };
+    Ok(crate::JoinPending {
+        room_id: key32(&room_id, "join room_id").map_err(|e| convert(e, 0))?,
+        request_id: key32(&request_id, "join request_id").map_err(|e| convert(e, 1))?,
+        token_hash: key32(&token_hash, "join token_hash").map_err(|e| convert(e, 2))?,
+        requester: key32(&requester, "join requester").map_err(|e| convert(e, 3))?,
+        profile_raw: r.get(4)?,
+        created_at: seq(created_at).map_err(|e| convert(e, 5))?,
+        state: seq(state).map_err(|e| convert(e, 6))?,
+    })
 }
 
 fn count(v: i64) -> u64 {
@@ -496,6 +523,91 @@ impl Storage for SqliteStorage {
             params![room_id.as_slice()],
         )?;
         Ok(n as u64)
+    }
+
+    fn put_join_pending(&self, row: &crate::JoinPending) -> Result<()> {
+        // Insert-only: a repeated presentation must not move a row that has
+        // already been approved or rejected back to pending.
+        self.write().execute(
+            "INSERT OR IGNORE INTO join_pending \
+             (room_id, request_id, token_hash, requester, profile_raw, created_at, state) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.room_id.as_slice(),
+                row.request_id.as_slice(),
+                row.token_hash.as_slice(),
+                row.requester.as_slice(),
+                row.profile_raw,
+                row.created_at as i64,
+                row.state as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn join_pending(
+        &self,
+        room_id: &Key32,
+        request_id: &Key32,
+    ) -> Result<Option<crate::JoinPending>> {
+        let conn = self.read();
+        let row = conn
+            .query_row(
+                "SELECT room_id, request_id, token_hash, requester, profile_raw, created_at, state \
+                 FROM join_pending WHERE room_id = ?1 AND request_id = ?2",
+                params![room_id.as_slice(), request_id.as_slice()],
+                join_pending_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn join_pending_for_token(
+        &self,
+        room_id: &Key32,
+        token_hash: &Key32,
+    ) -> Result<Vec<crate::JoinPending>> {
+        let conn = self.read();
+        let mut stmt = conn.prepare(
+            "SELECT room_id, request_id, token_hash, requester, profile_raw, created_at, state \
+             FROM join_pending WHERE room_id = ?1 AND token_hash = ?2 ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(
+            params![room_id.as_slice(), token_hash.as_slice()],
+            join_pending_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn set_join_pending_state(
+        &self,
+        room_id: &Key32,
+        request_id: &Key32,
+        state: u64,
+    ) -> Result<()> {
+        self.write().execute(
+            "UPDATE join_pending SET state = ?3 WHERE room_id = ?1 AND request_id = ?2",
+            params![room_id.as_slice(), request_id.as_slice(), state as i64],
+        )?;
+        Ok(())
+    }
+
+    fn load_join_pending(&self) -> Result<Vec<crate::JoinPending>> {
+        let conn = self.read();
+        let mut stmt = conn.prepare(
+            "SELECT room_id, request_id, token_hash, requester, profile_raw, created_at, state \
+             FROM join_pending ORDER BY room_id, created_at",
+        )?;
+        let rows = stmt.query_map([], join_pending_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     fn put_attachment(

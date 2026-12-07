@@ -6,6 +6,7 @@
 //! this port (Ingress controller, nginx, Caddy, …);
 //! the access point never holds a public certificate.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -117,6 +118,9 @@ pub struct HttpWire {
     ticket: Mutex<Option<Ticket>>,
     /// AP clock minus local clock, seconds; learned from `CHALLENGE.ap_time`.
     skew: Mutex<i64>,
+    /// Expected AP identity per HTTP endpoint (URL bytes), fed from endpoint
+    /// hints. Without it HTTP identity is TOFU (decision 77 / §16 G12).
+    pins: Mutex<HashMap<Vec<u8>, [u8; 32]>>,
 }
 
 impl HttpWire {
@@ -137,7 +141,36 @@ impl HttpWire {
             device: device.clone(),
             ticket: Mutex::new(None),
             skew: Mutex::new(0),
+            pins: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Record which AP a HTTP endpoint is expected to answer as. Endpoint hints
+    /// carry `ap_id`; the client pins it before the first request so a proxy or
+    /// impostor answering on that URL is rejected at CHALLENGE.
+    pub fn pin_ap(&self, endpoint: &[u8], ap_id: [u8; 32]) {
+        self.pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(endpoint.to_vec(), ap_id);
+    }
+
+    fn check_pinned(&self, endpoint: &[u8], challenge: &Challenge) -> io::Result<()> {
+        let expected = self
+            .pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(endpoint)
+            .copied();
+        if let Some(ap_id) = expected {
+            if !challenge.verify(&ap_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "challenge is not signed by the expected access point",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn post(&self, endpoint: &[u8], frames: Vec<Vec<u8>>) -> io::Result<Vec<Vec<u8>>> {
@@ -201,6 +234,7 @@ impl HttpWire {
         }
         let challenge = Challenge::from_frame(&frame)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "challenge"))?;
+        self.check_pinned(endpoint, &challenge)?;
         *self.skew.lock().unwrap_or_else(|e| e.into_inner()) =
             challenge.ap_time as i64 - Self::local_now();
         Ok(challenge)
@@ -413,6 +447,14 @@ impl RoutingWire {
             .map(|s| s.starts_with("http://") || s.starts_with("https://"))
             .unwrap_or(false)
     }
+
+    /// Pin the AP identity a HTTP endpoint must answer as (§16 G12). QUIC needs
+    /// no pin: the endpoint id already is the AP identity.
+    pub fn pin_ap(&self, endpoint: &[u8], ap_id: [u8; 32]) {
+        if Self::is_http(endpoint) {
+            self.http.pin_ap(endpoint, ap_id);
+        }
+    }
 }
 
 impl Wire for RoutingWire {
@@ -503,5 +545,48 @@ impl Wire for RoutingWire {
         } else {
             self.iroh.credential(endpoint, cert, cred)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn signed(ap: &SigningKey, ap_id: [u8; 32]) -> Challenge {
+        let mut c = Challenge {
+            nonce: [1; 32],
+            expires_at: 100,
+            ap_time: 50,
+            ap_id,
+            sig: [0; 64],
+        };
+        c.sign(ap).expect("sign");
+        c
+    }
+
+    #[test]
+    fn pinned_challenge_must_be_signed_by_that_access_point() {
+        let wire = HttpWire::new(&key(7)).expect("wire");
+        let ap = key(9);
+        let ap_id = ap.verifying_key().to_bytes();
+        let url = b"http://127.0.0.1:1/";
+
+        // Unpinned endpoint: identity is still TOFU, nothing to compare.
+        assert!(wire.check_pinned(url, &signed(&ap, ap_id)).is_ok());
+
+        wire.pin_ap(url, ap_id);
+        assert!(wire.check_pinned(url, &signed(&ap, ap_id)).is_ok());
+
+        // A correctly signed challenge from a different AP is the wrong
+        // endpoint: the pin binds URL -> identity, not just "some valid AP".
+        // (Forging a signature under the pinned ap_id is not constructive.)
+        let other = key(10);
+        let other_id = other.verifying_key().to_bytes();
+        assert!(wire.check_pinned(url, &signed(&other, other_id)).is_err());
     }
 }

@@ -17,6 +17,7 @@ pub mod invite;
 pub mod log;
 pub mod media;
 pub mod merkle;
+pub mod order;
 pub mod peer;
 pub mod policy;
 pub mod profile;

@@ -22,9 +22,9 @@ fn hex_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-const UNSIGNED: &str = "a70000015820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c02070381a20058200909090909090909090909090909090909090909090909090909090909090909010304000541a0061a6955b900";
-const EVENT_ID: &str = "dae8d63f9842f97a47ecf29e2cce3f4dad7fd80bd5e50e71beb5349ea03b654a";
-const SIG: &str = "e3c4a68da7703883dcfc229ec39ede8f3670afb2c83f57c2f6b9548c7e9ed1ad489f1a0bc6ea6d563932235d9fe6452355ea65beb39c29568c6773d870719509";
+const UNSIGNED: &str = "a90001015820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c02070381a20058200909090909090909090909090909090909090909090909090909090909090909010304000541a0061a6955b9000858200303030303030303030303030303030303030303030303030303030303030303095898a6005820fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618015820ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c02000300041bffffffffffffffff055840a4953f67bae5ca5d110789e3a0b740bdab10142a32cf233710e94658d70d02e0ce8009ad8e380914df85884cc4f154895ce87b5b6d5170229336bd9adba76a00";
+const EVENT_ID: &str = "5336b88a42be813874e0f4c15696b82941f451b1712a36dce161dc2e1ccffaf6";
+const SIG: &str = "704a596c88ced884046410c94ba9aef772ecd7f90eef9a7190fcc15fb4094c84e674c35e28ce7501a62f8eab3b23c2b7ca590b36bc90080ee9162d81f7fa8a09";
 const MERKLE_ROOT: &str = "ca6b7b3e674ac86c1027b59c87c064fc3bc27b313294c75f83bd05fdd13f0dcf";
 const INCLUSION_3: &str = "fca89f57c9f8c8eb4047a7ff9d333acf9e0f3384b20b255bceab0f216dcca267,60a53eed0de87a90c8e59427c59c46253c33a76a09502a51801300927b7e6bdc,f58aaab46122102d66b00c5eb50b13dd763b5f800139b424fda8b1cacae1408a";
 const CONSISTENCY_5_8: &str = "ea9fc1a1b6e191b460d0d6306e3e870c173f39330f13cda1b70cfc72bdc398ba,8f1593cb92f429d9340b9bbc1f0bb122adf8026c42a4a42142e2168931727236,398ebdeb46e179eeffacef4635fd30410954e169b88e22741fa96cffb1022a85,bdd1c5ff55b19cb6b0e7c761bf9a6ccaa27fbbfc07b74f1fabb6e911a0bd2ab3";
@@ -40,8 +40,17 @@ fn tree() -> merkle::Tree {
 #[test]
 fn event_bytes_match_published_vector() {
     let sk = SigningKey::from_bytes(&[7u8; 32]);
+    let mut cert = ao_core::identity::DeviceCert {
+        identity_pub: [0; 32],
+        device_pub: sk.verifying_key().to_bytes(),
+        scope: 0,
+        not_before: 0,
+        not_after: u64::MAX,
+        sig: [0; 64],
+    };
+    cert.sign(&SigningKey::from_bytes(&[9u8; 32])).unwrap();
     let mut ev = event::Event {
-        version: 0,
+        version: 1,
         writer: [0; 32],
         seq: 7,
         parents: vec![event::EventRef {
@@ -51,6 +60,8 @@ fn event_bytes_match_published_vector() {
         kind: 0,
         payload: vec![0xa0],
         client_time: 1_767_225_600,
+        scope: [3; 32],
+        device_cert: cert.to_bytes().unwrap(),
         sig: [0; 64],
     };
     ev.sign(&sk).unwrap();

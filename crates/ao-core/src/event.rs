@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cbor::{self, Value};
 
-pub const EVENT_VERSION: u64 = 0;
+pub const EVENT_VERSION: u64 = 1;
 
 /// A reference to another writer's event: (writer, seq).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +52,12 @@ pub struct Event {
     pub payload: Vec<u8>,
     /// Display only; MUST NOT be used for ordering (§5.5).
     pub client_time: u64,
+    /// room_id or session_id this event belongs to; all-zero for AP-global
+    /// events (ap_announcement / ap_peer / ap_unpeer). Signed (§5.1 v1).
+    pub scope: [u8; 32],
+    /// Canonical DeviceCert bytes proving writer belongs to an identity.
+    /// Signed (§5.1 v1); gives offline author verification.
+    pub device_cert: Vec<u8>,
     pub sig: [u8; 64],
 }
 
@@ -90,6 +96,8 @@ pub struct Decoded {
     pub unsigned: Vec<u8>,
     /// SHA-256(unsigned).
     pub id: [u8; 32],
+    /// Identity that owns `writer`, filled by `decode_and_verify`.
+    pub author: [u8; 32],
 }
 
 impl Event {
@@ -106,6 +114,8 @@ impl Event {
             (4, Value::Uint(self.kind)),
             (5, Value::Bytes(self.payload.clone())),
             (6, Value::Uint(self.client_time)),
+            (8, Value::Bytes(self.scope.to_vec())),
+            (9, Value::Bytes(self.device_cert.clone())),
         ])
     }
 
@@ -122,6 +132,8 @@ impl Event {
             (5, Value::Bytes(self.payload.clone())),
             (6, Value::Uint(self.client_time)),
             (7, Value::Bytes(self.sig.to_vec())),
+            (8, Value::Bytes(self.scope.to_vec())),
+            (9, Value::Bytes(self.device_cert.clone())),
         ])
     }
 
@@ -140,11 +152,27 @@ impl Event {
     }
 
     /// Sign in place: sets `writer` and `sig`, leaving the rest untouched.
+    /// `device_cert` MUST already be set to the certificate for this device.
     pub fn sign(&mut self, signer: &SigningKey) -> Result<(), Error> {
         self.writer = signer.verifying_key().to_bytes();
         let unsigned = self.unsigned_bytes()?;
         self.sig = signer.sign(&unsigned).to_bytes();
         Ok(())
+    }
+
+    /// Verify the embedded certificate binds `writer` to an identity (§5.1 v1).
+    /// The certificate time window is NOT checked here: historical events must
+    /// stay verifiable after the device certificate expires. Time windows are a
+    /// handshake check only (§3.2).
+    pub fn author_identity(&self) -> Result<[u8; 32], Error> {
+        let cert = crate::identity::DeviceCert::from_bytes(&self.device_cert)
+            .map_err(|_| Error::BadField("device_cert"))?;
+        cert.verify_signature()
+            .map_err(|_| Error::BadField("device_cert signature"))?;
+        if cert.device_pub != self.writer {
+            return Err(Error::BadField("device_cert does not match writer"));
+        }
+        Ok(cert.identity_pub)
     }
 }
 
@@ -200,6 +228,16 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
         .and_then(Value::as_uint)
         .ok_or(Error::BadField("client_time"))?;
     let sig = fixed64(v.get(7).ok_or(Error::BadField("sig"))?)?;
+    let scope = fixed32(v.get(8).ok_or(Error::BadField("scope"))?)?;
+    let device_cert = v
+        .get(9)
+        .and_then(Value::as_bytes)
+        .ok_or(Error::BadField("device_cert"))?
+        .to_vec();
+    // Structural check only; the certificate signature is verified against the
+    // event signature domain by `verify_binding`.
+    crate::identity::DeviceCert::from_bytes(&device_cert)
+        .map_err(|_| Error::BadField("device_cert"))?;
 
     let event = Event {
         version,
@@ -209,6 +247,8 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
         kind,
         payload,
         client_time,
+        scope,
+        device_cert,
         sig,
     };
 
@@ -227,17 +267,19 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
         event,
         unsigned,
         id,
+        author: [0u8; 32],
     })
 }
 
-/// Decode and verify the writer's signature.
+/// Decode, verify the writer's signature, and verify that the embedded device
+/// certificate binds the writer to an identity.
 pub fn decode_and_verify(bytes: &[u8]) -> Result<Decoded, Error> {
-    let d = decode(bytes)?;
-    if d.verify_signature() {
-        Ok(d)
-    } else {
-        Err(Error::BadSignature)
+    let mut d = decode(bytes)?;
+    if !d.verify_signature() {
+        return Err(Error::BadSignature);
     }
+    d.author = d.event.author_identity()?;
+    Ok(d)
 }
 
 fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
@@ -263,9 +305,24 @@ mod tests {
         SigningKey::from_bytes(&[seed; 32])
     }
 
+    fn cert_for(device_seed: u8, identity_seed: u8, now: u64) -> Vec<u8> {
+        use crate::identity::DeviceCert;
+        let device = key(device_seed);
+        let mut c = DeviceCert {
+            identity_pub: [0; 32],
+            device_pub: device.verifying_key().to_bytes(),
+            scope: 0,
+            not_before: now.saturating_sub(100),
+            not_after: now + 100,
+            sig: [0; 64],
+        };
+        c.sign(&key(identity_seed)).unwrap();
+        c.to_bytes().unwrap()
+    }
+
     fn sample() -> Event {
         Event {
-            version: 0,
+            version: 1,
             writer: [0; 32],
             seq: 7,
             parents: vec![EventRef {
@@ -275,6 +332,8 @@ mod tests {
             kind: 0,
             payload: vec![0xa0],
             client_time: 1_767_225_600,
+            scope: [3; 32],
+            device_cert: cert_for(7, 9, 1_767_225_600),
             sig: [0; 64],
         }
     }
@@ -369,5 +428,33 @@ mod tests {
         ev.sign(&key(7)).unwrap();
         let d = decode_and_verify(&ev.to_bytes().unwrap()).unwrap();
         assert_eq!(d.event.parents, ev.parents);
+    }
+
+    #[test]
+    fn author_is_derived_from_embedded_certificate() {
+        let mut ev = sample();
+        ev.sign(&key(7)).unwrap();
+        let d = decode_and_verify(&ev.to_bytes().unwrap()).unwrap();
+        assert_eq!(d.author, key(9).verifying_key().to_bytes());
+        assert_eq!(d.event.scope, [3; 32]);
+    }
+
+    #[test]
+    fn certificate_for_a_different_device_is_rejected() {
+        let mut ev = sample();
+        ev.device_cert = cert_for(8, 9, 1_767_225_600);
+        ev.sign(&key(7)).unwrap();
+        assert!(matches!(
+            decode_and_verify(&ev.to_bytes().unwrap()),
+            Err(Error::BadField("device_cert does not match writer"))
+        ));
+    }
+
+    #[test]
+    fn expired_certificate_still_verifies_historical_event() {
+        let mut ev = sample();
+        ev.device_cert = cert_for(7, 9, 1_000);
+        ev.sign(&key(7)).unwrap();
+        assert!(decode_and_verify(&ev.to_bytes().unwrap()).is_ok());
     }
 }

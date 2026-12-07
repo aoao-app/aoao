@@ -84,6 +84,26 @@ pub struct PeerRecord {
 /// A stored treaty revision: `(room_id, archive mode, raw treaty bytes)`.
 pub type TreatyRow = (Key32, Option<u64>, Vec<u8>);
 
+/// One token presentation this access point has registered (§10.2/§10.4).
+///
+/// This is a cache, not an authority: the room log's `join_approve` event is
+/// what admits somebody. Persisting it makes a repeated JOIN frame and a
+/// restart after a crash answer the same, and it is what lets the owner's
+/// approval reach the access point that holds the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinPending {
+    pub room_id: Key32,
+    /// `SHA-256(room_id || requester || token_hash)` (§10.4).
+    pub request_id: Key32,
+    pub token_hash: Key32,
+    pub requester: Key32,
+    /// Self-signed profile bytes carried in the request (§3.5).
+    pub profile_raw: Vec<u8>,
+    pub created_at: u64,
+    /// 0 = pending, 1 = approved, 2 = rejected.
+    pub state: u64,
+}
+
 /// One room the retention job may have to checkpoint and purge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchivedRoom {
@@ -229,6 +249,30 @@ pub trait Storage: Send + Sync {
 
     /// Drop every stored event of a room; its treaty and checkpoint stay.
     fn drop_room_events(&self, room_id: &Key32) -> Result<u64>;
+
+    // ---- join requests (§10.4) -------------------------------------------
+
+    /// Cache one token presentation. Insert-only: an existing row keeps its
+    /// state and original `created_at`, which is what makes a repeated JOIN
+    /// frame answer the same.
+    fn put_join_pending(&self, row: &JoinPending) -> Result<()>;
+
+    fn join_pending(&self, room_id: &Key32, request_id: &Key32) -> Result<Option<JoinPending>>;
+
+    /// Every presentation of `token_hash` in `room_id`; an approval decides
+    /// what happens to all of them at once (§10.2).
+    fn join_pending_for_token(
+        &self,
+        room_id: &Key32,
+        token_hash: &Key32,
+    ) -> Result<Vec<JoinPending>>;
+
+    fn set_join_pending_state(&self, room_id: &Key32, request_id: &Key32, state: u64)
+        -> Result<()>;
+
+    /// All cached presentations; used at startup to apply approvals that were
+    /// logged before the process restarted.
+    fn load_join_pending(&self) -> Result<Vec<JoinPending>>;
 
     // ---- credentials -----------------------------------------------------
 

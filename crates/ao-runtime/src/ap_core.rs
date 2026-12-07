@@ -2,7 +2,7 @@
 //! push/pull frame handling, storage. Both the TCP harness and the iroh server
 //! call into this; no socket types here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
@@ -13,16 +13,18 @@ use ao_core::{
     home::{AttachmentError, AttachmentTable, RedirectBook},
     identity::DeviceCert,
     peer::{ApInvite, ApPeer, ApUnpeer},
+    profile::Profile,
     treaty::Treaty,
     ErrorCode,
 };
-use ao_storage::{AppendEvent, CleanupStats, Retention, Storage};
+use ao_storage::{AppendEvent, CleanupStats, JoinPending, Retention, Storage};
 
+use crate::join;
 use crate::room_store::RoomStore;
 use crate::wire::{
-    self, Challenge, Credential, CredentialReply, ErrorReply, Frame, Hello, PeerEnvelope,
-    PeerQuery, PeerReply, Proof, Pull, PullAck, PullAckReply, PullReply, Push, PushAck, RoomHead,
-    RoomHeadReply, RoomPull, RoomPush, Ticket,
+    self, Challenge, Credential, CredentialReply, ErrorReply, Frame, Hello, Join, JoinReply,
+    PeerEnvelope, PeerQuery, PeerReply, Proof, Pull, PullAck, PullAckReply, PullReply, Push,
+    PushAck, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -60,6 +62,9 @@ pub struct ApCore {
     retention: Retention,
     /// Outstanding HTTP challenges (§2.2): nonce → expiry, AP clock.
     http_nonces: HashMap<[u8; 32], u64>,
+    /// Rooms holding at least one pending join presentation, so a push does not
+    /// have to scan the pending table on every event (§10.4).
+    pending_rooms: HashSet<[u8; 32]>,
 }
 
 impl ApCore {
@@ -79,6 +84,7 @@ impl ApCore {
             storage: None,
             retention: Retention::default(),
             http_nonces: HashMap::new(),
+            pending_rooms: HashSet::new(),
         };
         if let Some(dir) = &data_dir {
             let store = ao_storage::SqliteStorage::open(&dir.join("ap.db"))
@@ -90,6 +96,10 @@ impl ApCore {
             let store = ao_storage::SqliteStorage::open_memory().map_err(std::io::Error::other)?;
             core.storage = Some(Arc::new(store));
         }
+        // Approvals logged before this process started still admit their
+        // request; replaying the rooms above is what makes them visible.
+        core.refresh_pending_rooms();
+        core.settle_all_pending();
         Ok(core)
     }
 
@@ -142,6 +152,7 @@ impl ApCore {
                 for raw in &events {
                     room.replay_event(raw);
                 }
+                room.rebuild_tree();
             }
         }
         Ok(())
@@ -337,8 +348,16 @@ impl ApCore {
 
     /// Issue a one-shot HTTP challenge (§2.2). Nonces are kept until they
     /// expire; over the cap the access point refuses instead of dropping.
+    ///
+    /// The challenge carries the access point's signature (§16 G12 / decision
+    /// 77), so a client learns the real server identity instead of trusting
+    /// whatever sits in front of the HTTP entry.
     pub fn issue_challenge(&mut self) -> Result<Challenge, u8> {
-        let ap_id = self.ap_id().ok_or(ErrorCode::NotAttached.as_u8())?;
+        let identity = self
+            .ap_identity
+            .as_ref()
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        let ap_id = identity.verifying_key().to_bytes();
         let now = self.now();
         self.http_nonces.retain(|_, exp| *exp >= now);
         if self.http_nonces.len() >= HTTP_NONCE_LIMIT {
@@ -346,7 +365,11 @@ impl ApCore {
         }
         let nonce: [u8; 32] = random_bytes()?;
         self.http_nonces.insert(nonce, now + wire::CHALLENGE_TTL);
-        Ok(Challenge::new(nonce, now, ap_id))
+        let mut challenge = Challenge::new(nonce, now, ap_id);
+        challenge
+            .sign(identity)
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+        Ok(challenge)
     }
 
     /// Verify a PROOF frame (§2.2). A nonce proof yields a ticket; a ticket
@@ -481,6 +504,12 @@ impl ApCore {
             }
         }
 
+        // An approval or rejection in this batch decides cached presentations:
+        // the log is the authority, the pending table only follows it (§10.4).
+        if self.pending_rooms.contains(&push.room_id) {
+            self.settle_join_pending(&push.room_id);
+        }
+
         // A kind=14 archive event changes the room's mode; keep the stored
         // treaty row in step so retention and restarts see it.
         let archived = self
@@ -534,6 +563,222 @@ impl ApCore {
             .to_frame()
             .and_then(|f| f.encode())
             .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Access-point room catch-up (§16 G8, decision 73).
+    ///
+    /// Peering (§10.5) only grants relay and reachability, so it is not enough
+    /// here: the caller must be one of the access points the treaty delegates
+    /// for this room. A member asking for somebody else's log gets 0x07 (they
+    /// have ROOM_PULL), a stranger gets 0x16. Unknown rooms are 0x17.
+    ///
+    /// Only this room's log is returned; the cursor rule is the same
+    /// `(writer, next_seq)` the member pull uses, so a learner can replay it
+    /// without a second cursor vocabulary.
+    pub fn room_sync(&mut self, auth: &HelloAuth, sync: &RoomSync) -> Result<Vec<u8>, u8> {
+        let room = self
+            .rooms
+            .get(&sync.room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        if !room.ap_delegated(&auth.identity) {
+            return Err(if room.is_member(&auth.identity) {
+                ErrorCode::NotMember.as_u8()
+            } else {
+                ErrorCode::NoPeer.as_u8()
+            });
+        }
+        RoomSyncReply {
+            room_id: sync.room_id,
+            events: room.sync_since(&sync.cursors),
+        }
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Register a token presentation (§10.4).
+    ///
+    /// The token is only as real as the `invite_grant` an owner or admin logged
+    /// (§10.3); the room's `join_approve` is what admits somebody, so this can
+    /// only answer `pending` until that event arrives. `request_id` is derived
+    /// deterministically, so the owner can approve one request id even when the
+    /// applicant presented the same token at several access points (§10.2).
+    ///
+    /// A repeated presentation of the same request id returns the state already
+    /// stored: the frame is idempotent, restart or not.
+    pub fn join(&mut self, auth: &HelloAuth, request: &Join) -> Result<Vec<u8>, u8> {
+        let now = self.now();
+        if request.requester != auth.identity {
+            return Err(ErrorCode::BadSignature.as_u8());
+        }
+        // §3.5: the profile is self-signed and is the owner's only view of the
+        // applicant, so it has to belong to the key on this connection.
+        let profile =
+            Profile::from_bytes(&request.profile).map_err(|_| ErrorCode::BadEncoding.as_u8())?;
+        if profile.member != request.requester || profile.verify().is_err() {
+            return Err(ErrorCode::BadSignature.as_u8());
+        }
+        let request_id =
+            wire::join_request_id(&request.room_id, &request.requester, &request.token_hash);
+        let store = self.storage.clone().ok_or(ErrorCode::NotAttached.as_u8())?;
+        let room = self
+            .rooms
+            .get(&request.room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+
+        // Already in the room: the join already took effect, so say so instead
+        // of queueing a request nobody has to approve.
+        if room.is_member(&request.requester) {
+            return join_reply(wire::JOIN_APPROVED, request_id);
+        }
+        let grant = room
+            .invite_grant(&request.token_hash)
+            .ok_or(ErrorCode::TokenInvalid.as_u8())?;
+        if !grant.valid_at(now) || room.invite_revoked(&request.token_hash) {
+            return Err(ErrorCode::TokenInvalid.as_u8());
+        }
+        if room.join_rejected(&request_id) {
+            return Err(ErrorCode::TokenInvalid.as_u8());
+        }
+        let rows = store
+            .join_pending_for_token(&request.room_id, &request.token_hash)
+            .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+        let existing = rows
+            .iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| r.state);
+        let approved_here = room.join_approved(&request_id) || existing == Some(join::APPROVED);
+        // §6.1 `join_policy.max_pending` bounds the queue: a token leak can
+        // fill it, but it cannot grow without limit. `0` means no cap.
+        if existing.is_none() && !approved_here {
+            let max_pending = room.treaty().join_policy.max_pending;
+            let pending = rows.iter().filter(|r| r.state == join::PENDING).count() as u64;
+            if max_pending != 0 && pending >= max_pending {
+                return Err(ErrorCode::QuotaExceeded.as_u8());
+            }
+        }
+        if !approved_here && grant.max_uses != 0 {
+            // `max_uses` counts finished joins. A single-use token is spent as
+            // soon as one request is approved, so a leaked link cannot admit a
+            // second person (§10.2). `0` marks a reusable room link, where each
+            // requester still needs their own approval.
+            let used = rows.iter().filter(|r| r.state == join::APPROVED).count() as u64;
+            if used >= grant.max_uses {
+                return Err(ErrorCode::TokenInvalid.as_u8());
+            }
+        }
+        let state = if approved_here {
+            join::APPROVED
+        } else if existing == Some(join::REJECTED) {
+            join::REJECTED
+        } else {
+            join::PENDING
+        };
+        store
+            .put_join_pending(&JoinPending {
+                room_id: request.room_id,
+                request_id,
+                token_hash: request.token_hash,
+                requester: request.requester,
+                profile_raw: request.profile.clone(),
+                created_at: now,
+                state,
+            })
+            .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+        // Insert-only storage keeps an older row; move it when the log already
+        // decided (approval reached this access point before the presentation).
+        if state != join::PENDING && existing != Some(state) {
+            store
+                .set_join_pending_state(&request.room_id, &request_id, state)
+                .map_err(|_| ErrorCode::NotAttached.as_u8())?;
+        }
+        self.pending_rooms.insert(request.room_id);
+        if state != join::PENDING {
+            // A decision already in the log may also settle other requesters of
+            // this token; let the same pass that runs on room push do it.
+            self.settle_join_pending(&request.room_id);
+        }
+        join_reply(state, request_id)
+    }
+
+    /// Rebuild the "this room has pending presentations" hint from storage.
+    fn refresh_pending_rooms(&mut self) {
+        self.pending_rooms.clear();
+        let Some(store) = &self.storage else {
+            return;
+        };
+        let Ok(rows) = store.load_join_pending() else {
+            return;
+        };
+        for row in rows.into_iter().filter(|r| r.state == join::PENDING) {
+            self.pending_rooms.insert(row.room_id);
+        }
+    }
+
+    /// Settle every room that still holds a pending presentation; used at
+    /// startup, when approvals arrived while this process was down.
+    fn settle_all_pending(&mut self) {
+        let rooms: Vec<[u8; 32]> = self.pending_rooms.iter().copied().collect();
+        for room_id in rooms {
+            self.settle_join_pending(&room_id);
+        }
+    }
+
+    /// Apply the room log's decisions to the cached presentations (§10.2/§10.4).
+    ///
+    /// The log is the authority: an approval admits exactly its request id. When
+    /// that approval spends the grant (`max_uses` reached), every other pending
+    /// presentation of the token is marked rejected, so a single-use link that
+    /// leaked cannot admit a second person. A reusable room link (`max_uses = 0`
+    /// or not yet spent) keeps the other requests pending for their own
+    /// approval.
+    fn settle_join_pending(&mut self, room_id: &[u8; 32]) {
+        let Some(store) = self.storage.clone() else {
+            return;
+        };
+        let Some(room) = self.rooms.get(room_id) else {
+            return;
+        };
+        let Ok(rows) = store.load_join_pending() else {
+            return;
+        };
+        let rows: Vec<JoinPending> = rows.into_iter().filter(|r| &r.room_id == room_id).collect();
+        let mut approved: HashMap<[u8; 32], u64> = HashMap::new();
+        for row in &rows {
+            if row.state == join::APPROVED || room.join_approved(&row.request_id) {
+                *approved.entry(row.token_hash).or_default() += 1;
+            }
+        }
+        let spent = |token: &[u8; 32]| {
+            room.invite_grant(token)
+                .map(|g| g.max_uses)
+                .is_some_and(|max| max != 0 && approved.get(token).copied().unwrap_or(0) >= max)
+        };
+        let mut updates: Vec<([u8; 32], u64)> = Vec::new();
+        for row in &rows {
+            if row.state != join::PENDING {
+                continue;
+            }
+            let state = if room.join_approved(&row.request_id) {
+                join::APPROVED
+            } else if room.join_rejected(&row.request_id) || spent(&row.token_hash) {
+                join::REJECTED
+            } else {
+                continue;
+            };
+            updates.push((row.request_id, state));
+        }
+        let still_pending = rows.iter().any(|r| {
+            r.state == join::PENDING && !updates.iter().any(|(id, _)| id == &r.request_id)
+        });
+        for (request_id, state) in updates {
+            let _ = store.set_join_pending_state(room_id, &request_id, state);
+        }
+        if still_pending {
+            self.pending_rooms.insert(*room_id);
+        } else {
+            self.pending_rooms.remove(room_id);
+        }
     }
 
     /// Credential submission (§10.6): an attachment ("this is my home AP") or
@@ -750,7 +995,12 @@ impl ApCore {
     }
 
     /// Handle a PULL frame body and return the encoded reply frame.
-    pub fn pull(&self, pull: &Pull) -> Result<Vec<u8>, u8> {
+    /// Only the identity the deliveries are addressed to may read them: a
+    /// copied device certificate must not open someone else's inbox.
+    pub fn pull(&self, auth: &HelloAuth, pull: &Pull) -> Result<Vec<u8>, u8> {
+        if pull.recipient != auth.identity {
+            return Err(ErrorCode::NotAttached.as_u8());
+        }
         let store = self
             .storage
             .as_ref()
@@ -859,6 +1109,13 @@ fn peer_envelope(kind: u64, payload: Vec<u8>) -> Result<Vec<u8>, ao_core::cbor::
     PeerEnvelope { payload }.to_frame(kind)?.encode()
 }
 
+fn join_reply(state: u64, request_id: [u8; 32]) -> Result<Vec<u8>, u8> {
+    JoinReply { state, request_id }
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+}
+
 /// Result of one request after the handshake.
 pub enum RequestReply {
     /// Encoded reply frame bytes.
@@ -877,7 +1134,9 @@ pub struct HelloAuth {
 
 /// Verify a hello frame against the access point clock (§3.2) and return the
 /// device key (the writer for everything on this connection) and its identity.
-pub fn verify_hello(now: u64, bytes: &[u8]) -> Result<HelloAuth, u8> {
+/// `endpoint` is the transport peer id on QUIC; the TCP harness and the HTTP
+/// entry pass `None` (HTTP binds through PROOF instead, §2.2.1).
+pub fn verify_hello(now: u64, bytes: &[u8], endpoint: Option<[u8; 32]>) -> Result<HelloAuth, u8> {
     let frame = Frame::decode(bytes).map_err(|_| ao_core::ErrorCode::BadEncoding.as_u8())?;
     if frame.kind != wire::HELLO {
         return Err(ao_core::ErrorCode::BadEncoding.as_u8());
@@ -885,7 +1144,8 @@ pub fn verify_hello(now: u64, bytes: &[u8]) -> Result<HelloAuth, u8> {
     let hello = Hello::from_frame(&frame).map_err(|_| ao_core::ErrorCode::BadEncoding.as_u8())?;
     let cert = DeviceCert::from_bytes(&hello.device_cert)
         .map_err(|_| ao_core::ErrorCode::BadCert.as_u8())?;
-    cert.verify(&cert.device_pub, now)
+    let bound = endpoint.unwrap_or(cert.device_pub);
+    cert.verify(&bound, now)
         .map_err(|_| ao_core::ErrorCode::BadCert.as_u8())?;
     Ok(HelloAuth {
         writer: cert.device_pub,
@@ -937,7 +1197,7 @@ impl ApCore {
                 Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
             },
             wire::PULL => match Pull::from_frame(&frame) {
-                Ok(p) => match self.pull(&p) {
+                Ok(p) => match self.pull(auth, &p) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },
@@ -966,6 +1226,20 @@ impl ApCore {
             },
             wire::ROOM_HEAD => match RoomHead::from_frame(&frame) {
                 Ok(h) => match self.room_head(auth, &h) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::JOIN => match Join::from_frame(&frame) {
+                Ok(j) => match self.join(auth, &j) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::ROOM_SYNC => match RoomSync::from_frame(&frame) {
+                Ok(s) => match self.room_sync(auth, &s) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

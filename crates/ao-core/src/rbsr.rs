@@ -1,17 +1,30 @@
-//! Range-based set reconciliation (protocol-00 §8.2).
+//! Range-based set reconciliation (protocol-00 §8.2, §16 G11, decision 71).
 //!
 //! Record key is `(writer, seq)` sorted by writer bytes then seq. A range
-//! fingerprint is the XOR of per-record SHA-256 digests: order-independent,
-//! deterministic, and cheap to merge as a range splits.
+//! fingerprint follows Negentropy v1: each record digest is
+//! `SHA-256(writer || seq_be)` read as a 32-byte little-endian integer, the
+//! digests are added modulo 2^256, the element count is appended as a
+//! base-128 varint (most significant digit first), and the first 16 bytes of
+//! `SHA-256(sum || count)` are the fingerprint. Addition is order-independent
+//! and the count prevents cardinality-only collisions; the truncated hash is
+//! what stops a malicious peer from constructing a collision in the additive
+//! group itself.
 //!
-//! What is here is the index and the narrowing algorithm, with an explicit
-//! round counter so tests can assert the O(log n) behaviour. The wire format
-//! (request/response frames over ao/room/0) belongs to ao-transport.
+//! What is here is the index, the fingerprint and the narrowing algorithm,
+//! with an explicit round counter so tests can assert the O(log n) behaviour.
+//! The wire frames live in [`crate::wire`]; the interactive transport belongs
+//! to ao-transport.
 
 use sha2::{Digest, Sha256};
 
+use crate::cbor::{self, Value};
+
 pub type WriterId = [u8; 32];
 pub type EventId = [u8; 32];
+pub type Fingerprint = [u8; FINGERPRINT_LEN];
+
+/// Truncated Negentropy fingerprint length (decision 71).
+pub const FINGERPRINT_LEN: usize = 16;
 
 /// Default threshold: small ranges are compared by sending the records.
 pub const THRESHOLD: usize = 64;
@@ -54,20 +67,13 @@ impl Index {
         &self.entries
     }
 
-    /// XOR of per-record digests over `[lo, hi)`.
-    pub fn fingerprint(&self, lo: usize, hi: usize) -> [u8; 32] {
-        let mut acc = [0u8; 32];
-        for e in &self.entries[lo..hi] {
-            let h = record_digest(&e.key);
-            for i in 0..32 {
-                acc[i] ^= h[i];
-            }
-        }
-        acc
+    /// Negentropy fingerprint over `[lo, hi)`.
+    pub fn fingerprint(&self, lo: usize, hi: usize) -> Fingerprint {
+        range_fingerprint(&self.entries[lo..hi])
     }
 
-    pub fn full_fingerprint(&self) -> [u8; 32] {
-        self.fingerprint(0, self.entries.len())
+    pub fn full_fingerprint(&self) -> Fingerprint {
+        range_fingerprint(&self.entries)
     }
 
     pub fn get(&self, key: &Key) -> Option<EventId> {
@@ -98,6 +104,105 @@ pub fn record_digest(key: &Key) -> [u8; 32] {
     h.update(key.writer);
     h.update(key.seq.to_be_bytes());
     h.finalize().into()
+}
+
+/// Negentropy fingerprint of a sorted range (decision 71).
+///
+/// Digests are summed as 32-byte little-endian integers modulo 2^256. The
+/// count is appended as the Negentropy v1 varint, then SHA-256 is truncated to
+/// 16 bytes. The empty range therefore has the fixed value produced by a zero
+/// sum and the single varint byte `00`.
+pub fn range_fingerprint(entries: &[Entry]) -> Fingerprint {
+    let mut sum = [0u8; 32];
+    for entry in entries {
+        add_digest(&mut sum, &record_digest(&entry.key));
+    }
+    let mut input = Vec::with_capacity(32 + 10);
+    input.extend_from_slice(&sum);
+    append_varint(entries.len() as u64, &mut input);
+    let hash = Sha256::digest(&input);
+    let mut out = [0u8; FINGERPRINT_LEN];
+    out.copy_from_slice(&hash[..FINGERPRINT_LEN]);
+    out
+}
+
+/// `acc += digest` where both are 32-byte little-endian integers mod 2^256.
+fn add_digest(acc: &mut [u8; 32], digest: &[u8; 32]) {
+    let mut carry = 0u16;
+    for (byte, addend) in acc.iter_mut().zip(digest) {
+        let sum = u16::from(*byte) + u16::from(*addend) + carry;
+        *byte = sum as u8;
+        carry = sum >> 8;
+    }
+}
+
+/// Negentropy v1 varint: base-128, most significant digit first, continuation
+/// bit set on every byte except the last.
+fn append_varint(mut value: u64, out: &mut Vec<u8>) {
+    let mut digits = Vec::with_capacity(10);
+    loop {
+        digits.push((value & 0x7f) as u8);
+        value >>= 7;
+        if value == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    let last = digits.len() - 1;
+    for (index, digit) in digits.iter_mut().enumerate() {
+        if index != last {
+            *digit |= 0x80;
+        }
+    }
+    out.extend_from_slice(&digits);
+}
+
+/// Canonical payload for a `RECONCILE` range in `MODE_IDLIST`: the terminal
+/// entries of the range as `[{0: writer, 1: seq, 2: event_id}]`.
+pub fn encode_idlist(entries: &[Entry]) -> Result<Vec<u8>, cbor::Error> {
+    let list = entries
+        .iter()
+        .map(|entry| {
+            Value::int_map(vec![
+                (0, Value::Bytes(entry.key.writer.to_vec())),
+                (1, Value::Uint(entry.key.seq)),
+                (2, Value::Bytes(entry.id.to_vec())),
+            ])
+        })
+        .collect();
+    cbor::to_bytes(&Value::Array(list))
+}
+
+pub fn decode_idlist(bytes: &[u8]) -> Result<Vec<Entry>, cbor::Error> {
+    let value = cbor::decode(bytes)?;
+    let items = value
+        .as_array()
+        .ok_or(cbor::Error::UnsupportedType("rbsr idlist"))?;
+    items
+        .iter()
+        .map(|item| {
+            let writer = item
+                .get(0)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("idlist writer"))?
+                .try_into()
+                .map_err(|_| cbor::Error::UnsupportedType("idlist writer"))?;
+            let seq = item
+                .get(1)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("idlist seq"))?;
+            let id = item
+                .get(2)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("idlist event id"))?
+                .try_into()
+                .map_err(|_| cbor::Error::UnsupportedType("idlist event id"))?;
+            Ok(Entry {
+                key: Key { writer, seq },
+                id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +302,10 @@ pub fn merge(local: &mut Index, diff: &Diff) {
 mod tests {
     use super::*;
 
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     fn key(w: u8, s: u64) -> Key {
         Key {
             writer: [w; 32],
@@ -241,6 +350,45 @@ mod tests {
         assert_eq!(a.full_fingerprint(), b.full_fingerprint());
         let c = Index::new(vec![entry(1, 0), entry(1, 2)]);
         assert_ne!(a.full_fingerprint(), c.full_fingerprint());
+    }
+
+    #[test]
+    fn empty_fingerprint_matches_negentropy_vector() {
+        // Negentropy v1: SHA-256(32 zero bytes || varint 0)[0..16].
+        assert_eq!(
+            hex(&range_fingerprint(&[])),
+            "7f9c9e31ac8256ca2f258583df262dbc"
+        );
+    }
+
+    #[test]
+    fn fingerprint_counts_members_not_only_sums() {
+        let once = range_fingerprint(&[entry(1, 0)]);
+        let twice = range_fingerprint(&[entry(1, 0), entry(1, 0)]);
+        assert_ne!(once, twice, "the trailing count must change the digest");
+    }
+
+    #[test]
+    fn varint_is_msb_first_base128() {
+        let mut out = Vec::new();
+        append_varint(0, &mut out);
+        assert_eq!(out, vec![0x00]);
+        out.clear();
+        append_varint(127, &mut out);
+        assert_eq!(out, vec![0x7f]);
+        out.clear();
+        append_varint(128, &mut out);
+        assert_eq!(out, vec![0x81, 0x00]);
+        out.clear();
+        append_varint(16_384, &mut out);
+        assert_eq!(out, vec![0x81, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn idlist_payload_roundtrips() {
+        let entries = vec![entry(2, 1), entry(0, 5), entry(0, 1)];
+        let bytes = encode_idlist(&entries).unwrap();
+        assert_eq!(decode_idlist(&bytes).unwrap(), entries);
     }
 
     #[test]

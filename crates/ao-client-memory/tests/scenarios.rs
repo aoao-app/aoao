@@ -3,15 +3,20 @@
 
 use std::sync::Arc;
 
-use ao_client_core::host::{Clock, Storage};
-use ao_client_core::{Client, CoreEvent, Deps, SendState, SessionState};
+use ao_client_core::client::{KIND_DEVICE_ADD, KIND_ROOM_WELCOME};
+use ao_client_core::host::{Clock, Endpoint, Storage, Transport};
+use ao_client_core::{Client, ClientError, CoreEvent, Deps, SendState, SessionState};
 use ao_client_memory::{
     set_peer, CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport,
 };
+use ao_core::event::{Event, EVENT_VERSION};
 use ao_core::hint::EndpointHint;
+use ao_core::identity::DeviceCert;
+use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::treaty::{
     ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
 };
+use ao_core::wire::{Push, RoomPush};
 use ed25519_dalek::SigningKey;
 
 const NOW: u64 = 1_700_000_000;
@@ -678,4 +683,432 @@ fn identity_and_device_are_stable_across_reopen() {
     assert_eq!(second.member(), member);
     assert_eq!(second.device_id(), device);
     assert!(second.address().starts_with("ao1"));
+}
+
+// ---- §16 G4: welcome join cursors are the first pull's floor -----------
+
+#[test]
+fn welcome_join_cursors_stop_the_first_room_pull_at_the_join_point() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 50);
+    let (mut b, _) = new_client(&rig, 51);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // Owner-only room: the newcomer is not in the treaty yet, which is the
+    // "added later" shape this test needs.
+    let mut treaty = treaty_for(a.member(), a.member(), [0xb1; 32]);
+    treaty.members.retain(|m| m.identity == a.member());
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+
+    // Five room events exist before the join, seq 0..4 of the owner device.
+    for i in 0..5u64 {
+        assert_eq!(
+            a.room_send(
+                room_id,
+                0,
+                format!("pre-join {i}").into_bytes(),
+                NOW + 1 + i
+            )
+            .unwrap()
+            .state,
+            SendState::Delivered
+        );
+    }
+    assert_eq!(rig.transport.room_len(AP1, &room_id), 5);
+
+    // The welcome a newcomer receives carries the join cursors: every writer's
+    // next seq at the commit that added it.
+    let treaty_raw = astore.room(&room_id).unwrap().unwrap().treaty_raw;
+    let welcome = RoomWelcome {
+        room_id,
+        treaty: treaty_raw,
+        aps: vec![AP1.to_vec()],
+        welcome: Vec::new(),
+        join_cursors: vec![(a.device_id(), 5)],
+    };
+    a.send(
+        b.member(),
+        KIND_ROOM_WELCOME,
+        welcome.to_bytes().unwrap(),
+        NOW + 10,
+    )
+    .unwrap();
+    assert_eq!(b.pull(a.member(), NOW + 10).unwrap().applied, 1);
+    assert_eq!(
+        b.room_join_cursors(room_id).unwrap(),
+        vec![(a.device_id(), 5)]
+    );
+
+    // The first pull asks from 5, not from 0: the access point returns nothing
+    // and no pre-join event reaches the newcomer's log.
+    let pulled = b.room_pull(room_id, NOW + 11).unwrap();
+    assert_eq!(pulled.applied, 0);
+    assert!(b.room_events(room_id, 100).unwrap().is_empty());
+    let request = rig
+        .transport
+        .last_room_pull(AP1)
+        .expect("the client actually sent ROOM_PULL");
+    assert_eq!(request.room_id, room_id);
+    assert_eq!(request.cursors, vec![(a.device_id(), 5)]);
+}
+
+// ---- §16 G10: deterministic display order ------------------------------
+
+/// Device public key each test tag produces (`new_client` uses tag + 0x80 as
+/// the device seed), without opening a client.
+fn device_of(tag: u8) -> [u8; 32] {
+    SigningKey::from_bytes(&[tag.wrapping_add(0x80); 32])
+        .verifying_key()
+        .to_bytes()
+}
+
+/// Two tags whose device keys sort in the given order. The tests need the
+/// "child sorts before its parent under (writer, seq)" case; with random key
+/// ordering they must search rather than assume.
+fn tags_in_device_order(base: u8) -> (u8, u8) {
+    let low = (base..base + 40)
+        .find(|tag| (base + 41..base + 90).any(|other| device_of(*tag) < device_of(other)))
+        .expect("a lower device key exists");
+    let high = (base + 41..base + 90)
+        .find(|other| device_of(low) < device_of(*other))
+        .expect("a higher device key exists");
+    (low, high)
+}
+
+#[test]
+fn room_timeline_follows_the_causal_chain_not_writer_order() {
+    let rig = Rig::new();
+    let (low, high) = tags_in_device_order(60);
+    let (mut a, _) = new_client(&rig, low);
+    let (mut b, _) = new_client(&rig, high);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb2; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    // b asks at seq 0 of a writer that sorts higher; a's reply is seq 0 of the
+    // lower writer and names b's event as its parent. Dictionary order puts
+    // the reply first; causal order must not.
+    let question = b
+        .room_send(room_id, 0, b"question".to_vec(), NOW + 1)
+        .unwrap();
+    assert_eq!(a.room_pull(room_id, NOW + 2).unwrap().decrypted, 1);
+    let answer = a
+        .room_send(room_id, 0, b"answer".to_vec(), NOW + 3)
+        .unwrap();
+    assert!(a.device_id() < b.device_id(), "tags chosen for this order");
+
+    let seen_by_a: Vec<[u8; 32]> = a
+        .room_messages(room_id, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.event_id)
+        .collect();
+    assert_eq!(
+        seen_by_a,
+        vec![question.event_id, answer.event_id],
+        "the reply follows the message it answers"
+    );
+
+    // The other side computes the same order from the same events.
+    assert_eq!(b.room_pull(room_id, NOW + 4).unwrap().decrypted, 1);
+    let seen_by_b: Vec<[u8; 32]> = b
+        .room_messages(room_id, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.event_id)
+        .collect();
+    assert_eq!(seen_by_a, seen_by_b);
+}
+
+#[test]
+fn concurrent_room_events_tie_break_by_writer_then_seq() {
+    let rig = Rig::new();
+    let (low, high) = tags_in_device_order(100);
+    let (mut a, _) = new_client(&rig, low);
+    let (mut b, _) = new_client(&rig, high);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb3; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    // Neither side has seen the other's events: these are concurrent and have
+    // no causal relation, so the tie-break key decides.
+    let b1 = b
+        .room_send(room_id, 0, b"b first".to_vec(), NOW + 1)
+        .unwrap();
+    let b2 = b
+        .room_send(room_id, 0, b"b second".to_vec(), NOW + 2)
+        .unwrap();
+    let a1 = a
+        .room_send(room_id, 0, b"a only".to_vec(), NOW + 3)
+        .unwrap();
+
+    assert_eq!(a.room_pull(room_id, NOW + 4).unwrap().applied, 2);
+    assert_eq!(b.room_pull(room_id, NOW + 4).unwrap().applied, 1);
+
+    let order_a: Vec<[u8; 32]> = a
+        .room_messages(room_id, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.event_id)
+        .collect();
+    let order_b: Vec<[u8; 32]> = b
+        .room_messages(room_id, 100)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.event_id)
+        .collect();
+    assert_eq!(order_a, order_b, "every node computes the same order");
+    assert!(a.device_id() < b.device_id(), "tags chosen for this order");
+    assert_eq!(
+        order_a,
+        vec![a1.event_id, b1.event_id, b2.event_id],
+        "concurrent events are keyed by (writer, seq)"
+    );
+}
+
+// ---- §16 G3: multi-device table and full-leaf removal -------------------
+
+fn new_client_with_device(
+    rig: &Rig,
+    identity_tag: u8,
+    device_tag: u8,
+) -> (Client, Arc<MemStorage>) {
+    let storage = Arc::new(MemStorage::new());
+    let ks = MemKeystore::new();
+    ks.preload("identity", &[identity_tag; 32]);
+    ks.preload("device", &[device_tag; 32]);
+    let client = Client::open(Deps {
+        storage: storage.clone(),
+        keystore: Arc::new(ks),
+        transport: rig.transport.clone(),
+        clock: rig.clock.clone(),
+        random: Arc::new(CounterRandom::new()),
+    })
+    .unwrap();
+    (client, storage)
+}
+
+#[test]
+fn remove_covers_every_leaf_of_a_two_device_identity() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 70);
+    let (mut b, _) = new_client(&rig, 71);
+    let (mut b2, _) = new_client_with_device(&rig, 71, 0x55);
+    assert_eq!(b.member(), b2.member(), "same identity, second device");
+    assert_ne!(b.device_id(), b2.device_id());
+    for client in [&mut a, &mut b, &mut b2] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert!(b.has_group(&room_id));
+
+    // The second device learns the room out of band (no welcome yet) and then
+    // both devices declare themselves with kind 24 device_add.
+    let treaty_raw = astore.room(&room_id).unwrap().unwrap().treaty_raw;
+    let signed = Treaty::from_bytes(&treaty_raw).unwrap();
+    b2.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    b.announce_device(room_id, NOW + 1).unwrap();
+    b2.announce_device(room_id, NOW + 2).unwrap();
+
+    assert_eq!(a.room_pull(room_id, NOW + 3).unwrap().applied, 2);
+
+    // The announcement carries the local device certificate; the payload is a
+    // DeviceAdd that binds this device to the member identity.
+    let rows = a.room_events(room_id, 100).unwrap();
+    let b2_row = rows
+        .iter()
+        .find(|row| row.writer == b2.device_id())
+        .expect("b2 announced itself");
+    assert_eq!(b2_row.kind, KIND_DEVICE_ADD);
+    let decoded = ao_core::event::decode_and_verify(&b2_row.raw).unwrap();
+    let add = DeviceAdd::from_bytes(&decoded.event.payload).unwrap();
+    assert_eq!(add.device_pub, b2.device_id());
+    let cert = DeviceCert::from_bytes(&add.device_cert).unwrap();
+    assert_eq!(cert.identity_pub, b2.member());
+    assert_eq!(cert.device_pub, b2.device_id());
+    assert!(cert.verify_signature().is_ok());
+
+    // member→devices is rebuilt from the room log, with both devices listed.
+    let devices: Vec<[u8; 32]> = a
+        .room_devices(room_id)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.member == b.member())
+        .map(|d| d.device)
+        .collect();
+    let mut expected = vec![b.device_id(), b2.device_id()];
+    expected.sort();
+    assert_eq!(devices, expected);
+
+    // The owner adds the second announced device to the MLS group; it joins
+    // through the welcome, so the identity now holds two leaves.
+    assert_eq!(
+        a.add_device(room_id, b2.device_id(), NOW + 4)
+            .unwrap()
+            .state,
+        SendState::Delivered
+    );
+    // b2 shares the identity inbox, so it sees both welcomes (b1's and its
+    // own); only the one addressed to its KeyPackage joins.
+    assert!(b2.pull(a.member(), NOW + 4).unwrap().applied >= 1);
+    assert!(b2.has_group(&room_id));
+
+    // The existing device also receives b2's welcome. It must keep its own
+    // cursors: the newcomer floor is not for an identity that already has the
+    // group, or it would skip history it is entitled to.
+    assert!(b.pull(a.member(), NOW + 4).unwrap().applied >= 1);
+    assert!(b.room_join_cursors(room_id).unwrap().is_empty());
+
+    // Removal enumerates both devices and covers both leaves in one commit.
+    let removed = a.remove_identity(room_id, b.member(), NOW + 5).unwrap();
+    assert_eq!(removed.outcome.state, SendState::Delivered);
+    assert_eq!(removed.devices, expected);
+    assert_eq!(removed.leaves, 2);
+
+    // Neither device can read the room or send in it any more.
+    assert_eq!(
+        a.room_send(room_id, 0, b"after removal".to_vec(), NOW + 6)
+            .unwrap()
+            .state,
+        SendState::Delivered
+    );
+    assert_eq!(b.room_pull(room_id, NOW + 7).unwrap().decrypted, 0);
+    assert_eq!(b2.room_pull(room_id, NOW + 7).unwrap().decrypted, 0);
+    for client in [&mut b, &mut b2] {
+        match client.room_send(room_id, 0, b"still here?".to_vec(), NOW + 8) {
+            Err(ClientError::NotMember) => {}
+            other => panic!("expected NotMember, got {other:?}"),
+        }
+    }
+}
+
+// ---- §5.1: events are checked against their signed scope ---------------
+
+/// One valid v1 event signed by a chosen identity/device pair, for replay
+/// tests that must forge a scope the client would never write.
+fn signed_event(
+    identity_tag: u8,
+    device_seed: u8,
+    scope: [u8; 32],
+    kind: u64,
+    payload: Vec<u8>,
+    seq: u64,
+    now: u64,
+) -> Vec<u8> {
+    let identity = SigningKey::from_bytes(&[identity_tag; 32]);
+    let device = SigningKey::from_bytes(&[device_seed; 32]);
+    let device_pub = device.verifying_key().to_bytes();
+    let mut cert = DeviceCert {
+        identity_pub: [0; 32],
+        device_pub,
+        scope: 0,
+        not_before: now.saturating_sub(300),
+        not_after: now + 365 * 86_400,
+        sig: [0; 64],
+    };
+    cert.sign(&identity).unwrap();
+    let mut event = Event {
+        version: EVENT_VERSION,
+        writer: device_pub,
+        seq,
+        parents: Vec::new(),
+        kind,
+        payload,
+        client_time: now,
+        scope,
+        device_cert: cert.to_bytes().unwrap(),
+        sig: [0; 64],
+    };
+    event.sign(&device).unwrap();
+    event.to_bytes().unwrap()
+}
+
+#[test]
+fn room_pull_drops_an_event_scoped_to_another_room() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 80);
+    let (mut b, _) = new_client(&rig, 81);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb5; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    // A member-signed event whose signed scope names a different room.
+    let forged = signed_event(
+        81,
+        81u8.wrapping_add(0x80),
+        [0xee; 32],
+        0,
+        b"elsewhere".to_vec(),
+        0,
+        NOW + 1,
+    );
+    let cert = a.device_cert(NOW + 1).unwrap();
+    rig.transport
+        .room_push(
+            &Endpoint::from_hint(AP1),
+            &cert,
+            &RoomPush {
+                room_id,
+                treaty: None,
+                events: vec![forged],
+            },
+        )
+        .unwrap();
+
+    let pulled = a.room_pull(room_id, NOW + 2).unwrap();
+    assert_eq!(pulled.applied, 0, "the misplaced event is not applied");
+    assert!(a.room_events(room_id, 100).unwrap().is_empty());
+}
+
+#[test]
+fn pull_drops_a_direct_event_scoped_to_another_session() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 82);
+    let (mut b, _) = new_client(&rig, 83);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // A signed direct event whose scope is not this pair's session id.
+    let forged = signed_event(
+        84,
+        84u8.wrapping_add(0x80),
+        [0xdd; 32],
+        0,
+        b"wrong session".to_vec(),
+        0,
+        NOW + 1,
+    );
+    let cert = a.device_cert(NOW + 1).unwrap();
+    rig.transport
+        .push(
+            &Endpoint::from_hint(AP1),
+            &cert,
+            &Push {
+                recipient: b.member(),
+                events: vec![forged],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(b.pull(a.member(), NOW + 2).unwrap().applied, 0);
+    assert!(b.recent(10).unwrap().is_empty());
 }

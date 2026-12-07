@@ -79,6 +79,7 @@ fn encrypted_event(
     device_key: &SigningKey,
     group: &mut MlsGroup,
     provider: &Provider,
+    room_id: [u8; 32],
     seq: u64,
     text: &[u8],
 ) -> (Vec<u8>, [u8; 32]) {
@@ -87,14 +88,25 @@ fn encrypted_event(
         !payload.windows(text.len()).any(|w| w == text),
         "room payload must be ciphertext"
     );
+    let mut cert = ao_core::identity::DeviceCert {
+        identity_pub: [0; 32],
+        device_pub: device_key.verifying_key().to_bytes(),
+        scope: 0,
+        not_before: 0,
+        not_after: u64::MAX,
+        sig: [0; 64],
+    };
+    cert.sign(&SigningKey::from_bytes(&[200u8; 32])).unwrap();
     let mut event = Event {
-        version: 0,
+        version: ao_core::event::EVENT_VERSION,
         writer: device_key.verifying_key().to_bytes(),
         seq,
         parents: Vec::new(),
         kind: 0,
         payload,
         client_time: NOW,
+        scope: room_id,
+        device_cert: cert.to_bytes().unwrap(),
         sig: [0; 64],
     };
     event.sign(device_key).unwrap();
@@ -140,6 +152,7 @@ fn room_on_three_access_points_reaches_quorum() {
         &SigningKey::from_bytes(&[90; 32]),
         &mut group,
         &owner_provider,
+        room_id,
         0,
         b"hello room",
     );

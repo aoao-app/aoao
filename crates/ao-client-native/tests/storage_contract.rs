@@ -89,6 +89,22 @@ fn rooms_are_scoped_separately() {
 }
 
 #[test]
+fn room_log_is_uncapped_while_room_events_is_a_page() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let room = [0x5a; 32];
+    for seq in 0..5u64 {
+        s.put_event(&row(9, seq, 0x90 + seq as u8, Some(room)))
+            .unwrap();
+    }
+    assert_eq!(s.room_events(&room, 2).unwrap().len(), 2);
+    let all = s.room_log(&room).unwrap();
+    assert_eq!(all.len(), 5);
+    assert!(all
+        .windows(2)
+        .all(|pair| (pair[0].writer, pair[0].seq) <= (pair[1].writer, pair[1].seq)));
+}
+
+#[test]
 fn outbox_reschedules_and_removes() {
     let s = SqliteClientStorage::open_memory().unwrap();
     let id = s

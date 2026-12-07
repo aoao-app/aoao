@@ -5,6 +5,7 @@ pub mod ap_core;
 pub mod client;
 pub mod http;
 pub mod iroh;
+pub mod join;
 pub mod net;
 pub mod room_store;
 pub mod transport;

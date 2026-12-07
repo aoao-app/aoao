@@ -168,6 +168,12 @@ impl Storage for MemStorage {
     }
 
     fn room_events(&self, room_id: &Key32, limit: usize) -> Result<Vec<EventRow>, Error> {
+        let mut out = self.room_log(room_id)?;
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn room_log(&self, room_id: &Key32) -> Result<Vec<EventRow>, Error> {
         let s = self.lock();
         let mut out: Vec<EventRow> = s
             .events
@@ -176,7 +182,6 @@ impl Storage for MemStorage {
             .cloned()
             .collect();
         out.sort_by(|a, b| a.writer.cmp(&b.writer).then(a.seq.cmp(&b.seq)));
-        out.truncate(limit);
         Ok(out)
     }
 
@@ -407,6 +412,9 @@ struct Ap {
 struct MemState {
     aps: HashMap<Vec<u8>, Ap>,
     down: HashSet<Vec<u8>>,
+    /// Last ROOM_PULL each endpoint received, so tests can assert the cursors
+    /// a client actually asked with (§8.3 / §16 G4).
+    room_pulls: HashMap<Vec<u8>, RoomPull>,
 }
 
 #[derive(Default)]
@@ -477,6 +485,17 @@ impl MemTransport {
             .and_then(|a| a.rooms.get(room_id))
             .map(|r| r.order.len())
             .unwrap_or(0)
+    }
+
+    /// The last ROOM_PULL one endpoint received: the cursors a client actually
+    /// asked with, not the ones the test expected it to ask with.
+    pub fn last_room_pull(&self, endpoint: &[u8]) -> Option<RoomPull> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .room_pulls
+            .get(endpoint)
+            .cloned()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
@@ -575,10 +594,11 @@ impl Transport for MemTransport {
         _cert: &DeviceCert,
         pull: &RoomPull,
     ) -> TransportResult<Vec<Vec<u8>>> {
-        let s = self.lock();
+        let mut s = self.lock();
         if s.down.contains(&ep.bytes) {
             return Err(TransportError::Unreachable);
         }
+        s.room_pulls.insert(ep.bytes.clone(), pull.clone());
         let Some(room) = s
             .aps
             .get(&ep.bytes)

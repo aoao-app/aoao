@@ -138,6 +138,13 @@ pub trait Storage: Send + Sync {
     /// Room events in (writer, seq) order; `limit` caps one pull.
     fn room_events(&self, room_id: &Key32, limit: usize) -> Result<Vec<EventRow>>;
 
+    /// Every event of one room log in (writer, seq) order, uncapped.
+    ///
+    /// Display ordering (§16 G10) and the device table (§16 G3) need the whole
+    /// causal set: a `limit` that cuts parents out changes the order a viewer
+    /// sees, so these paths ask for the log instead of a page of it.
+    fn room_log(&self, room_id: &Key32) -> Result<Vec<EventRow>>;
+
     /// Per-writer next seq within one room log.
     fn room_writers(&self, room_id: &Key32) -> Result<Vec<(Key32, u64)>>;
 

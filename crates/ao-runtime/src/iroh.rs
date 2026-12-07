@@ -536,7 +536,7 @@ async fn handle_stream(
         eprintln!("ao-ap: hello frame read failed");
         return;
     };
-    let auth = match ap_core::verify_hello(now, &first) {
+    let auth = match ap_core::verify_hello(now, &first, Some(*conn.remote_id().as_bytes())) {
         Ok(a) => a,
         Err(code) => {
             eprintln!("ao-ap: hello rejected code 0x{code:02x}");

@@ -187,15 +187,33 @@ mod tests {
     use crate::event::EventRef;
     use ed25519_dalek::SigningKey;
 
+    fn cert_for(device_seed: u8, identity_seed: u8) -> Vec<u8> {
+        use crate::identity::DeviceCert;
+        let device = SigningKey::from_bytes(&[device_seed; 32]);
+        let mut c = DeviceCert {
+            identity_pub: [0; 32],
+            device_pub: device.verifying_key().to_bytes(),
+            scope: 0,
+            not_before: 0,
+            not_after: u64::MAX,
+            sig: [0; 64],
+        };
+        c.sign(&SigningKey::from_bytes(&[identity_seed; 32]))
+            .unwrap();
+        c.to_bytes().unwrap()
+    }
+
     fn make(seed: u8, seq: u64, parents: Vec<EventRef>) -> Decoded {
         let mut ev = Event {
-            version: 0,
+            version: 1,
             writer: [0; 32],
             seq,
             parents,
             kind: 0,
             payload: vec![],
             client_time: 0,
+            scope: [0; 32],
+            device_cert: cert_for(seed, 200),
             sig: [0; 64],
         };
         ev.sign(&SigningKey::from_bytes(&[seed; 32])).unwrap();

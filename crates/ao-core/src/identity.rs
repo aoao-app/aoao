@@ -140,8 +140,11 @@ impl DeviceCert {
         verify(&self.identity_pub, &self.unsigned_bytes()?, &self.sig)
     }
 
-    /// Full check for a handshake: signature, time window, and device binding
-    /// to the transport endpoint id.
+    /// Full check for a handshake: signature, time window, and transport
+    /// binding. A member device binds through `device_pub` (the endpoint id is
+    /// the device key); an access point binds through `identity_pub` (its
+    /// endpoint id is the ap_id, while finalize events are signed by a derived
+    /// device key). Either binding is accepted; neither is a warning path.
     pub fn verify(&self, endpoint_id: &[u8; 32], now: u64) -> Result<(), Error> {
         if self.scope != 0 {
             return Err(Error::BadField("scope"));
@@ -153,8 +156,8 @@ impl DeviceCert {
         if now > self.not_after {
             return Err(Error::Expired);
         }
-        if &self.device_pub != endpoint_id {
-            return Err(Error::BadField("device_pub != endpoint_id"));
+        if &self.device_pub != endpoint_id && &self.identity_pub != endpoint_id {
+            return Err(Error::BadField("certificate does not bind endpoint id"));
         }
         Ok(())
     }

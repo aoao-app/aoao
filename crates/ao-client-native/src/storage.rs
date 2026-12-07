@@ -395,6 +395,20 @@ impl Storage for SqliteClientStorage {
         collect(rows)
     }
 
+    fn room_log(&self, room_id: &Key32) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer, seq, id, kind, scope, raw, received_at
+                 FROM events WHERE scope = ?1 ORDER BY writer, seq",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![room_id.as_slice()], event_from_row)
+            .map_err(db)?;
+        collect(rows)
+    }
+
     fn room_writers(&self, room_id: &Key32) -> Result<Vec<(Key32, u64)>> {
         let conn = self.lock();
         let mut stmt = conn

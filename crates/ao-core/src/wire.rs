@@ -5,6 +5,8 @@
 //! (iroh QUIC, HTTP, TCP harness, in-memory) only carry these bytes.
 
 use crate::cbor::{self, Value};
+use crate::rbsr::{Entry, Key};
+use sha2::{Digest, Sha256};
 
 pub const HELLO: u64 = 0;
 pub const PUSH: u64 = 1;
@@ -39,6 +41,17 @@ pub const PULL_ACK_REPLY: u64 = 16;
 /// before draining cursors (§11.3).
 pub const ROOM_HEAD: u64 = 20;
 pub const ROOM_HEAD_REPLY: u64 = 21;
+/// RBSR range description exchange (decision 71). Body: [`Reconcile`].
+pub const RECONCILE: u64 = 24;
+pub const RECONCILE_REPLY: u64 = 25;
+/// Token presentation for an approval-mode join (§10.4). Body: [`Join`];
+/// reply body: [`JoinReply`].
+pub const JOIN: u64 = 26;
+pub const JOIN_REPLY: u64 = 27;
+/// Access-point-to-access-point room catch-up (decision 73). Body:
+/// [`RoomSync`]; reply body: [`RoomSyncReply`].
+pub const ROOM_SYNC: u64 = 28;
+pub const ROOM_SYNC_REPLY: u64 = 29;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -770,6 +783,336 @@ fn fixed64(v: &Value) -> Result<[u8; 64], cbor::Error> {
 }
 
 // ---------------------------------------------------------------------------
+// RBSR range reconciliation (decision 71)
+
+pub const RECONCILE_SKIP: u64 = 0;
+pub const RECONCILE_FINGERPRINT: u64 = 1;
+pub const RECONCILE_IDLIST: u64 = 2;
+
+/// One range description in a `RECONCILE` or `RECONCILE_REPLY` frame.
+///
+/// `upper` is the range's upper bound in the `(writer, seq)` key space. Ranges
+/// are listed in ascending upper-bound order and the lower bound of each is
+/// the previous range's upper (the first range starts below every key).
+/// `payload` depends on `mode`: empty for skip, a 16-byte fingerprint for
+/// [`RECONCILE_FINGERPRINT`], and the canonical id list produced by
+/// [`crate::rbsr::encode_idlist`] for [`RECONCILE_IDLIST`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub upper: Key,
+    pub mode: u64,
+    pub payload: Vec<u8>,
+}
+
+impl Range {
+    pub fn skip(upper: Key) -> Self {
+        Self {
+            upper,
+            mode: RECONCILE_SKIP,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn fingerprint(upper: Key, fingerprint: [u8; crate::rbsr::FINGERPRINT_LEN]) -> Self {
+        Self {
+            upper,
+            mode: RECONCILE_FINGERPRINT,
+            payload: fingerprint.to_vec(),
+        }
+    }
+
+    pub fn idlist(upper: Key, entries: &[Entry]) -> Result<Self, cbor::Error> {
+        Ok(Self {
+            upper,
+            mode: RECONCILE_IDLIST,
+            payload: crate::rbsr::encode_idlist(entries)?,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, key_value(&self.upper)),
+            (1, Value::Uint(self.mode)),
+            (2, Value::Bytes(self.payload.clone())),
+        ])
+    }
+
+    fn from_value(v: &Value) -> Result<Self, cbor::Error> {
+        let upper = key_from_value(
+            v.get(0)
+                .ok_or(cbor::Error::UnsupportedType("range.upper"))?,
+        )?;
+        let mode = v
+            .get(1)
+            .and_then(Value::as_uint)
+            .ok_or(cbor::Error::UnsupportedType("range.mode"))?;
+        let payload = v
+            .get(2)
+            .and_then(Value::as_bytes)
+            .ok_or(cbor::Error::UnsupportedType("range.payload"))?
+            .to_vec();
+        match mode {
+            RECONCILE_SKIP if !payload.is_empty() => {
+                return Err(cbor::Error::UnsupportedType("range.skip payload"))
+            }
+            RECONCILE_FINGERPRINT if payload.len() != crate::rbsr::FINGERPRINT_LEN => {
+                return Err(cbor::Error::UnsupportedType("range.fingerprint length"))
+            }
+            RECONCILE_SKIP | RECONCILE_FINGERPRINT | RECONCILE_IDLIST => {}
+            _ => return Err(cbor::Error::UnsupportedType("range.mode")),
+        }
+        Ok(Self {
+            upper,
+            mode,
+            payload,
+        })
+    }
+}
+
+fn range_list_value(ranges: &[Range]) -> Value {
+    Value::Array(ranges.iter().map(Range::to_value).collect())
+}
+
+fn range_list_from(v: Option<&Value>) -> Result<Vec<Range>, cbor::Error> {
+    v.and_then(Value::as_array)
+        .ok_or(cbor::Error::UnsupportedType("ranges"))?
+        .iter()
+        .map(Range::from_value)
+        .collect()
+}
+
+fn key_value(key: &Key) -> Value {
+    Value::int_map(vec![
+        (0, Value::Bytes(key.writer.to_vec())),
+        (1, Value::Uint(key.seq)),
+    ])
+}
+
+fn key_from_value(v: &Value) -> Result<Key, cbor::Error> {
+    Ok(Key {
+        writer: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("key.writer"))?)?,
+        seq: v
+            .get(1)
+            .and_then(Value::as_uint)
+            .ok_or(cbor::Error::UnsupportedType("key.seq"))?,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reconcile {
+    pub ranges: Vec<Range>,
+}
+
+impl Reconcile {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            RECONCILE,
+            Value::int_map(vec![(0, range_list_value(&self.ranges))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            ranges: range_list_from(v.get(0))?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileReply {
+    pub ranges: Vec<Range>,
+}
+
+impl ReconcileReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            RECONCILE_REPLY,
+            Value::int_map(vec![(0, range_list_value(&self.ranges))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            ranges: range_list_from(v.get(0))?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token presentation and approval-mode join (§10.4)
+
+/// join_request response states. `pending` is the normal outcome of presenting
+/// a token in approval mode; the approval itself is an owner/approver-signed
+/// events (§5.2 kinds 8/9), not this frame.
+pub const JOIN_PENDING: u64 = 0;
+pub const JOIN_APPROVED: u64 = 1;
+pub const JOIN_REJECTED: u64 = 2;
+
+/// `request_id = SHA-256(room_id || requester || token_hash)` (§10.4). The
+/// same requester presenting the same token at different access points gets
+/// the same id, so the owner can approve exactly one request.
+pub fn join_request_id(
+    room_id: &[u8; 32],
+    requester: &[u8; 32],
+    token_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(room_id);
+    h.update(requester);
+    h.update(token_hash);
+    h.finalize().into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub room_id: [u8; 32],
+    pub token_hash: [u8; 32],
+    pub requester: [u8; 32],
+    /// Self-signed profile event bytes describing the applicant.
+    pub profile: Vec<u8>,
+}
+
+impl Join {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            JOIN,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.room_id.to_vec())),
+                (1, Value::Bytes(self.token_hash.to_vec())),
+                (2, Value::Bytes(self.requester.to_vec())),
+                (3, Value::Bytes(self.profile.clone())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("join.room_id"))?,
+            )?,
+            token_hash: fixed32(
+                v.get(1)
+                    .ok_or(cbor::Error::UnsupportedType("join.token_hash"))?,
+            )?,
+            requester: fixed32(
+                v.get(2)
+                    .ok_or(cbor::Error::UnsupportedType("join.requester"))?,
+            )?,
+            profile: v
+                .get(3)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("join.profile"))?
+                .to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinReply {
+    /// One of `JOIN_PENDING`, `JOIN_APPROVED`, `JOIN_REJECTED`.
+    pub state: u64,
+    pub request_id: [u8; 32],
+}
+
+impl JoinReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        if self.state > JOIN_REJECTED {
+            return Err(cbor::Error::UnsupportedType("join_reply.state"));
+        }
+        Frame::new(
+            JOIN_REPLY,
+            Value::int_map(vec![
+                (0, Value::Uint(self.state)),
+                (1, Value::Bytes(self.request_id.to_vec())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        let state = v
+            .get(0)
+            .and_then(Value::as_uint)
+            .ok_or(cbor::Error::UnsupportedType("join_reply.state"))?;
+        if state > JOIN_REJECTED {
+            return Err(cbor::Error::UnsupportedType("join_reply.state"));
+        }
+        Ok(Self {
+            state,
+            request_id: fixed32(
+                v.get(1)
+                    .ok_or(cbor::Error::UnsupportedType("join_reply.request_id"))?,
+            )?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Access-point room catch-up (decision 73)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomSync {
+    pub room_id: [u8; 32],
+    /// `(writer, next seq)` already held by the requester.
+    pub cursors: Vec<([u8; 32], u64)>,
+}
+
+impl RoomSync {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            ROOM_SYNC,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.room_id.to_vec())),
+                (1, cursors_value(&self.cursors)),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
+            cursors: cursors_from(v.get(1))?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomSyncReply {
+    pub room_id: [u8; 32],
+    /// Raw encoded events beyond the requester's cursors.
+    pub events: Vec<Vec<u8>>,
+}
+
+impl RoomSyncReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            ROOM_SYNC_REPLY,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.room_id.to_vec())),
+                (1, bytes_array_value(&self.events)),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
+            events: bytes_array(v.get(1), "room events")?,
+        })
+    }
+}
+
+fn bytes_array_value(events: &[Vec<u8>]) -> Value {
+    Value::Array(events.iter().cloned().map(Value::Bytes).collect())
+}
+
+// ---------------------------------------------------------------------------
 // HTTP entry possession proof (§2.2)
 
 /// One fresh challenge; the client answers with a PROOF bound to `nonce`.
@@ -794,6 +1137,9 @@ pub struct Challenge {
     pub expires_at: u64,
     pub ap_time: u64,
     pub ap_id: [u8; 32],
+    /// AP signature over the canonical map {0..3} (decision 77 / §16 G12).
+    /// Closing this gap makes HTTP server identity verifiable instead of TOFU.
+    pub sig: [u8; 64],
 }
 
 impl Challenge {
@@ -803,7 +1149,47 @@ impl Challenge {
             expires_at: now + CHALLENGE_TTL,
             ap_time: now,
             ap_id,
+            sig: [0; 64],
         }
+    }
+
+    /// Signature domain: fields 0..3, excluding `sig` (field 5).
+    pub fn unsigned_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.nonce.to_vec())),
+            (1, Value::Uint(self.expires_at)),
+            (2, Value::Uint(self.ap_time)),
+            (3, Value::Bytes(self.ap_id.to_vec())),
+        ])
+    }
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.unsigned_value())
+    }
+
+    /// Sign with the AP identity key whose public half is `ap_id`.
+    pub fn sign(&mut self, ap: &ed25519_dalek::SigningKey) -> Result<(), cbor::Error> {
+        use ed25519_dalek::Signer;
+        if ap.verifying_key().to_bytes() != self.ap_id {
+            return Err(cbor::Error::UnsupportedType("challenge.ap_id"));
+        }
+        self.sig = ap.sign(&self.unsigned_bytes()?).to_bytes();
+        Ok(())
+    }
+
+    /// Verify the AP binding and signature. The caller checks `expires_at`
+    /// against its own clock; this method only answers "did this AP sign it?".
+    pub fn verify(&self, ap_id: &[u8; 32]) -> bool {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        if &self.ap_id != ap_id {
+            return false;
+        }
+        let Ok(bytes) = self.unsigned_bytes() else {
+            return false;
+        };
+        VerifyingKey::from_bytes(ap_id)
+            .and_then(|key| key.verify_strict(&bytes, &Signature::from_bytes(&self.sig)))
+            .is_ok()
     }
 
     pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
@@ -814,6 +1200,7 @@ impl Challenge {
                 (1, Value::Uint(self.expires_at)),
                 (2, Value::Uint(self.ap_time)),
                 (3, Value::Bytes(self.ap_id.to_vec())),
+                (5, Value::Bytes(self.sig.to_vec())),
             ]),
         )
     }
@@ -836,6 +1223,10 @@ impl Challenge {
             ap_id: fixed32(
                 v.get(3)
                     .ok_or(cbor::Error::UnsupportedType("challenge.ap_id"))?,
+            )?,
+            sig: fixed64(
+                v.get(5)
+                    .ok_or(cbor::Error::UnsupportedType("challenge.sig"))?,
             )?,
         })
     }
@@ -1112,5 +1503,142 @@ mod tests {
         };
         let f = r.to_frame().unwrap();
         assert_eq!(ObserveReply::from_frame(&f).unwrap(), r);
+    }
+
+    fn rbsr_key(writer: u8, seq: u64) -> crate::rbsr::Key {
+        crate::rbsr::Key {
+            writer: [writer; 32],
+            seq,
+        }
+    }
+
+    fn rbsr_entry(writer: u8, seq: u64) -> crate::rbsr::Entry {
+        crate::rbsr::Entry {
+            key: rbsr_key(writer, seq),
+            id: crate::rbsr::record_digest(&rbsr_key(writer, seq)),
+        }
+    }
+
+    #[test]
+    fn reconcile_frames_roundtrip_all_modes() {
+        let entries = vec![rbsr_entry(1, 0), rbsr_entry(2, 7)];
+        let fingerprint = crate::rbsr::range_fingerprint(&entries);
+        let ranges = vec![
+            Range::skip(rbsr_key(1, 0)),
+            Range::fingerprint(rbsr_key(1, 5), fingerprint),
+            Range::idlist(rbsr_key(2, 7), &entries).unwrap(),
+        ];
+        let msg = Reconcile {
+            ranges: ranges.clone(),
+        };
+        let frame = msg.to_frame().unwrap();
+        assert_eq!(frame.kind, RECONCILE);
+        assert_eq!(Reconcile::from_frame(&frame).unwrap(), msg);
+
+        let reply = ReconcileReply { ranges };
+        let frame = reply.to_frame().unwrap();
+        assert_eq!(frame.kind, RECONCILE_REPLY);
+        assert_eq!(ReconcileReply::from_frame(&frame).unwrap(), reply);
+    }
+
+    #[test]
+    fn reconcile_rejects_bad_mode_payloads() {
+        let frame = Frame::new(
+            RECONCILE,
+            Value::int_map(vec![(
+                0,
+                Value::Array(vec![Value::int_map(vec![
+                    (
+                        0,
+                        Value::int_map(vec![(0, Value::Bytes(vec![1; 32])), (1, Value::Uint(0))]),
+                    ),
+                    (1, Value::Uint(RECONCILE_SKIP)),
+                    (2, Value::Bytes(vec![1])),
+                ])]),
+            )]),
+        )
+        .unwrap();
+        assert!(Reconcile::from_frame(&frame).is_err());
+    }
+
+    #[test]
+    fn join_frames_roundtrip_and_request_id_is_deterministic() {
+        let join = Join {
+            room_id: [0x11; 32],
+            token_hash: [0x22; 32],
+            requester: [0x33; 32],
+            profile: vec![0xa0],
+        };
+        let frame = join.to_frame().unwrap();
+        assert_eq!(frame.kind, JOIN);
+        assert_eq!(Join::from_frame(&frame).unwrap(), join);
+
+        let id = join_request_id(&join.room_id, &join.requester, &join.token_hash);
+        assert_eq!(
+            id,
+            join_request_id(&join.room_id, &join.requester, &join.token_hash)
+        );
+        let reply = JoinReply {
+            state: JOIN_PENDING,
+            request_id: id,
+        };
+        let frame = reply.to_frame().unwrap();
+        assert_eq!(frame.kind, JOIN_REPLY);
+        assert_eq!(JoinReply::from_frame(&frame).unwrap(), reply);
+        assert!(JoinReply {
+            state: 3,
+            request_id: id,
+        }
+        .to_frame()
+        .is_err());
+    }
+
+    #[test]
+    fn room_sync_frames_roundtrip() {
+        let sync = RoomSync {
+            room_id: [0x44; 32],
+            cursors: vec![([0x55; 32], 9)],
+        };
+        let frame = sync.to_frame().unwrap();
+        assert_eq!(frame.kind, ROOM_SYNC);
+        assert_eq!(RoomSync::from_frame(&frame).unwrap(), sync);
+
+        let reply = RoomSyncReply {
+            room_id: [0x44; 32],
+            events: vec![vec![0xa0], vec![0xa1]],
+        };
+        let frame = reply.to_frame().unwrap();
+        assert_eq!(frame.kind, ROOM_SYNC_REPLY);
+        assert_eq!(RoomSyncReply::from_frame(&frame).unwrap(), reply);
+    }
+
+    #[test]
+    fn challenge_signs_and_verifies() {
+        let ap = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let ap_id = ap.verifying_key().to_bytes();
+        let mut challenge = Challenge::new([0x33; 32], 1_767_225_600, ap_id);
+        assert!(
+            !challenge.verify(&ap_id),
+            "unsigned challenge must not verify"
+        );
+        challenge.sign(&ap).unwrap();
+        assert!(challenge.verify(&ap_id));
+        assert!(!challenge.verify(&[0x12; 32]), "wrong AP must not verify");
+
+        let frame = challenge.to_frame().unwrap();
+        assert_eq!(frame.kind, CHALLENGE);
+        assert_eq!(Challenge::from_frame(&frame).unwrap(), challenge);
+
+        let mut tampered = challenge.clone();
+        tampered.ap_time += 1;
+        assert!(!tampered.verify(&ap_id));
+    }
+
+    #[test]
+    fn challenge_rejects_signing_with_a_different_key() {
+        let ap = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let other = ed25519_dalek::SigningKey::from_bytes(&[0x12; 32]);
+        let mut challenge = Challenge::new([0x33; 32], 1_000, ap.verifying_key().to_bytes());
+        assert!(challenge.sign(&other).is_err());
     }
 }

@@ -39,6 +39,10 @@ fn main() {
     media_vectors();
     home_vectors();
     rotation_vectors();
+    order_vectors();
+    rbsr_vectors();
+    frame_vectors();
+    room_welcome_vectors();
     http_possession_vectors();
     constants();
 }
@@ -75,7 +79,7 @@ fn event_vectors() {
     println!("[event]");
     let sk = SigningKey::from_bytes(&[7u8; 32]);
     let mut ev = event::Event {
-        version: 0,
+        version: 1,
         writer: [0; 32],
         seq: 7,
         parents: vec![event::EventRef {
@@ -85,6 +89,8 @@ fn event_vectors() {
         kind: 0,
         payload: vec![0xa0],
         client_time: 1_767_225_600,
+        scope: [3; 32],
+        device_cert: event_cert(&sk, 9),
         sig: [0; 64],
     };
     ev.sign(&sk).unwrap();
@@ -191,6 +197,20 @@ fn verdict(r: &Result<ao_core::log::Outcome, ao_core::log::Rejection>) -> String
     }
 }
 
+fn event_cert(device: &SigningKey, identity_seed: u8) -> Vec<u8> {
+    let mut c = ao_core::identity::DeviceCert {
+        identity_pub: [0; 32],
+        device_pub: device.verifying_key().to_bytes(),
+        scope: 0,
+        not_before: 0,
+        not_after: u64::MAX,
+        sig: [0; 64],
+    };
+    c.sign(&SigningKey::from_bytes(&[identity_seed; 32]))
+        .unwrap();
+    c.to_bytes().unwrap()
+}
+
 fn log_vectors() {
     println!("[log]");
     use ao_core::event::{Event, EventRef};
@@ -199,13 +219,15 @@ fn log_vectors() {
     let sk = SigningKey::from_bytes(&[0x21u8; 32]);
     let mk = |seq: u64, payload: u8| {
         let mut ev = Event {
-            version: 0,
+            version: 1,
             writer: [0; 32],
             seq,
             parents: Vec::<EventRef>::new(),
             kind: 0,
             payload: vec![payload],
             client_time: 0,
+            scope: [0; 32],
+            device_cert: event_cert(&sk, 200),
             sig: [0; 64],
         };
         ev.sign(&sk).unwrap();
@@ -641,13 +663,15 @@ fn room_vectors() {
 
     fn ev(kind: u64, payload: Vec<u8>, signer: &SigningKey) -> ao_core::Decoded {
         let mut e = Event {
-            version: 0,
+            version: 1,
             writer: [0; 32],
             seq: 0,
             parents: vec![],
             kind,
             payload,
             client_time: 0,
+            scope: [7; 32],
+            device_cert: event_cert(signer, 2),
             sig: [0; 64],
         };
         e.sign(signer).unwrap();
@@ -1074,8 +1098,289 @@ fn rotation_vectors() {
     println!();
 }
 
+fn order_vectors() {
+    println!("[order]");
+    use ao_core::event::{Decoded, Event, EventRef};
+    use ao_core::order::{linearize, linearize_report, Status};
+
+    fn decoded(writer: u8, seq: u64, parents: Vec<EventRef>) -> Decoded {
+        let event = Event {
+            version: 1,
+            writer: [writer; 32],
+            seq,
+            parents,
+            kind: 0,
+            payload: vec![writer ^ seq as u8],
+            client_time: 0,
+            scope: [0; 32],
+            device_cert: Vec::new(),
+            sig: [0; 64],
+        };
+        let unsigned = event.unsigned_bytes().unwrap();
+        let id = event.id().unwrap();
+        Decoded {
+            event,
+            unsigned,
+            id,
+            author: [0; 32],
+        }
+    }
+
+    fn reference(writer: u8, seq: u64) -> EventRef {
+        EventRef {
+            writer: [writer; 32],
+            seq,
+        }
+    }
+
+    fn ids(order: &[[u8; 32]]) -> String {
+        order.iter().map(|id| hex(id)).collect::<Vec<_>>().join(",")
+    }
+
+    fn keys(events: &[Decoded], order: &[[u8; 32]]) -> String {
+        order
+            .iter()
+            .map(|id| {
+                let event = &events
+                    .iter()
+                    .find(|e| &e.id == id)
+                    .expect("order id belongs to the input")
+                    .event;
+                format!("{:02x}:{}", event.writer[0], event.seq)
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    let chain = vec![
+        decoded(1, 0, vec![]),
+        decoded(1, 1, vec![reference(1, 0)]),
+        decoded(1, 2, vec![reference(1, 1)]),
+    ];
+    let chain_order = linearize(&chain);
+    println!("causal_chain_keys = {}", keys(&chain, &chain_order));
+    println!("causal_chain_ids = {}", ids(&chain_order));
+
+    let concurrent = vec![decoded(2, 0, vec![]), decoded(1, 5, vec![])];
+    let concurrent_order = linearize(&concurrent);
+    println!("concurrent_keys = {}", keys(&concurrent, &concurrent_order));
+    println!("concurrent_ids = {}", ids(&concurrent_order));
+
+    let rooted = decoded(1, 0, vec![]);
+    let orphan = decoded(2, 0, vec![reference(9, 4)]);
+    let missing_events = vec![orphan, rooted];
+    let missing_order = linearize_report(&missing_events);
+    println!(
+        "missing_parent_keys = {}",
+        keys(&missing_events, &missing_order.ids)
+    );
+    println!("missing_parent_ids = {}", ids(&missing_order.ids));
+    println!(
+        "missing_parent_status = {}",
+        match missing_order.status {
+            Status::Complete => "complete",
+            Status::MissingParents => "missing-parents",
+            Status::Cycle => "cycle",
+        }
+    );
+    println!(
+        "missing_parent_ref = {}",
+        missing_order
+            .missing
+            .iter()
+            .map(|r| format!("{:02x}:{}", r.writer[0], r.seq))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    let same_writer = vec![
+        decoded(3, 0, vec![]),
+        decoded(3, 1, vec![reference(3, 0)]),
+        decoded(3, 2, vec![reference(3, 1)]),
+    ];
+    let same_writer_order = linearize(&same_writer);
+    println!(
+        "same_writer_keys = {}",
+        keys(&same_writer, &same_writer_order)
+    );
+    println!("same_writer_ids = {}", ids(&same_writer_order));
+    println!();
+}
+
+fn rbsr_vectors() {
+    println!("[rbsr]");
+    use ao_core::rbsr::{self, Entry, Index, Key};
+
+    fn key(writer: u8, seq: u64) -> Key {
+        Key {
+            writer: [writer; 32],
+            seq,
+        }
+    }
+
+    fn entry(writer: u8, seq: u64) -> Entry {
+        Entry {
+            key: key(writer, seq),
+            id: rbsr::record_digest(&key(writer, seq)),
+        }
+    }
+
+    let index = Index::new(vec![entry(1, 0), entry(1, 1), entry(2, 0)]);
+    println!("threshold = {}", rbsr::THRESHOLD);
+    println!("fingerprint_len = {}", rbsr::FINGERPRINT_LEN);
+    println!("fingerprint_empty = {}", hex(&rbsr::range_fingerprint(&[])));
+    println!("fingerprint_all = {}", hex(&index.full_fingerprint()));
+    println!("fingerprint_range_0_2 = {}", hex(&index.fingerprint(0, 2)));
+    println!(
+        "record_digest_w1_s0 = {}",
+        hex(&rbsr::record_digest(&key(1, 0)))
+    );
+    println!(
+        "idlist = {}",
+        hex(&rbsr::encode_idlist(index.entries()).unwrap())
+    );
+    println!();
+}
+
+fn frame_vectors() {
+    println!("[frames]");
+    use ao_core::rbsr::{self, Entry, Key};
+    use ao_core::wire::{
+        Join, JoinReply, Range, Reconcile, ReconcileReply, RoomSync, RoomSyncReply, JOIN_APPROVED,
+        JOIN_PENDING,
+    };
+
+    fn frame_hex(frame: &ao_core::wire::Frame) -> String {
+        hex(&frame.encode().unwrap())
+    }
+
+    let join = Join {
+        room_id: [0x11; 32],
+        token_hash: [0x22; 32],
+        requester: [0x33; 32],
+        profile: vec![0xa0],
+    };
+    println!("join = {}", frame_hex(&join.to_frame().unwrap()));
+    let request_id =
+        ao_core::wire::join_request_id(&join.room_id, &join.requester, &join.token_hash);
+    println!("join_request_id = {}", hex(&request_id));
+    println!(
+        "join_reply_pending = {}",
+        frame_hex(
+            &JoinReply {
+                state: JOIN_PENDING,
+                request_id,
+            }
+            .to_frame()
+            .unwrap()
+        )
+    );
+    println!(
+        "join_reply_approved = {}",
+        frame_hex(
+            &JoinReply {
+                state: JOIN_APPROVED,
+                request_id,
+            }
+            .to_frame()
+            .unwrap()
+        )
+    );
+
+    println!(
+        "room_sync = {}",
+        frame_hex(
+            &RoomSync {
+                room_id: [0x11; 32],
+                cursors: vec![([0x44; 32], 7)],
+            }
+            .to_frame()
+            .unwrap()
+        )
+    );
+    println!(
+        "room_sync_reply = {}",
+        frame_hex(
+            &RoomSyncReply {
+                room_id: [0x11; 32],
+                events: vec![vec![0xa0], vec![0xa1]],
+            }
+            .to_frame()
+            .unwrap()
+        )
+    );
+
+    let key = |writer: u8, seq: u64| Key {
+        writer: [writer; 32],
+        seq,
+    };
+    let entries: Vec<Entry> = vec![
+        Entry {
+            key: key(1, 0),
+            id: rbsr::record_digest(&key(1, 0)),
+        },
+        Entry {
+            key: key(1, 1),
+            id: rbsr::record_digest(&key(1, 1)),
+        },
+    ];
+    let fingerprint = rbsr::range_fingerprint(&entries);
+    let ranges = vec![
+        Range::skip(key(1, 1)),
+        Range::fingerprint(key(2, 0), fingerprint),
+        Range::idlist(key(2, 1), &entries).unwrap(),
+    ];
+    println!(
+        "reconcile = {}",
+        frame_hex(
+            &Reconcile {
+                ranges: ranges.clone()
+            }
+            .to_frame()
+            .unwrap()
+        )
+    );
+    println!(
+        "reconcile_reply = {}",
+        frame_hex(&ReconcileReply { ranges }.to_frame().unwrap())
+    );
+    println!();
+}
+
+fn room_welcome_vectors() {
+    println!("[room_welcome]");
+    use ao_core::room::{DeviceAdd, RoomWelcome};
+
+    let welcome = RoomWelcome {
+        room_id: [0x21; 32],
+        treaty: vec![0xa0],
+        aps: vec![vec![0xaa; 32]],
+        welcome: vec![0xbb; 8],
+        join_cursors: vec![([0x01; 32], 5), ([0x02; 32], 0)],
+    };
+    println!("room_welcome = {}", hex(&welcome.to_bytes().unwrap()));
+    println!(
+        "join_cursors = {}",
+        welcome
+            .join_cursors
+            .iter()
+            .map(|(writer, seq)| format!("{:02x}:{seq}", writer[0]))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    let device = DeviceAdd {
+        device_pub: [0x31; 32],
+        device_cert: vec![0xcc; 16],
+        hint: Some(vec![0xdd; 4]),
+        key_package: Some(vec![0xee; 9]),
+    };
+    println!("device_add = {}", hex(&device.to_bytes().unwrap()));
+    println!();
+}
+
 fn http_possession_vectors() {
-    use ao_runtime::wire::{Challenge, Proof, Ticket, REF_NONCE};
+    use ao_core::wire::{Challenge, Proof, Ticket, REF_NONCE};
 
     let ap = SigningKey::from_bytes(&[0x11; 32]);
     let device = SigningKey::from_bytes(&[0x22; 32]);
@@ -1084,7 +1389,14 @@ fn http_possession_vectors() {
     let now = 1_767_225_600u64;
 
     println!("[http_possession]");
-    let challenge = Challenge::new([0x33; 32], now, ap_id);
+    let mut challenge = Challenge::new([0x33; 32], now, ap_id);
+    challenge.sign(&ap).unwrap();
+    println!(
+        "challenge_unsigned = {}",
+        hex(&challenge.unsigned_bytes().unwrap())
+    );
+    println!("challenge_sig = {}", hex(&challenge.sig));
+    println!("challenge_verifies = {}", challenge.verify(&ap_id));
     println!(
         "challenge = {}",
         hex(&challenge.to_frame().unwrap().encode().unwrap())
@@ -1128,8 +1440,16 @@ fn constants() {
     for k in [1u64, 3, 5, 7, 9] {
         println!("quorum_{k} = {}", ao_core::quorum(k));
     }
-    println!("event_version = 0");
+    println!("event_version = 1");
     println!("event_id = sha256(canonical(event without key 7))");
+    println!("rbsr_threshold = {}", ao_core::rbsr::THRESHOLD);
+    println!("rbsr_fingerprint = sha256(sum32_le(sha256(writer||seq_be)) || varint(count))[0..16]");
+    println!("frame_reconcile = 24");
+    println!("frame_reconcile_reply = 25");
+    println!("frame_join = 26");
+    println!("frame_join_reply = 27");
+    println!("frame_room_sync = 28");
+    println!("frame_room_sync_reply = 29");
     println!("leaf_hash = sha256(0x00 || data)");
     println!("node_hash = sha256(0x01 || left || right)");
     println!("empty_root = {}", hex(&merkle::mth(&[])));

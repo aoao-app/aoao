@@ -102,6 +102,33 @@ fn hello_without_proof_only_gets_a_challenge() {
 }
 
 #[test]
+fn challenge_is_signed_by_the_access_point_identity() {
+    let ap = ap();
+    let (cert, _) = device(2, 3);
+    let frame = first_frame(&ap.handle_frames(&encode_frames(&[hello(&cert)])));
+    let challenge = Challenge::from_frame(&frame).unwrap();
+
+    assert_eq!(challenge.ap_id, ap.ap_id);
+    assert_ne!(
+        challenge.sig, [0u8; 64],
+        "the HTTP server identity must be verifiable, not TOFU (§16 G12)"
+    );
+    assert!(
+        challenge.verify(&ap.ap_id),
+        "sig verifies under the ap_id the access point advertises"
+    );
+    // A different key cannot stand in for the access point.
+    let impostor = SigningKey::from_bytes(&[4u8; 32])
+        .verifying_key()
+        .to_bytes();
+    assert!(!challenge.verify(&impostor));
+    // Tampering with a signed field breaks the signature.
+    let mut moved = challenge.clone();
+    moved.ap_time += 1;
+    assert!(!moved.verify(&ap.ap_id));
+}
+
+#[test]
 fn proof_signed_by_another_key_is_rejected() {
     let ap = ap();
     let (cert, _) = device(2, 3);

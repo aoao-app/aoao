@@ -20,6 +20,11 @@ use crate::treaty::Treaty;
 pub const KIND_COMMIT: u64 = 2;
 pub const KIND_POLICY: u64 = 3;
 pub const KIND_ARCHIVE: u64 = 14;
+/// Welcome direct message to a newly added member (§5.2, decision 69).
+pub const KIND_ROOM_WELCOME: u64 = 21;
+/// Device enrolment in a room log (decision 75). The event signature is the
+/// identity's authorization; the payload carries no second signature.
+pub const KIND_DEVICE_ADD: u64 = 24;
 
 pub const ARCHIVE_READONLY: u64 = 0;
 pub const ARCHIVE_FROZEN: u64 = 1;
@@ -189,6 +194,176 @@ impl Archive {
             &self.sig,
         )
         .map_err(|_| Error::BadField("archive signature"))
+    }
+}
+
+/// `room_welcome` payload (§5.2 kind 21, §8.3, decision 69).
+///
+/// Field 5 was added after the first welcome encoding; decoding stays tolerant
+/// when it is absent (empty cursor list), while encoding always writes it.
+/// Fields 0..3 keep the original welcome shape so existing senders remain
+/// readable. Field 4 is reserved and never written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomWelcome {
+    pub room_id: [u8; 32],
+    /// Canonical latest treaty bytes.
+    pub treaty: Vec<u8>,
+    /// Entry access-point endpoint hints.
+    pub aps: Vec<Vec<u8>>,
+    /// MLS Welcome message bytes.
+    pub welcome: Vec<u8>,
+    /// Room watermarks at the commit that added the member: `(writer, next
+    /// seq)`. The client uses them as its initial `ROOM_PULL` cursors so it
+    /// does not request pre-join history (§8.3).
+    pub join_cursors: Vec<([u8; 32], u64)>,
+}
+
+impl RoomWelcome {
+    pub fn to_value(&self) -> Value {
+        Value::int_map(vec![
+            (0, Value::Bytes(self.room_id.to_vec())),
+            (1, Value::Bytes(self.treaty.clone())),
+            (2, bytes_vec_value(&self.aps)),
+            (3, Value::Bytes(self.welcome.clone())),
+            (5, cursor_pairs_value(&self.join_cursors)),
+        ])
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.to_value())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(bytes)?;
+        Ok(Self {
+            room_id: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("room_id"))?)?,
+            treaty: v
+                .get(1)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("treaty"))?
+                .to_vec(),
+            aps: bytes_vec_from(v.get(2), "aps")?,
+            welcome: v
+                .get(3)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("welcome"))?
+                .to_vec(),
+            join_cursors: match v.get(5) {
+                None => Vec::new(),
+                Some(cursors) => cursor_pairs_from(cursors)?,
+            },
+        })
+    }
+}
+
+/// `device_add` payload (§5.2 kind 24, decision 75).
+///
+/// A device addition is a normal signed room event: the event's `writer` and
+/// embedded `device_cert` are the identity authorization, so the payload does
+/// not carry a second signature. `hint` and `key_package` are optional so an
+/// older device can announce itself before it has either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAdd {
+    pub device_pub: [u8; 32],
+    /// Canonical DeviceCert bytes binding `device_pub` to the identity.
+    pub device_cert: Vec<u8>,
+    /// Endpoint hint bytes for direct delivery.
+    pub hint: Option<Vec<u8>>,
+    /// MLS KeyPackage bytes for adding this device to the room group.
+    pub key_package: Option<Vec<u8>>,
+}
+
+impl DeviceAdd {
+    pub fn to_value(&self) -> Value {
+        let mut entries = vec![
+            (0u64, Value::Bytes(self.device_pub.to_vec())),
+            (1, Value::Bytes(self.device_cert.clone())),
+        ];
+        if let Some(hint) = &self.hint {
+            entries.push((2, Value::Bytes(hint.clone())));
+        }
+        if let Some(key_package) = &self.key_package {
+            entries.push((3, Value::Bytes(key_package.clone())));
+        }
+        Value::int_map(entries)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
+        cbor::to_bytes(&self.to_value())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, cbor::Error> {
+        let v = cbor::decode(bytes)?;
+        Ok(Self {
+            device_pub: fixed32(v.get(0).ok_or(cbor::Error::UnsupportedType("device_pub"))?)?,
+            device_cert: v
+                .get(1)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("device_cert"))?
+                .to_vec(),
+            hint: optional_bytes(v.get(2), "hint")?,
+            key_package: optional_bytes(v.get(3), "key_package")?,
+        })
+    }
+}
+
+fn bytes_vec_value(items: &[Vec<u8>]) -> Value {
+    Value::Array(items.iter().cloned().map(Value::Bytes).collect())
+}
+
+fn bytes_vec_from(v: Option<&Value>, what: &'static str) -> Result<Vec<Vec<u8>>, cbor::Error> {
+    v.and_then(Value::as_array)
+        .ok_or(cbor::Error::UnsupportedType(what))?
+        .iter()
+        .map(|item| {
+            item.as_bytes()
+                .map(|b| b.to_vec())
+                .ok_or(cbor::Error::UnsupportedType(what))
+        })
+        .collect()
+}
+
+fn cursor_pairs_value(cursors: &[([u8; 32], u64)]) -> Value {
+    Value::Array(
+        cursors
+            .iter()
+            .map(|(writer, seq)| {
+                Value::Array(vec![Value::Bytes(writer.to_vec()), Value::Uint(*seq)])
+            })
+            .collect(),
+    )
+}
+
+fn cursor_pairs_from(v: &Value) -> Result<Vec<([u8; 32], u64)>, cbor::Error> {
+    v.as_array()
+        .ok_or(cbor::Error::UnsupportedType("join_cursors"))?
+        .iter()
+        .map(|pair| {
+            let arr = pair
+                .as_array()
+                .ok_or(cbor::Error::UnsupportedType("join_cursor pair"))?;
+            let writer = fixed32(
+                arr.first()
+                    .ok_or(cbor::Error::UnsupportedType("join_cursor writer"))?,
+            )?;
+            let seq = arr
+                .get(1)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("join_cursor seq"))?;
+            Ok((writer, seq))
+        })
+        .collect()
+}
+
+fn optional_bytes(v: Option<&Value>, what: &'static str) -> Result<Option<Vec<u8>>, cbor::Error> {
+    match v {
+        None => Ok(None),
+        Some(value) => Ok(Some(
+            value
+                .as_bytes()
+                .ok_or(cbor::Error::UnsupportedType(what))?
+                .to_vec(),
+        )),
     }
 }
 
@@ -407,14 +582,26 @@ mod tests {
     }
 
     fn event(kind: u64, payload: Vec<u8>, signer: &SigningKey) -> Decoded {
+        use crate::identity::DeviceCert;
+        let mut c = DeviceCert {
+            identity_pub: [0; 32],
+            device_pub: signer.verifying_key().to_bytes(),
+            scope: 0,
+            not_before: 0,
+            not_after: u64::MAX,
+            sig: [0; 64],
+        };
+        c.sign(&key(2)).unwrap();
         let mut e = Event {
-            version: 0,
+            version: 1,
             writer: [0; 32],
             seq: 0,
             parents: vec![],
             kind,
             payload,
             client_time: 0,
+            scope: [7; 32],
+            device_cert: c.to_bytes().unwrap(),
             sig: [0; 64],
         };
         e.sign(signer).unwrap();
@@ -582,6 +769,65 @@ mod tests {
         a.sig = key(2).sign(&a.unsigned_bytes().unwrap()).to_bytes();
         let ev = event(KIND_ARCHIVE, a.to_bytes().unwrap(), &key(2));
         assert_eq!(room.apply(&ev).unwrap_err(), Error::OwnerRequired);
+    }
+
+    #[test]
+    fn room_welcome_roundtrips_join_cursors_and_tolerates_absence() {
+        let welcome = RoomWelcome {
+            room_id: [0x21; 32],
+            treaty: vec![0xa0],
+            aps: vec![vec![0xaa; 32]],
+            welcome: vec![0xbb; 8],
+            join_cursors: vec![([0x01; 32], 5), ([0x02; 32], 0)],
+        };
+        let bytes = welcome.to_bytes().unwrap();
+        assert_eq!(RoomWelcome::from_bytes(&bytes).unwrap(), welcome);
+
+        // Field 5 absent: the original four-field welcome must still decode.
+        let legacy = cbor::to_bytes(&Value::int_map(vec![
+            (0, Value::Bytes(welcome.room_id.to_vec())),
+            (1, Value::Bytes(welcome.treaty.clone())),
+            (2, bytes_vec_value(&welcome.aps)),
+            (3, Value::Bytes(welcome.welcome.clone())),
+        ]))
+        .unwrap();
+        let decoded = RoomWelcome::from_bytes(&legacy).unwrap();
+        assert_eq!(decoded.join_cursors, Vec::new());
+        assert_eq!(decoded.room_id, welcome.room_id);
+
+        // Encoding always carries field 5.
+        let value = cbor::decode(&bytes).unwrap();
+        assert!(value.get(5).is_some());
+    }
+
+    #[test]
+    fn device_add_roundtrips_optional_fields() {
+        let full = DeviceAdd {
+            device_pub: [0x31; 32],
+            device_cert: vec![0xcc; 16],
+            hint: Some(vec![0xdd; 4]),
+            key_package: Some(vec![0xee; 9]),
+        };
+        assert_eq!(
+            DeviceAdd::from_bytes(&full.to_bytes().unwrap()).unwrap(),
+            full
+        );
+
+        let minimal = DeviceAdd {
+            hint: None,
+            key_package: None,
+            ..full.clone()
+        };
+        assert_eq!(
+            DeviceAdd::from_bytes(&minimal.to_bytes().unwrap()).unwrap(),
+            minimal
+        );
+    }
+
+    #[test]
+    fn new_kind_constants_match_the_spec_table() {
+        assert_eq!(KIND_ROOM_WELCOME, 21);
+        assert_eq!(KIND_DEVICE_ADD, 24);
     }
 
     #[test]

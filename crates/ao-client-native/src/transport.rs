@@ -66,6 +66,11 @@ impl NativeTransport {
         }
         let mut errors: Vec<String> = Vec::new();
         for carrier in carriers {
+            // Pin the expected AP identity for HTTP carriers before the first
+            // request, so CHALLENGE is verified instead of trusted (§16 G12).
+            if let Some(ap_id) = ep.ap_id {
+                self.wire.pin_ap(&carrier, ap_id);
+            }
             match f(&carrier) {
                 Ok(value) => return Ok(value),
                 Err(e) => {

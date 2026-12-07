@@ -66,14 +66,25 @@ fn room_storage_replays_treaty_and_events() {
     treaty.sign(&owner_key).unwrap();
     let room_id = treaty.room_id;
 
+    let mut cert = ao_core::identity::DeviceCert {
+        identity_pub: [0; 32],
+        device_pub: owner_device.verifying_key().to_bytes(),
+        scope: 0,
+        not_before: 0,
+        not_after: u64::MAX,
+        sig: [0; 64],
+    };
+    cert.sign(&owner_key).unwrap();
     let mut event = Event {
-        version: 0,
+        version: ao_core::event::EVENT_VERSION,
         writer: owner_device.verifying_key().to_bytes(),
         seq: 0,
         parents: Vec::new(),
         kind: 0,
         payload: b"ciphertext placeholder".to_vec(),
         client_time: NOW,
+        scope: room_id,
+        device_cert: cert.to_bytes().unwrap(),
         sig: [0; 64],
     };
     event.sign(&owner_device).unwrap();

@@ -6,53 +6,45 @@
 //! membership, seq continuity and archive gates, and they stamp events so the
 //! room can reach quorum (§7.2).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ao_core::event;
 use ao_core::finalize::{self, FinalizePayload};
 use ao_core::identity::DeviceCert;
 use ao_core::merkle;
 use ao_core::policy::{self, CommitPayload, PolicyPayload};
-use ao_core::treaty::Treaty;
+use ao_core::treaty::{Treaty, ROLE_ADMIN, ROLE_OWNER};
 use ao_core::ErrorCode;
 use ed25519_dalek::SigningKey;
+
+use crate::join::{self, InviteGrant, JoinApprove};
 
 #[derive(Default)]
 struct WriterLog {
     next: u64,
-    ids: HashSet<[u8; 32]>,
-    entries: Vec<RoomEntry>,
+    /// seq → (event id, raw). Sparse: holes are seq used on another channel
+    /// (direct message or another room), not corruption (§5.3).
+    entries: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
 }
 
-/// One stored event: (writer, seq, id, raw).
-type RoomEntry = ([u8; 32], u64, [u8; 32], Vec<u8>);
-
 impl WriterLog {
-    fn add(&mut self, writer: [u8; 32], seq: u64, id: [u8; 32], raw: Vec<u8>) -> Result<bool, u8> {
-        // A fresh log has no baseline: whatever seq arrives first defines it.
-        if self.entries.is_empty() {
-            self.ids.insert(id);
-            self.entries.push((writer, seq, id, raw));
-            self.next = seq + 1;
-            return Ok(true);
+    fn add(&mut self, seq: u64, id: [u8; 32], raw: Vec<u8>) -> Result<bool, u8> {
+        if let Some((existing, _)) = self.entries.get(&seq) {
+            return if *existing == id {
+                Ok(false)
+            } else {
+                Err(ErrorCode::SeqFork.as_u8())
+            };
         }
-        if seq > self.next {
-            return Err(ErrorCode::SeqGap.as_u8());
-        }
-        if seq < self.next {
-            return Ok(self.ids.contains(&id));
-        }
-        self.ids.insert(id);
-        self.entries.push((writer, seq, id, raw));
-        self.next = seq + 1;
+        self.entries.insert(seq, (id, raw));
+        self.next = self.next.max(seq + 1);
         Ok(true)
     }
 
     fn since(&self, cursor: u64) -> Vec<Vec<u8>> {
         self.entries
-            .iter()
-            .filter(|(_, seq, _, _)| *seq >= cursor)
-            .map(|(_, _, _, raw)| raw.clone())
+            .range(cursor..)
+            .map(|(_, (_, raw))| raw.clone())
             .collect()
     }
 }
@@ -70,6 +62,13 @@ pub struct RoomStore {
     archived: Option<u64>,
     /// Merkle checkpoint kept after a room's events are purged by retention.
     checkpoint: Option<(u64, [u8; 32])>,
+    /// token_hash → grant, from kind=6 events signed by an owner or admin.
+    grants: HashMap<[u8; 32], InviteGrant>,
+    /// token hashes withdrawn by kind=10 (§10.2).
+    revoked: HashSet<[u8; 32]>,
+    /// Request ids an approver approved (kind 8) or rejected (kind 9).
+    approved: HashSet<[u8; 32]>,
+    rejected: HashSet<[u8; 32]>,
 }
 
 pub struct PushOutcome {
@@ -90,6 +89,10 @@ impl RoomStore {
             policies: HashMap::new(),
             archived: None,
             checkpoint: None,
+            grants: HashMap::new(),
+            revoked: HashSet::new(),
+            approved: HashSet::new(),
+            rejected: HashSet::new(),
         }
     }
 
@@ -109,6 +112,37 @@ impl RoomStore {
         self.treaty.is_member(identity)
     }
 
+    /// Role the current treaty gives `identity`, if it is a member.
+    pub fn role_of(&self, identity: &[u8; 32]) -> Option<u64> {
+        self.treaty.role_of(identity)
+    }
+
+    /// Is `ap_id` delegated for this room (§6.1 `access_points`)? Only these
+    /// access points may sync the room log between themselves (§16 G8).
+    pub fn ap_delegated(&self, ap_id: &[u8; 32]) -> bool {
+        self.treaty.access_points.iter().any(|a| &a.ap_id == ap_id)
+    }
+
+    /// The grant registered for `token_hash`, if an owner or admin signed one.
+    pub fn invite_grant(&self, token_hash: &[u8; 32]) -> Option<&InviteGrant> {
+        self.grants.get(token_hash)
+    }
+
+    /// Was the token withdrawn by an `invite_revoke` (kind 10)?
+    pub fn invite_revoked(&self, token_hash: &[u8; 32]) -> bool {
+        self.revoked.contains(token_hash)
+    }
+
+    /// Did an approver approve this request id?
+    pub fn join_approved(&self, request_id: &[u8; 32]) -> bool {
+        self.approved.contains(request_id)
+    }
+
+    /// Did an approver reject this request id?
+    pub fn join_rejected(&self, request_id: &[u8; 32]) -> bool {
+        self.rejected.contains(request_id)
+    }
+
     pub fn push(
         &mut self,
         identity: &[u8; 32],
@@ -123,6 +157,7 @@ impl RoomStore {
             rejected: Vec::new(),
             stored: Vec::new(),
         };
+        let mut changed = false;
         for raw in events {
             let decoded = match event::decode_and_verify(raw) {
                 Ok(d) => d,
@@ -138,6 +173,12 @@ impl RoomStore {
                 out.rejected.push(ErrorCode::UnknownWriter.as_u8() as u64);
                 continue;
             }
+            // §5.1 v1: an event is bound to exactly one scope. Accepting an
+            // event under a different scope would make cross-room replay work.
+            if decoded.event.scope != self.treaty.room_id {
+                out.rejected.push(ErrorCode::BadEncoding.as_u8() as u64);
+                continue;
+            }
             if let Some(mode) = self.archived {
                 if mode == 1 {
                     out.rejected.push(ErrorCode::Archived.as_u8() as u64);
@@ -149,7 +190,7 @@ impl RoomStore {
                 out.rejected.push(ErrorCode::UnsupportedKind.as_u8() as u64);
                 continue;
             }
-            self.devices.insert(decoded.event.writer, *identity);
+            self.devices.insert(decoded.event.writer, decoded.author);
             if kind == 3 {
                 if let Err(code) = self.apply_policy(&decoded, identity) {
                     out.rejected.push(code as u64);
@@ -163,14 +204,9 @@ impl RoomStore {
                 }
             }
             let log = self.logs.entry(decoded.event.writer).or_default();
-            match log.add(
-                decoded.event.writer,
-                decoded.event.seq,
-                decoded.id,
-                raw.clone(),
-            ) {
+            match log.add(decoded.event.seq, decoded.id, raw.clone()) {
                 Ok(true) => {
-                    self.tree.append(raw);
+                    changed = true;
                     out.accepted.push((decoded.event.writer, decoded.event.seq));
                     out.stored
                         .push((decoded.id, raw.clone(), self.treaty.epoch));
@@ -180,10 +216,19 @@ impl RoomStore {
                     if kind == 14 {
                         self.note_archive(&decoded);
                     }
+                    // Invite control events (6/8/9/10) only count when an owner
+                    // or admin signed them, so this runs after the signature
+                    // gate above and never for a rejected event.
+                    if matches!(kind, 6 | 8 | 9 | 10) {
+                        self.note_control(&decoded);
+                    }
                 }
                 Ok(false) => {}
                 Err(code) => out.rejected.push(code as u64),
             }
+        }
+        if changed {
+            self.rebuild_tree();
         }
         Ok(out)
     }
@@ -197,6 +242,10 @@ impl RoomStore {
         if !self.treaty.is_member(identity) {
             return Err(ErrorCode::NotMember.as_u8());
         }
+        Ok(self.collect_since(cursors))
+    }
+
+    fn collect_since(&self, cursors: &[([u8; 32], u64)]) -> Vec<Vec<u8>> {
         let map: HashMap<[u8; 32], u64> = cursors.iter().copied().collect();
         let mut out = Vec::new();
         let mut writers: Vec<&[u8; 32]> = self.logs.keys().collect();
@@ -205,7 +254,7 @@ impl RoomStore {
             let cursor = map.get(writer).copied().unwrap_or(0);
             out.extend(self.logs[writer].since(cursor));
         }
-        Ok(out)
+        out
     }
 
     /// Number of distinct access points that stamped `event_id`.
@@ -271,13 +320,15 @@ impl RoomStore {
         };
         let bytes = payload.to_bytes().map_err(|e| e.to_string())?;
         let mut ev = event::Event {
-            version: 0,
+            version: event::EVENT_VERSION,
             writer: device.verifying_key().to_bytes(),
             seq,
             parents: Vec::new(),
             kind: 11,
             payload: bytes,
             client_time,
+            scope: self.treaty.room_id,
+            device_cert: cert.to_bytes().map_err(|e| e.to_string())?,
             sig: [0; 64],
         };
         ev.sign(device).map_err(|e| e.to_string())?;
@@ -287,15 +338,11 @@ impl RoomStore {
             .map_err(|e| format!("{e:?}"))?;
         let decoded = event::decode_and_verify(&raw).map_err(|e| format!("{e:?}"))?;
         self.note_finalize_payload(&payload);
-        self.tree.append(&raw);
         let writer = device.verifying_key().to_bytes();
         let log = self.logs.entry(writer).or_default();
-        if log.entries.is_empty() {
-            log.next = seq;
-        }
-        log.ids.insert(decoded.id);
-        log.entries.push((writer, seq, decoded.id, raw.clone()));
-        log.next = seq + 1;
+        log.add(seq, decoded.id, raw.clone())
+            .map_err(|e| e.to_string())?;
+        self.rebuild_tree();
         Ok(raw)
     }
 
@@ -327,6 +374,64 @@ impl RoomStore {
         }
     }
 
+    /// Track the four invite control events (§10.2–§10.4). Each one only takes
+    /// effect when the signer carries the power it needs: a grant or a revoke
+    /// from a plain member is ignored, and so is an approval from somebody the
+    /// treaty does not name as an approver.
+    fn note_control(&mut self, decoded: &event::Decoded) {
+        let role = self.treaty.role_of(&decoded.author);
+        let owner_or_admin = matches!(role, Some(ROLE_OWNER) | Some(ROLE_ADMIN));
+        match decoded.event.kind {
+            6 => {
+                if !owner_or_admin {
+                    return;
+                }
+                if let Some(grant) = InviteGrant::from_bytes(&decoded.event.payload) {
+                    // The payload names its issuer; it has to be the signer.
+                    if grant.issuer == decoded.author {
+                        self.grants.insert(grant.token_hash, grant);
+                    }
+                }
+            }
+            8 => {
+                let approver =
+                    owner_or_admin || self.treaty.join_policy.approvers.contains(&decoded.author);
+                if !approver {
+                    return;
+                }
+                if let Some(a) = JoinApprove::from_bytes(&decoded.event.payload) {
+                    self.approved.insert(a.request_id);
+                }
+            }
+            9 => {
+                let approver =
+                    owner_or_admin || self.treaty.join_policy.approvers.contains(&decoded.author);
+                if !approver {
+                    return;
+                }
+                if let Some(id) = join::reject_request_id(&decoded.event.payload) {
+                    self.rejected.insert(id);
+                }
+            }
+            10 => {
+                if !owner_or_admin {
+                    return;
+                }
+                if let Some(hash) = join::revoked_token_hash(&decoded.event.payload) {
+                    self.revoked.insert(hash);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Room catch-up for a delegated access point (§16 G8, decision 73). Same
+    /// cursors as `since`, but the caller is an access point rather than a
+    /// member, so membership is checked by the caller against `access_points`.
+    pub fn sync_since(&self, cursors: &[([u8; 32], u64)]) -> Vec<Vec<u8>> {
+        self.collect_since(cursors)
+    }
+
     /// Rebuild state from storage: events were verified when accepted, so
     /// replay only restores logs, the Merkle tree and the stamp archive.
     pub fn replay_event(&mut self, raw: &[u8]) -> bool {
@@ -334,25 +439,37 @@ impl RoomStore {
             return false;
         };
         let log = self.logs.entry(decoded.event.writer).or_default();
-        if log
-            .add(
-                decoded.event.writer,
-                decoded.event.seq,
-                decoded.id,
-                raw.to_vec(),
-            )
-            .is_err()
-        {
-            return false;
+        match log.add(decoded.event.seq, decoded.id, raw.to_vec()) {
+            Ok(true) => {}
+            _ => return false,
         }
-        self.tree.append(raw);
         if decoded.event.kind == 11 {
             self.note_finalize(&decoded);
         }
         if decoded.event.kind == 14 {
             self.note_archive(&decoded);
         }
+        if matches!(decoded.event.kind, 6 | 8 | 9 | 10) {
+            self.note_control(&decoded);
+        }
+        // The certificate travels inside the event, so the writer→identity
+        // binding survives restarts without extra storage.
+        self.devices.insert(decoded.event.writer, decoded.author);
         true
+    }
+
+    /// Recompute the Merkle tree over (writer, seq) order. Events may arrive
+    /// out of order (§5.3), so the tree is never built in insertion order.
+    pub fn rebuild_tree(&mut self) {
+        let mut items: Vec<([u8; 32], u64, Vec<u8>)> = Vec::new();
+        for (writer, log) in &self.logs {
+            for (seq, (_, raw)) in &log.entries {
+                items.push((*writer, *seq, raw.clone()));
+            }
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let data: Vec<Vec<u8>> = items.into_iter().map(|(_, _, raw)| raw).collect();
+        self.tree = merkle::Tree::from_data(&data);
     }
 
     /// A policy event carries the full revised treaty and must come from the

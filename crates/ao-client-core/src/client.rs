@@ -4,13 +4,14 @@
 //! command methods, a timer calls [`Client::tick`]. No thread, timer or socket
 //! is created in this file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ao_core::cbor::Value;
 use ao_core::credentials::Redirect;
 use ao_core::event::{self, Decoded, Event, EventRef};
 use ao_core::identity::{self, DeviceCert};
+use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::session::{
     session_id, ContactCard, SessionAnswer, SessionOffer, ANSWER_CONFLICT, ANSWER_OK, ANSWER_STALE,
     ANSWER_UNREACHABLE, KIND_SESSION_ANSWER, KIND_SESSION_OFFER,
@@ -43,6 +44,9 @@ pub const KIND_SEALED: u64 = 30;
 /// Room event carrying an MLS commit: existing members merge it so their epoch
 /// follows add/remove. It is the MLS message itself, not a sealed body.
 pub const KIND_COMMIT: u64 = 31;
+/// Device declaration in the room log (§5.2 kind 24, §16 G3): the payload is a
+/// [`DeviceAdd`] binding `device_pub` to the writer's identity.
+pub const KIND_DEVICE_ADD: u64 = 24;
 
 const IDENTITY_SEED: &str = "identity";
 const DEVICE_SEED: &str = "device";
@@ -59,6 +63,9 @@ const ATTACHMENT_TTL: u64 = 30 * 86_400;
 const REDIRECT_TTL: u64 = 30 * 86_400;
 /// Outstanding session-offer nonce, keyed per peer.
 const META_SESSION_NONCE: &str = "session.nonce.";
+/// Per-room pull lower bound learned from a welcome (§8.3 / §16 G4), keyed by
+/// room id: `[(writer, next_seq)]` the newcomer must not pull below.
+const META_JOIN_CURSORS: &str = "room.join_cursors.";
 /// After this many attempts the outbox slows down to hourly retries instead of
 /// dropping the event: an unreachable peer is a terminal state, not data loss.
 const MAX_FAST_ATTEMPTS: u32 = 12;
@@ -83,6 +90,10 @@ pub enum ClientError {
     /// Room is frozen: every event kind is refused until the owner unfreezes.
     Archived,
     NotMember,
+    /// The event's signed scope is not the log it arrived in (§5.1). Such an
+    /// event is dropped instead of stored: one signed event cannot be replayed
+    /// into another room or session.
+    WrongScope,
     /// Carrier failure for an operation whose outcome is not an event push.
     Transport(String),
 }
@@ -97,6 +108,7 @@ impl std::fmt::Display for ClientError {
             ClientError::NoRoom(id) => write!(f, "no room {}", hex(id)),
             ClientError::Archived => write!(f, "room archived"),
             ClientError::NotMember => write!(f, "not a member"),
+            ClientError::WrongScope => write!(f, "event scope mismatch"),
             ClientError::Transport(what) => write!(f, "transport: {what}"),
         }
     }
@@ -164,6 +176,32 @@ pub struct RoomMessage {
     pub body: Vec<u8>,
     /// False when the payload could not be opened (no group / bad ciphertext).
     pub opened: bool,
+}
+
+/// One device registered in a room by a kind 24 `device_add` (§5.2, §16 G3).
+/// The table is rebuilt from the room log on demand; there is no device table
+/// in storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomDevice {
+    /// Identity the device belongs to.
+    pub member: host::Key32,
+    pub device: host::Key32,
+    /// Endpoint hint the device announced for direct delivery, when present.
+    pub hint: Option<Vec<u8>>,
+    /// MLS KeyPackage carried by the announcement, so the owner can add this
+    /// device to the room group without a fresh contact card.
+    pub key_package: Option<Vec<u8>>,
+}
+
+/// Outcome of removing one identity (§16 G3): what was sent, and what the
+/// device table and MLS covered.
+#[derive(Clone, Debug)]
+pub struct MemberRemoval {
+    pub outcome: SendOutcome,
+    /// Devices enumerated for the identity from the room log.
+    pub devices: Vec<host::Key32>,
+    /// MLS leaves removed by the one commit (0 when the identity had no leaf).
+    pub leaves: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -543,7 +581,8 @@ impl Client {
         now: u64,
     ) -> Result<SendOutcome> {
         let targets = self.targets_for(&to)?;
-        let (raw, decoded) = self.make_event(kind, payload, None, now)?;
+        let scope = ao_core::session::session_id(&self.member, &to);
+        let (raw, decoded) = self.make_event(kind, payload, scope, None, now)?;
         let delivery = self.deliver(&to, &raw, &targets, now);
 
         if delivery.accepted > 0 {
@@ -672,7 +711,14 @@ impl Client {
             out.sources += 1;
             for raw in frames {
                 if let Ok(d) = event::decode_and_verify(&raw) {
-                    let applied = self.absorb(&d, None, now)? == Append::Applied;
+                    let applied = match self.absorb(&d, None, now) {
+                        Ok(Append::Applied) => true,
+                        Ok(_) => false,
+                        // §5.1: a direct event must be scoped to the session
+                        // between its author and us; anything else is dropped.
+                        Err(ClientError::WrongScope) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if applied {
                         out.applied += 1;
                     }
@@ -785,9 +831,11 @@ impl Client {
             }
         }
         // Hand each new member its welcome over the direct channel; it carries
-        // the treaty too, so the invitee needs no separate bootstrap.
+        // the treaty and the join cursors too, so the invitee needs no separate
+        // bootstrap and knows where its own history starts (§8.3).
+        let join_cursors = self.storage.room_writers(&room_id)?;
         for (to, welcome) in welcomes {
-            let payload = welcome_payload(room_id, &raw, ap_endpoints, &welcome);
+            let payload = welcome_payload(room_id, &raw, ap_endpoints, &welcome, &join_cursors);
             let _ = self.send(to, KIND_ROOM_WELCOME, payload, now);
         }
         Ok(created)
@@ -891,7 +939,8 @@ impl Client {
         } else {
             (kind, payload.clone())
         };
-        let (raw, decoded) = self.make_event(outer_kind, outer_payload, Some(room_id), now)?;
+        let (raw, decoded) =
+            self.make_event(outer_kind, outer_payload, room_id, Some(room_id), now)?;
         // Cache the outgoing plaintext: the sender reads its own history from
         // the cache instead of reopening its own ciphertext.
         let _ = self.storage.set_meta(
@@ -959,7 +1008,7 @@ impl Client {
         let ordered = self.rank_room_sources(room_id, &targets, &cert);
         out.primary = ordered.first().cloned();
 
-        let cursors = self.storage.room_writers(&room_id)?;
+        let cursors = self.room_pull_cursors(&room_id)?;
         for target in &ordered {
             let ep = Endpoint::from_hint(target);
             let pull = RoomPull {
@@ -1003,7 +1052,15 @@ impl Client {
                 {
                     out.treaty_updates += 1;
                 }
-                let applied = self.absorb(&d, Some(room_id), now)? == Append::Applied;
+                let applied = match self.absorb(&d, Some(room_id), now) {
+                    Ok(Append::Applied) => true,
+                    Ok(_) => false,
+                    // §5.1: the signed scope fixes the log. An event delivered
+                    // into the wrong room is dropped, not stored and not fatal
+                    // — one bad delivery cannot stop the rest of the pull.
+                    Err(ClientError::WrongScope) => continue,
+                    Err(e) => return Err(e),
+                };
                 if applied {
                     out.applied += 1;
                 }
@@ -1055,20 +1112,58 @@ impl Client {
         Some(parsed)
     }
 
-    /// Accept a room welcome (§8.3): register the treaty it carries and join
-    /// the MLS group, so this client can read the room right away.
+    /// Accept a room welcome (§8.3): register the treaty it carries, persist the
+    /// join cursors it carries, and join the MLS group so this client can read
+    /// the room right away.
+    ///
+    /// §16 G4: `join_cursors` are the per-writer watermarks at the commit that
+    /// added this device. They become the `room_pull` floor, so a first pull
+    /// never asks for history from before the join and never receives it.
     fn accept_room_welcome(&mut self, payload: &[u8]) -> Result<()> {
-        let v = ao_core::cbor::decode(payload).map_err(protocol)?;
-        let room_id = bytes32_of(&v, 0)?;
-        let treaty_raw = bytes_of(&v, 1)?;
-        let aps = list_of(&v, 2)?;
-        let welcome = bytes_of(&v, 3)?;
-        let treaty = Treaty::from_bytes(&treaty_raw).map_err(protocol)?;
-        self.register_room(&treaty, &aps)?;
-        let group = ao_mls::Group::join(&self.mls.provider, &self.mls.identity, &welcome)
+        let welcome = RoomWelcome::from_bytes(payload).map_err(protocol)?;
+        let treaty = Treaty::from_bytes(&welcome.treaty).map_err(protocol)?;
+        if treaty.room_id != welcome.room_id {
+            return Err(protocol("welcome room id does not match its treaty"));
+        }
+        self.register_room(&treaty, &welcome.aps)?;
+        // Only a device that is not yet in the group may lower its cursors to
+        // the join point. An existing device of the same identity also receives
+        // the welcome (the inbox is per identity) and must keep pulling its own
+        // backlog; taking the floor would skip history it is entitled to.
+        if !self.has_group(&welcome.room_id) && !welcome.join_cursors.is_empty() {
+            self.storage.set_meta(
+                &join_cursors_key(&welcome.room_id),
+                &encode_cursors(&welcome.join_cursors),
+            )?;
+        }
+        let group = ao_mls::Group::join(&self.mls.provider, &self.mls.identity, &welcome.welcome)
             .map_err(protocol)?;
-        self.group_put(room_id, group)?;
+        self.group_put(welcome.room_id, group)?;
         Ok(())
+    }
+
+    /// Per-writer pull floor this client learned from its welcome, empty when
+    /// the room was joined without one.
+    pub fn room_join_cursors(&self, room_id: host::Key32) -> Result<Vec<(host::Key32, u64)>> {
+        Ok(self
+            .storage
+            .meta(&join_cursors_key(&room_id))?
+            .map(|v| decode_cursors(&v))
+            .unwrap_or_default())
+    }
+
+    /// Cursors for one `ROOM_PULL`: actual progress per writer, raised to the
+    /// join floor where the newcomer has no progress yet (§8.3).
+    fn room_pull_cursors(&self, room_id: &host::Key32) -> Result<Vec<(host::Key32, u64)>> {
+        let mut merged: HashMap<host::Key32, u64> =
+            self.storage.room_writers(room_id)?.into_iter().collect();
+        for (writer, floor) in self.room_join_cursors(*room_id)? {
+            let next = merged.entry(writer).or_insert(0);
+            *next = (*next).max(floor);
+        }
+        let mut out: Vec<(host::Key32, u64)> = merged.into_iter().collect();
+        out.sort_by_key(|(writer, _)| *writer);
+        Ok(out)
     }
 
     /// Adopt an owner-signed treaty revision pulled from the room log (§6.3).
@@ -1154,6 +1249,7 @@ impl Client {
             let (raw, _) = self.make_event(
                 KIND_POLICY,
                 policy.to_bytes().map_err(protocol)?,
+                room_id,
                 Some(room_id),
                 now,
             )?;
@@ -1163,8 +1259,13 @@ impl Client {
         // Broadcast the commit so existing members merge it and follow the
         // epoch; a welcome alone would leave them decrypting with stale keys.
         let cert = self.device_cert(now)?;
-        let (commit_raw, _) =
-            self.make_event(KIND_COMMIT, commit.commit.clone(), Some(room_id), now)?;
+        let (commit_raw, _) = self.make_event(
+            KIND_COMMIT,
+            commit.commit.clone(),
+            room_id,
+            Some(room_id),
+            now,
+        )?;
         announcements.push(commit_raw);
         for target in &aps {
             let ep = Endpoint::from_hint(target);
@@ -1176,7 +1277,10 @@ impl Client {
             let _ = self.transport.room_push(&ep, &cert, &push);
         }
 
-        let payload = welcome_payload(room_id, &revised, &aps, &commit.welcome);
+        // §8.3 / §16 G4: the newcomer starts at the watermarks the commit left
+        // behind, so its first pull cannot reach pre-join history.
+        let join_cursors = self.storage.room_writers(&room_id)?;
+        let payload = welcome_payload(room_id, &revised, &aps, &commit.welcome, &join_cursors);
         self.send(member, KIND_ROOM_WELCOME, payload, now)
     }
 
@@ -1190,6 +1294,23 @@ impl Client {
         member: host::Key32,
         now: u64,
     ) -> Result<SendOutcome> {
+        Ok(self.remove_identity(room_id, member, now)?.outcome)
+    }
+
+    /// Remove one identity and report what the device table and MLS covered
+    /// (§16 G3). `remove_member` is the send-outcome view of the same call.
+    ///
+    /// Devices are enumerated from the room log's kind 24 rows; because an MLS
+    /// credential carries the identity, one `Group::remove` drops a leaf per
+    /// device in a single commit. An identity with no kind 24 rows takes the
+    /// pre-G3 single-device path: presence is checked in the group and removed
+    /// the same way.
+    pub fn remove_identity(
+        &mut self,
+        room_id: host::Key32,
+        member: host::Key32,
+        now: u64,
+    ) -> Result<MemberRemoval> {
         let room = self
             .storage
             .room(&room_id)?
@@ -1208,15 +1329,28 @@ impl Client {
             return Err(protocol("not a member of this room"));
         }
         let aps = self.room_targets(&room_id)?;
+        let devices: Vec<host::Key32> = self
+            .room_devices(room_id)?
+            .into_iter()
+            .filter(|d| d.member == member)
+            .map(|d| d.device)
+            .collect();
 
         // MLS first: without the commit the removed member keeps the epoch keys.
         // A member who never made it into the group (no KeyPackage when added)
         // has nothing to remove; the treaty revision is the whole change.
         let mut commit: Option<Vec<u8>> = None;
+        let mut leaves = 0usize;
         if self.has_group(&room_id) {
             let mut group = self.group_take(room_id)?;
-            let in_group = group.members().contains(&member);
-            let removed = if in_group {
+            leaves = group
+                .members()
+                .iter()
+                .filter(|identity| **identity == member)
+                .count();
+            let removed = if leaves > 0 {
+                // One commit removes every leaf whose credential is `member`:
+                // one per device from the table that had joined the group.
                 group.remove(&self.mls.provider, &self.mls.identity, &member)
             } else {
                 Ok(ao_mls::Commit {
@@ -1249,12 +1383,13 @@ impl Client {
         let (policy_raw, decoded) = self.make_event(
             KIND_POLICY,
             policy.to_bytes().map_err(protocol)?,
+            room_id,
             Some(room_id),
             now,
         )?;
         let mut announcements = vec![policy_raw];
         if let Some(c) = commit {
-            let (commit_raw, _) = self.make_event(KIND_COMMIT, c, Some(room_id), now)?;
+            let (commit_raw, _) = self.make_event(KIND_COMMIT, c, room_id, Some(room_id), now)?;
             announcements.push(commit_raw);
         }
 
@@ -1294,7 +1429,7 @@ impl Client {
         } else {
             None
         };
-        Ok(SendOutcome {
+        let outcome = SendOutcome {
             event_id: decoded.id,
             local_id,
             state: if accepted > 0 {
@@ -1306,6 +1441,11 @@ impl Client {
             attempted,
             rejected,
             errors,
+        };
+        Ok(MemberRemoval {
+            outcome,
+            devices,
+            leaves,
         })
     }
 
@@ -1315,29 +1455,202 @@ impl Client {
         room_id: host::Key32,
         limit: usize,
     ) -> Result<Vec<RoomMessage>> {
-        let rows = self.storage.room_events(&room_id, limit)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Ok(d) = event::decode_and_verify(&row.raw) else {
-                out.push(RoomMessage {
-                    writer: row.writer,
-                    seq: row.seq,
-                    event_id: row.id,
-                    kind: row.kind,
-                    body: Vec::new(),
-                    opened: false,
-                });
+        // §16 G10: causal order, not (writer, seq) dictionary order. A reply
+        // must follow the message it answers even when its writer prefix sorts
+        // lower; concurrent events are broken by the same key on every node.
+        let entries = self.room_log_entries(room_id)?;
+        let present: HashSet<(host::Key32, u64)> = entries
+            .iter()
+            .filter_map(|e| e.decoded.as_ref().map(|d| (d.event.writer, d.event.seq)))
+            .collect();
+        let mut decoded: Vec<Decoded> = entries.iter().filter_map(|e| e.decoded.clone()).collect();
+        // §5.3: seq is device-wide, so a room log has holes where another
+        // channel used a seq. A parent outside this log is not missing data —
+        // it is out of view — and only edges to visible events can order what
+        // is displayed. Leaving those refs in would taint every event whose
+        // parent was a direct message and push it to the end of the timeline.
+        for event in &mut decoded {
+            event
+                .event
+                .parents
+                .retain(|parent| present.contains(&(parent.writer, parent.seq)));
+        }
+        let order = ao_core::order::linearize(&decoded);
+        let mut by_id: HashMap<host::Key32, usize> = HashMap::with_capacity(decoded.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.decoded.is_some() {
+                by_id.insert(entry.row.id, index);
+            }
+        }
+        let mut out: Vec<RoomMessage> = Vec::with_capacity(entries.len());
+        for id in &order {
+            if let Some(&index) = by_id.get(id) {
+                out.push(room_message(&entries[index]));
+            }
+        }
+        // Rows that failed verification cannot take part in the causal order;
+        // keep them visible after the ordered prefix rather than hiding them.
+        for entry in entries.iter().filter(|e| e.decoded.is_none()) {
+            out.push(room_message(entry));
+        }
+        if out.len() > limit {
+            out.drain(..out.len() - limit);
+        }
+        Ok(out)
+    }
+
+    /// The member→devices table of one room, rebuilt from kind 24 events in the
+    /// room log (§16 G3). No separate storage table exists: the log is the
+    /// source, so a device list heals as soon as the log does.
+    ///
+    /// Only announcements whose embedded certificate binds `device_pub` to the
+    /// event's author are kept; a forged row is ignored, not surfaced.
+    pub fn room_devices(&mut self, room_id: host::Key32) -> Result<Vec<RoomDevice>> {
+        let entries = self.room_log_entries(room_id)?;
+        let mut table: HashMap<(host::Key32, host::Key32), RoomDevice> = HashMap::new();
+        for entry in &entries {
+            let (Some(decoded), Some((KIND_DEVICE_ADD, body))) = (&entry.decoded, &entry.inner)
+            else {
                 continue;
             };
-            let opened = self.open_inner(room_id, &d.event, row.id);
-            out.push(RoomMessage {
-                writer: row.writer,
-                seq: row.seq,
-                event_id: row.id,
-                kind: opened.as_ref().map(|(k, _)| *k).unwrap_or(row.kind),
-                body: opened.as_ref().map(|(_, b)| b.clone()).unwrap_or_default(),
-                opened: opened.is_some(),
-            });
+            let Ok(add) = DeviceAdd::from_bytes(body) else {
+                continue;
+            };
+            let Ok(cert) = DeviceCert::from_bytes(&add.device_cert) else {
+                continue;
+            };
+            if cert.verify_signature().is_err()
+                || cert.device_pub != add.device_pub
+                || add.device_pub != decoded.event.writer
+                || cert.identity_pub != decoded.author
+            {
+                continue;
+            }
+            table
+                .entry((decoded.author, add.device_pub))
+                .or_insert(RoomDevice {
+                    member: decoded.author,
+                    device: add.device_pub,
+                    hint: add.hint,
+                    key_package: add.key_package,
+                });
+        }
+        let mut out: Vec<RoomDevice> = table.into_values().collect();
+        out.sort_by(|a, b| a.member.cmp(&b.member).then(a.device.cmp(&b.device)));
+        Ok(out)
+    }
+
+    /// Declare this device in a room log (kind 24, §5.2 / §16 G3). Existing
+    /// members collect the row into their member→devices table, so removing
+    /// the identity later covers every leaf of it.
+    ///
+    /// The announcement carries a fresh KeyPackage, which is what lets an owner
+    /// add a second device to the MLS group without a new contact card.
+    pub fn announce_device(&mut self, room_id: host::Key32, now: u64) -> Result<SendOutcome> {
+        let cert = self.device_cert(now)?;
+        let add = DeviceAdd {
+            device_pub: self.device_id,
+            device_cert: cert.to_bytes().map_err(protocol)?,
+            hint: self.home_aps()?.into_iter().next(),
+            key_package: Some(self.key_package()?),
+        };
+        self.room_send(
+            room_id,
+            KIND_DEVICE_ADD,
+            add.to_bytes().map_err(protocol)?,
+            now,
+        )
+    }
+
+    /// Owner-side: add one announced device of an existing member to the room's
+    /// MLS group (§16 G3). Membership is unchanged — only a new leaf appears,
+    /// announced by kind 24 and added through the KeyPackage it carried.
+    pub fn add_device(
+        &mut self,
+        room_id: host::Key32,
+        device_pub: host::Key32,
+        now: u64,
+    ) -> Result<SendOutcome> {
+        let room = self
+            .storage
+            .room(&room_id)?
+            .ok_or(ClientError::NoRoom(room_id))?;
+        let treaty = Treaty::from_bytes(&room.treaty_raw).map_err(protocol)?;
+        if treaty.owner != self.member {
+            return Err(protocol("only the room owner may add devices"));
+        }
+        let announced = self
+            .room_devices(room_id)?
+            .into_iter()
+            .find(|d| d.device == device_pub)
+            .ok_or_else(|| protocol("device has not announced itself in this room"))?;
+        let key_package = announced
+            .key_package
+            .ok_or_else(|| protocol("device announcement has no key package"))?;
+        if !self.has_group(&room_id) {
+            return Err(protocol("no MLS group for this room"));
+        }
+
+        let mut group = self.group_take(room_id)?;
+        let added = group.add(&self.mls.provider, &self.mls.identity, &key_package);
+        self.group_put(room_id, group)?;
+        let commit = added.map_err(protocol)?;
+
+        // The commit makes existing members follow the epoch; the welcome is
+        // what the new device joins with. Both are needed, as in add_member.
+        let aps = self.room_targets(&room_id)?;
+        let cert = self.device_cert(now)?;
+        let (commit_raw, _) = self.make_event(
+            KIND_COMMIT,
+            commit.commit.clone(),
+            room_id,
+            Some(room_id),
+            now,
+        )?;
+        for target in &aps {
+            let ep = Endpoint::from_hint(target);
+            let push = RoomPush {
+                room_id,
+                treaty: None,
+                events: vec![commit_raw.clone()],
+            };
+            let _ = self.transport.room_push(&ep, &cert, &push);
+        }
+
+        let join_cursors = self.storage.room_writers(&room_id)?;
+        let payload = welcome_payload(
+            room_id,
+            &room.treaty_raw,
+            &aps,
+            &commit.welcome,
+            &join_cursors,
+        );
+        self.send(announced.member, KIND_ROOM_WELCOME, payload, now)
+    }
+
+    /// Decode and open every event of a room log in storage order (writer, seq).
+    /// The log is needed whole: display ordering and the device table both work
+    /// on the causal set, and sealed events must be opened in log order because
+    /// the MLS ratchet is stateful.
+    fn room_log_entries(&mut self, room_id: host::Key32) -> Result<Vec<RoomLogEntry>> {
+        let rows = self.storage.room_log(&room_id)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            match event::decode_and_verify(&row.raw) {
+                Ok(decoded) => {
+                    let inner = self.open_inner(room_id, &decoded.event, row.id);
+                    out.push(RoomLogEntry {
+                        row,
+                        decoded: Some(decoded),
+                        inner,
+                    });
+                }
+                Err(_) => out.push(RoomLogEntry {
+                    row,
+                    decoded: None,
+                    inner: None,
+                }),
+            }
         }
         Ok(out)
     }
@@ -1757,6 +2070,7 @@ impl Client {
         &self,
         kind: u64,
         payload: Vec<u8>,
+        scope: [u8; 32],
         room: Option<host::Key32>,
         now: u64,
     ) -> Result<(Vec<u8>, Decoded)> {
@@ -1771,14 +2085,17 @@ impl Client {
                 seq: head - 1,
             });
         }
+        let cert = self.device_cert(now)?;
         let mut e = Event {
-            version: 0,
+            version: event::EVENT_VERSION,
             writer: [0; 32],
             seq,
             parents,
             kind,
             payload,
             client_time: now,
+            scope,
+            device_cert: cert.to_bytes().map_err(protocol)?,
             sig: [0; 64],
         };
         e.sign(&self.device).map_err(protocol)?;
@@ -1790,6 +2107,41 @@ impl Client {
 
     /// Store a verified event in the local log.
     fn absorb(&self, d: &Decoded, room: Option<host::Key32>, now: u64) -> Result<Append> {
+        // §5.1: the signed scope fixes the log an event belongs to, so one
+        // signed event cannot be replayed into another room or session.
+        match room {
+            Some(room_id) => {
+                if d.event.scope != room_id {
+                    return Err(ClientError::WrongScope);
+                }
+            }
+            None => {
+                // A direct event must be scoped to the session between its
+                // author and us. Our own outgoing events are scoped by the
+                // recipient at send time, which `absorb` cannot see, so local
+                // writes are trusted.
+                if d.author != self.member && d.event.scope != session_id(&self.member, &d.author) {
+                    return Err(ClientError::WrongScope);
+                }
+            }
+        }
+        // §5.1 v1: the certificate inside the event binds writer→identity, so
+        // room events can be checked without the connection that delivered
+        // them. AP infrastructure events (finalize/checkpoint) are authored by
+        // a delegated access point, everything else by a member.
+        if let Some(room_id) = room {
+            let Some(row) = self.storage.room(&room_id)? else {
+                return Err(ClientError::NotMember);
+            };
+            let treaty = ao_core::treaty::Treaty::from_bytes(&row.treaty_raw).map_err(protocol)?;
+            let ok = match d.event.kind {
+                11 | 12 => treaty.access_points.iter().any(|ap| ap.ap_id == d.author),
+                _ => treaty.is_member(&d.author),
+            };
+            if !ok {
+                return Err(ClientError::NotMember);
+            }
+        }
         let row = EventRow {
             writer: d.event.writer,
             seq: d.event.seq,
@@ -1868,6 +2220,36 @@ struct Delivery {
     errors: Vec<String>,
 }
 
+/// One stored room event with its verified form and opened inner body. Built
+/// over the whole log so display order and the device table see the same rows.
+struct RoomLogEntry {
+    row: EventRow,
+    /// `None` when the stored bytes fail verification (kept visible, never
+    /// ordered).
+    decoded: Option<Decoded>,
+    /// `(inner kind, body)`; plaintext events pass through as themselves.
+    inner: Option<(u64, Vec<u8>)>,
+}
+
+fn room_message(entry: &RoomLogEntry) -> RoomMessage {
+    RoomMessage {
+        writer: entry.row.writer,
+        seq: entry.row.seq,
+        event_id: entry.row.id,
+        kind: entry
+            .inner
+            .as_ref()
+            .map(|(kind, _)| *kind)
+            .unwrap_or(entry.row.kind),
+        body: entry
+            .inner
+            .as_ref()
+            .map(|(_, body)| body.clone())
+            .unwrap_or_default(),
+        opened: entry.inner.is_some(),
+    }
+}
+
 fn backoff(attempts: u32) -> u64 {
     let shift = attempts.min(8);
     2u64.saturating_pow(shift).min(300)
@@ -1906,22 +2288,23 @@ fn parse_inner(bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
     Some((kind, body))
 }
 
-/// Direct payload of kind 21: {room_id, treaty_raw, aps, welcome}.
+/// Direct payload of kind 21: the canonical `RoomWelcome` encoding, which
+/// carries `join_cursors` in field 5 (§8.3, §16 G4).
 fn welcome_payload(
     room_id: host::Key32,
     treaty_raw: &[u8],
     aps: &[Vec<u8>],
     welcome: &[u8],
+    join_cursors: &[(host::Key32, u64)],
 ) -> Vec<u8> {
-    ao_core::cbor::to_bytes(&Value::int_map(vec![
-        (0, Value::Bytes(room_id.to_vec())),
-        (1, Value::Bytes(treaty_raw.to_vec())),
-        (
-            2,
-            Value::Array(aps.iter().cloned().map(Value::Bytes).collect()),
-        ),
-        (3, Value::Bytes(welcome.to_vec())),
-    ]))
+    RoomWelcome {
+        room_id,
+        treaty: treaty_raw.to_vec(),
+        aps: aps.to_vec(),
+        welcome: welcome.to_vec(),
+        join_cursors: join_cursors.to_vec(),
+    }
+    .to_bytes()
     .unwrap_or_default()
 }
 
@@ -1961,35 +2344,42 @@ fn decode_mls_snapshot(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     Ok(out)
 }
 
-fn bytes_of(v: &Value, key: u64) -> Result<Vec<u8>> {
-    v.get(key)
-        .and_then(Value::as_bytes)
-        .map(|b| b.to_vec())
-        .ok_or_else(|| protocol("missing field"))
-}
-
-fn bytes32_of(v: &Value, key: u64) -> Result<host::Key32> {
-    bytes_of(v, key)?
-        .try_into()
-        .map_err(|_| protocol("expected 32 bytes"))
-}
-
-fn list_of(v: &Value, key: u64) -> Result<Vec<Vec<u8>>> {
-    let arr = v
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| protocol("missing list"))?;
-    arr.iter()
-        .map(|e| {
-            e.as_bytes()
-                .map(|b| b.to_vec())
-                .ok_or_else(|| protocol("bad list entry"))
-        })
-        .collect()
-}
-
 fn room_aps_key(room_id: &host::Key32) -> String {
     format!("room.aps.{}", hex(room_id))
+}
+
+/// Where a room's join cursors from its welcome are kept (§8.3, §16 G4).
+fn join_cursors_key(room_id: &host::Key32) -> String {
+    format!("{META_JOIN_CURSORS}{}", hex(room_id))
+}
+
+/// Cursor pairs in the shared list codec: each item is `writer || next_seq`.
+/// Reusing the host codec keeps one on-disk format for byte lists.
+fn encode_cursors(cursors: &[(host::Key32, u64)]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = cursors
+        .iter()
+        .map(|(writer, seq)| {
+            let mut item = Vec::with_capacity(40);
+            item.extend_from_slice(writer);
+            item.extend_from_slice(&seq.to_be_bytes());
+            item
+        })
+        .collect();
+    encode_list(&items)
+}
+
+fn decode_cursors(bytes: &[u8]) -> Vec<(host::Key32, u64)> {
+    let mut out = Vec::new();
+    for item in decode_list(bytes) {
+        if item.len() != 40 {
+            continue;
+        }
+        let mut writer = [0u8; 32];
+        writer.copy_from_slice(&item[..32]);
+        let seq = u64::from_be_bytes(item[32..].try_into().unwrap_or([0u8; 8]));
+        out.push((writer, seq));
+    }
+    out
 }
 
 /// Where the outstanding offer for a session keeps `nonce || peer`.

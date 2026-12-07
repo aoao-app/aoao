@@ -17,6 +17,9 @@
   - 跨房间的转发（forward）语义
   - 通知与推送载荷格式
   - 多设备之间的密钥同步细节
+  - 事件与房间/会话作用域的签名绑定（§16 G1）
+  - 确定性线性化算法（§16 G10）
+  - 邀请 token 的跨接入点状态机（§16 G5）
 
 ---
 
@@ -100,7 +103,9 @@
 
   三种帧（§2.4 普通帧，不进日志）：
 
-    CHALLENGE(17)   nonce（32 字节）、expires_at、ap_time、ap_id；一次性，默认 30 秒
+    CHALLENGE(17)   nonce（32 字节）、expires_at、ap_time、ap_id、sig；一次性，默认 30 秒。
+                    sig 由 AP 身份密钥签 canonical(0..3)，客户端 MUST 验签并核对 ap_id，
+                    否则 HTTP 承载下前置代理可以冒充接入点（§16 G12）
     TICKET(18)      ticket_id（16 字节）、device_pub、expires_at、ap_id、AP 签名；默认 300 秒
     PROOF(19)       domain、ref_kind（0=nonce，1=ticket）、ref、timestamp、body_hash、设备签名
 
@@ -167,7 +172,11 @@
   设备证书随每次握手声明一起发送。对端验证：
     1. 证书签名有效
     2. 当前时间在 [not_before, not_after] 内
-    3. device_pub 与握手的 endpoint id 一致
+    3. 端点绑定：证书的 device_pub 或 identity_pub 等于握手的 endpoint id
+
+  第 3 条有两种合法形态：成员设备的 endpoint id 就是设备密钥（device_pub）；
+  接入点的 endpoint id 是 ap_id（identity_pub），其 finalize 事件由派生的设备
+  密钥签名，因此不能用 device_pub 绑定。两种形态都必须命中，没有第三种。
 
   任一失败即拒绝连接，不降级为"仅警告"。
 
@@ -255,13 +264,15 @@
 
   记 canonical(X) 为 X 的确定性 CBOR 编码。
 
-  签名字段总是结构中的最后一个 key，且不参与自身签名：
+  每个结构各自定义签名字段的 key（事件为 key 7，treaty 为 key 9，profile 为 key 6，
+  receipt 为 key 4；见各节）。签名字段不参与自身签名：
 
     sig = Ed25519_sign(sk, canonical(structure_without_sig_field))
 
-  验证方重建 structure_without_sig_field，编码后验证。
+  验证方重建 structure_without_sig_field，编码后验证。结构 MAY 在 sig key 之后
+  携带扩展 key；「最后一个 key」不是签名字段的定义，签名字段由各结构指定。
 
-  未知 key 参与签名：验证方 MUST 用收到的完整结构（去掉 key 7）重新编码后验签，
+  未知 key 参与签名：验证方 MUST 用收到的完整结构（去掉该结构的 sig 字段）重新编码后验签，
   MUST NOT 先丢弃未知 key 再验签 —— 否则任何带扩展字段的事件都会验签失败。
 
 ### 4.4 标识
@@ -281,20 +292,34 @@
 ### 5.1 事件结构
 
   event = {
-    0: uint,           ; version = 0
+    0: uint,           ; version = 1
     1: pubkey,         ; writer：设备公钥
-    2: uint,           ; seq：该 writer 日志内单调递增，从 0 开始
+    2: uint,           ; seq：该 writer 日志内单调递增，从 0 开始，不要求相邻
     3: [* event_ref],  ; parents：写入时已见的前驱
     4: uint,           ; kind
     5: bstr,           ; payload：kind 特定的 CBOR
     6: timestamp,      ; client_time：仅用于展示，禁止用于排序
-    7: signature,
+    7: signature,      ; 设备签 canonical(0..6, 8..9)
+    8: hash32,         ; scope：事件所属作用域（v1 新增）
+    9: bstr,           ; device_cert：canonical 设备证书（v1 新增）
   }
 
   event_ref = {
     0: pubkey,         ; writer
     1: uint,           ; seq
   }
+
+  scope 的取值不可由投递方改写，签名覆盖它，因此同一份事件字节不能跨作用域
+  重放。规则：
+
+    - 房间事件（kind 0–10、14–17、20、21、30、31）：room_id
+    - 单聊事件（kind 0/1/2/4/5、22、23）：session_id
+    - 接入点基础设施（kind 11 finalize、12 checkpoint）：所属 room_id
+    - 接入点全局事件（kind 13 ap_announcement、18 ap_peer、19 ap_unpeer）：全零
+
+  device_cert MUST 的 device_pub 等于 writer，identity_pub 由主身份密钥签名。
+  事件验证 MUST 校验证书签名与 writer 绑定，但 MUST NOT 校验证书时间窗：
+  历史事件在证书过期后仍须可验证；时间窗只是握手检查（§3.2）。
 
   parents 的语义：本事件写入时，writer 已在本地看到的其他 writer 的最新 seq。
   它构成因果边。MUST 只引用已存在于本地的引用。
@@ -308,7 +333,8 @@
   4   receipt          送达/已读回执
   5   retention_hint   发送方对保留期的期望
   6   invite_grant      邀请 token 的登记
-  7   join_request      加入申请
+  7   join_request      AP 本地的加入申请记录，不是事件、不进日志（申请人尚非成员，
+                        不能写房间日志）；线格式见 §10.4
   8   join_approve      申请批准
   9   join_reject       申请拒绝 / 批准撤销
   10  invite_revoke     邀请撤销
@@ -325,6 +351,13 @@
                         联系人与其 ap_set；用于成员互加联系人与换 AP 后的地址同步
   21  room_welcome      房间欢迎（直投）：{room_id, treaty, aps, welcome}；被加入者据此
                         登记房间并加入 MLS 组（§8.3）
+  22  session_offer     会话协商提名（直投，§11.1）：{session_id, proposer, responder,
+                        ap_set(3), nonce, created_at}
+  23  session_answer    会话协商确认（直投）：{session_id, nonce, accepted, reason,
+                        ap_set, created_at}；reason 0=ok 1=无可达对 2=未含我方锚点 3=与既有会话冲突
+  24  device_add        设备加入声明（identity 签名，进房间日志）：{device_pub,
+                        device_cert, hint?, key_package?}；条约成员不变，用于枚举该身份的
+                        全部设备与覆盖式移除（§16 G3）
   30  sealed            房间密文事件：payload 为 MLS PrivateMessage，明文是内层信封
                         {kind, body}，外层 kind 隐去真实类型（§8）
   31  commit            房间 MLS commit：现有成员拉取后合并，跟随 epoch 变更（§8.3）
@@ -333,8 +366,8 @@
 
 ### 5.3 日志
 
-  每个 writer 只有一个设备级 seq 空间：单聊事件与房间事件共用，seq 严格 +1。
-  因此任一通道的可见日志允许出现空洞——洞里是另一通道占用过的 seq。
+  每个 writer 只有一个设备级 seq 空间：单聊事件与房间事件共用，seq 单调递增，
+  不要求相邻。任一通道的可见日志允许出现空洞——洞里是另一通道占用过的 seq。
 
   推送与存储 MUST 按 (writer, seq) 幂等接受，不因空洞拒收（SEQ_GAP 只作为
   客户端补齐请求的状态报告，不是 AP 拒收理由）；接入点的 writer 水位表示
@@ -443,6 +476,18 @@
 
   例外：kind=17（rotation，接入点换届）可以由任何成员发起。
 
+  权限矩阵（与 design-notes §6.12 一致）：
+
+    owner     写条约（kind=3）、交接（kind=15）、归档（kind=14）；移除
+              admin/member/observer。owner 唯一，本身不可被移除（0x0A）。
+    admin     签发邀请（kind=6）、批准/拒绝加入（kind=8/9）；移除
+              member/observer。不可移除 admin/owner，不可写条约。
+    member    发 content（kind=0/30）、receipt（kind=4）、retention_hint（kind=5）；
+              不可移除任何人。
+    observer  读取与 receipt；content 是否允许由其实现策略决定。
+
+  admin 之间不可互踢；要动同级只能由 owner 出面。
+
 ### 6.3 三类修订
 
   快政策（join_policy、misc）：
@@ -483,6 +528,12 @@
   否则拒绝；policy 事件的 writer MUST 等于修订后条约的 owner，否则 0x09
   OWNER_REQUIRED。修订后条约 MUST 能独立验签并通过 §6.1 的结构校验。
   以上任一条不满足即拒绝，不存在「接近」的接受路径。
+
+  同一修订 MUST 允许两次到达接入点：一次作为 ROOM_PUSH 的 treaty 字段（在事件
+  入日志前就锁死被移除成员的推送与拉取），一次作为 kind=3 事件（供剩余成员从
+  日志采纳）。第二份 MUST 按幂等接受：version 与 epoch 均不倒退、owner 签名
+  有效、且 canonical 字节与已存条约完全一致；同版本同 epoch 但字节不同 MUST
+  判为 0x0C EPOCH_MISMATCH（分叉）。
 
 ### 6.5 归档
 
@@ -543,8 +594,11 @@
   （一个离开、一个加入）。多换必须串行多次提案。
 
   joint 期间 finalize 的计算规则：旧集与新集各自都要达到 quorum(k)，两个条件
-  同时满足才算固化。joint 超过 72 小时未切换，本地自动回滚到旧集 —— 回滚不需要
-  任何事件，是各客户端的本地判定，因此不存在「卡在过渡态」。
+  同时满足才算固化。joint 超过 72 小时未切换时，节点 MUST 停止把新的 finalize
+  计入 joint 双阈值，但仍 MUST NOT 据此撤销已经满足双阈值的固化结果。
+  回滚是本地判定，不产生事件；不同节点的回滚时刻可以不同，但已固化事件的最终性
+  不随之改变 —— 固化判定只看 (epoch, event_id) 的 finalize 集合，不看本地
+  joint 阶段。由日志事件推进生效点的长期方案见 §16 G7。
   切换本身由一条 Commit 与对应 policy 事件（§6.4）共同完成，不单独发 kind=17。
 
 ---
@@ -570,8 +624,12 @@
 
   一条事件获得 quorum 个来自不同 ap_id 的 finalize 即固化。
 
-  MUST 按 ap_id 去重。同一接入点的多个 finalize 只计一次。
+  MUST 按 (epoch, event_id) 归组计数：同一 event_id 在不同 epoch 的 finalize
+  MUST NOT 合并。同一 ap_id 的多个 finalize 只计一次。
   MUST 验证 finalize 的 writer 设备证书属于该 ap_id。
+
+  finalize、checkpoint、archive、ap_peer、ap_unpeer、rotation 等基础设施事件
+  不以「自身获得 quorum」作为生效条件，否则会无限递归；它们由签名与结构校验决定。
 
 ### 7.3 checkpoint
 
@@ -631,15 +689,23 @@
   同步使用范围集合协调（range-based set reconciliation）：
 
   - 记录排序键： (writer_bytes, seq)，按字节序
-  - 区间指纹：对区间内所有事件 ID 做 XOR 或多项式哈希（实现自选，但 MUST 确定性）
+  - 记录摘要： SHA-256(writer || seq 的 8 字节大端)
+  - 区间指纹：对区间内所有记录摘要做逐字节 XOR（32 字节）。MUST NOT 使用事件 ID，
+    MUST NOT 让实现自选哈希 —— 双方算法不一致时同步会退化为全量交换
   - 递归下钻，只传输不匹配区间
   - 阈值 t：区间内条目少于 t 时直接发送条目，不再切分（默认 t = 64）
+
+  XOR 指纹可被恶意构造碰撞（256 位域上高斯消元即可），因此差集应用前 MUST 逐条
+  校验事件签名与 (writer, seq) 内容；对不可信对端 SHOULD 随机化区间边界，或改用
+  加法模 2^256 的 multiset 指纹（见 §16 G11）。
 
   通信量应为 O(对称差)，轮次 O(log n)。
 
 ### 8.3 加入
 
   新成员加入 MUST NOT 接收历史。
+  实现约束：发给新成员的 ROOM_PULL 游标下界 MUST 从加入 epoch 的起始位置开始，
+  MUST NOT 从 seq 0 返回加入前的房间日志。
   加入时只交换：
     - 最新条约
     - MLS GroupInfo
@@ -690,7 +756,9 @@
 ### 9.2 加密
 
   每对象一把随机 32 字节密钥，ChaCha20-Poly1305，随机 12 字节 nonce。
-  密钥用房间的 MLS exporter 封装后随 manifest 传输。
+  密钥用房间的 MLS exporter 封装后随 manifest 传输。封装 MUST 使用消息所在
+  epoch 的 exporter secret；接收方 MUST 保留该 epoch 的 exporter secret 至少到
+  该消息不再可读，否则历史附件无法解封。
   存储方（含 OSS）只能看到密文与大小。
 
   MUST NOT 用同一密钥加密两个对象。
@@ -736,6 +804,13 @@
   aoi1 + base64url(canonical(CBOR map))，目标 ≤ 280 字符。
   实测：3 个 32 字节入口接入点 + room_id + token + inviter_hint = 264 字符。
 
+  ap_endpoint 是 32 字节 endpoint id，不是完整 endpoint hint。280 是「便于打印
+  与扫码」的目标，不是硬上限：带 http_hint 的链接会更长，客户端 MUST 按实际长度
+  选择 QR 版本，MUST NOT 截断链接。
+  链接 MUST 至少提供一个可用的入口地址：http_hint 非空，或 ap_endpoint 的地址
+  已通过关系渠道另行分发。只有 id 且无 http_hint 的链接，接收方 MUST 在解析后
+  明确报告「入口地址缺失」，不得静默尝试。
+
   invite = {
     0: uint,        ; version
     1: uint,        ; kind：1=一次性, 2=房间链接, 3=联系人
@@ -760,7 +835,13 @@
                                       → released（pending 超时）
                                       → revoked（invite_revoke）
 
-  状态由接入点维护；多个接入点之间通过事件同步收敛。
+  token 占用的权威是 owner（或 approver）签名的 join_approve（kind=8）与随后的
+  commit/policy；join_request 只是 AP 本地的申请记录，不是事件、不进房间日志
+  （申请人尚非成员）。接入点的 pending 表是缓存，MUST 持久化，但 MUST NOT 被
+  当作跨 AP 的权威。同一 token 在多个入口接入点并发出示时，各 AP 各自登记
+  pending；owner MUST 只批准一个 request_id（request_id 由 room_id、申请人与
+  token_hash 确定性计算，同一申请人在不同 AP 出示得到同一 id）。因此 token
+  泄露最多污染 pending 队列，不能造成两人同时入群。
   token_hash = SHA-256(token)。
 
 ### 10.3 grant
@@ -779,7 +860,7 @@
 
 ### 10.4 审批
 
-  approval 模式下，出示 token 只产生 join_request：
+  approval 模式下，出示 token 只产生 AP 本地的 join_request 记录（不是事件）：
 
   join_request_payload = {
     0: hash32,     ; request_id = SHA-256(room_id || requester_pub || token_hash)
@@ -791,6 +872,18 @@
 
   approver 签 join_approve（只含 request_id + sig）后，接入点放行。
   默认 1-of-N；N-of-M 为可选项。
+
+  线上出示（帧 26/27）：
+
+    join        = { 0: hash32 room_id, 1: hash32 token_hash, 2: pubkey requester,
+                    3: bstr profile（自签名 profile 字节） }
+    join_reply  = { 0: uint state（0=pending, 1=approved, 2=rejected）,
+                    1: hash32 request_id }
+
+  request_id = SHA-256(room_id || requester || token_hash)，确定性；同一申请人在
+  不同入口接入点出示同一 token 得到同一 request_id，重复出示按幂等返回。
+  接入点把 pending 持久化，但 pending 不是权威：只有 owner/approver 的
+  join_approve 事件与随后的 commit 才使申请人入群（§10.2）。
 
   MUST NOT 在 join_request 中加入申请理由等自由文本字段。
 
@@ -856,6 +949,15 @@
   批量预签发：一个接入点可签出若干 invitee_ap 为全零的邀请码长期保管，
   避免「老接入点下线后新接入点找不到人建交」。
 
+  同房间委托的接入点之间另有房间日志追平通道（帧 28/29）：
+
+    room_sync        = { 0: hash32 room_id, 1: [* (pubkey writer, uint next_seq)] cursors }
+    room_sync_reply  = { 0: hash32 room_id, 1: [* bstr] events }
+
+  授权不是「建交」而是「同房间委托」：请求方 ap_id MUST 在该房间的
+  treaty.ap_decl 中（rotation learner 的 new_set 在过渡期临时计入）。它不扩大
+  §10.5 的建交语义，也不授予跨房间内容可见性。事件仍为密文，接入点不解密。
+
 ### 10.6 归属与可达性查询
 
   归属凭证（attachment）不进日志、不同步，只在成员与接入点之间有效：
@@ -897,6 +999,24 @@
   }
 
   迁移指针是凭证，不是事件。没有它时，旧接入点直接拒收，发送方得到终态不可达。
+
+  凭证的线上提交（帧 22 CREDENTIAL / 帧 23 CREDENTIAL_REPLY）：
+
+    credential       = { 0: uint（0=attachment, 1=redirect）, 1: bstr（凭证 canonical 字节） }
+    credential_reply = { 0: timestamp（该接入点认可到的到期时间） }
+
+  接入点 MUST 校验凭证里的 member 与本次连接的认证身份一致，不一致回 0x02；
+  attachment 的 ap_id 必须等于本接入点，否则回 0x08。凭证不进日志、不回读。
+
+  滚动替换（先加后减）：
+
+    1. 新 AP 就绪：提交 attachment，收到 credential_reply 后才把它加入
+       home_ap_endpoints —— 失败的步骤不留半登记地址。
+    2. 切换名片：home_ap_endpoints = 旧 + 新，向所有联系人重新分发 contact_card；
+       旧 AP 继续接收，全程不存在零可达窗口。
+    3. 收尾：向旧 AP 提交 redirect（new_ap_endpoint 为剩余 home AP），再把它从
+       home_ap_endpoints 移除并再次分发名片。旧 AP 不可达时跳过提交，指针只是
+       尽力而为；此时发往旧地址的投递得到终态不可达。
 
   不做全局目录：接入点列表只在建交双方之间交换；新接入点靠种子清单、
   手动输入或邀请链接发现网络。
@@ -944,6 +1064,24 @@
   其中 MUST 至少两个两两可达（直投或建交，见 10.5、10.6），否则 ap_set 无效。
   任一接入点不可用不影响收发，即 2-of-3 可用。
 
+  协商流程（对标 ICE 的 gather → exchange → check → nominate，RFC 8445）：
+
+    1. gather：发起方取自己的锚点、对方 contact_card 的第一项，以及一个中立
+       第三方候选；不足三个时用双方名片里其余地址补齐。集合固定为恰好 3 个，
+       顺序即优先级。
+    2. exchange：发起方（controlling）把集合、session_id 与 32 字节 nonce 放入
+       kind 22 session_offer 直投；接收方（controlled）不回 offer，只回 kind 23。
+    3. check：接收方先校验集合包含自己的锚点，然后对集合中每一对端点发
+       PEER_QUERY（§10.7），确认是否两两建交。必须遍历全部对再判定，
+       MUST NOT 以第一个成功即断定可达（regular nomination，RFC 8445 §8.1.1）。
+       任一对成立即集合有效；全部不成立则 reason=1。
+    4. nominate：接收方接受时把同一集合写入会话，answer 原样带回集合；
+       发起方只在 answer 回显自己存下的 nonce 时才采纳，防止陈旧或伪造答复。
+       拒绝时 answer 只回 reason，双方均不写会话。
+
+  冲突：同一会话已有协商结果（epoch>0）时，重复的相同集合按幂等回复 ok，
+  不同集合回复 reason=3；仅有一张名片带来的投递地址（epoch=0）不算协商结果。
+
   建立会话时双方交换 contact_card：
 
   contact_card = {
@@ -960,7 +1098,7 @@
 
 ### 11.2 事件
 
-  复用 §5 的事件结构，但 kind 只允许 0/1/2/4/5。
+  复用 §5 的事件结构，kind 只允许 0/1/2/4/5 与会话协商的 22/23。
   commit 冲突用 commit_hash 字典序取小者，落败方重试下一 epoch。
   没有 quorum 概念，因此也没有暂定态。
 
@@ -977,8 +1115,22 @@
   全部直投失败后，尝试由自己的 home AP 代投（两跳，需双方 AP 已建交）。
   两者都不成立时返回终态不可达，不重试、不降级。
 
-  接收方上线后并发连全部 home AP，各取 checkpoint，选 tree_size 最大者为同步源，
-  其余用 RBSR 合并差集。任一 AP 成功即可推进，其余降为备用。
+  接收方上线后并发连全部 home AP，各取 checkpoint；tree_size 最大的源作为首轮
+  主源以减少轮次，它是启发式而不是完整性判据（见下）。其余源用 RBSR 合并差集。
+  任一 AP 成功只表示该源的差集已合并，不表示已拿到全部事件。
+
+  checkpoint 查询用独立帧，不拉事件：
+
+    ROOM_HEAD（帧 20）        = { 0: room_id }
+    ROOM_HEAD_REPLY（帧 21）  = { 0: tree_size, 1: root, 2: epoch }
+
+  接收方先对每个源发 ROOM_HEAD，按 tree_size 降序排列：最大者为主源，先拉全量；
+  主源的 cursors 随之推进，其余源只返回差集（通常为空）。无法应答的源（不可达、
+  非成员、AP 无此房间）排到末尾，仍保留为回退。
+  排序只看 tree_size；root 与 epoch 只用于诊断与 split view 告警（§7.3），
+  不参与排序，避免把一次「大 size、假 root」当成同步源选择依据。
+  该排序只是减少轮次的启发式：不同 AP 的房间日志集合不同，tree_size 不可比；
+  必须对全部可达源求 RBSR 并集，任一源成功只表示该源差集已合并。
 
   暂存由接收方的 home AP 承担：消息在其上短期保留。接收方处理完一批事件后
   发送 PULL_ACK 确认进度：
@@ -988,6 +1140,9 @@
       1: cursors,     ; [(writer, next_seq)]，语义同 PULL
     }
     pull_ack_reply = { 0: acked }   ; 本次新标记为已送达的投递条数
+
+  PULL 的 recipient MUST 等于连接认证的 identity，否则返回 0x17（NOT_ATTACHED）；
+  否则任何持证连接都能读取其他成员的收件箱。
 
   PULL_ACK 为帧 15，应答 PULL_ACK_REPLY 为帧 16。AP 把 (writer, seq < next_seq)
   且尚未确认的投递标记为已送达；recipient 与连接身份不一致时返回 0x17，
@@ -1100,7 +1255,7 @@
   0x01  BAD_ENCODING        非确定性 CBOR / 类型不符
   0x02  BAD_SIGNATURE       签名验证失败
   0x03  BAD_CERT            设备证书无效或过期
-  0x04  SEQ_GAP             seq 跳跃且中间事件不可得
+  0x04  SEQ_GAP             seq 跳跃（见下注）
   0x05  SEQ_FORK            同一 (writer, seq) 两个不同事件
   0x06  UNKNOWN_WRITER      事件来自条约外身份
   0x07  NOT_MEMBER          不在成员集合
@@ -1124,10 +1279,11 @@
   0x19  BAD_PROOF           HTTP 持有证明缺失/签名无效/body 哈希不符/时钟偏差超限
   0x1A  TICKET_EXPIRED      HTTP 票据过期或无效；客户端应重新挑战
 
-  0x15–0x18 是投递结果码。承载方式（是否使用独立的 ap_reject 消息）
-  尚未定。在此之前只能附着于连接级错误或应用层事件。
+  0x15–0x18 是投递结果码。错误响应是请求级应答，MUST NOT 作为事件写入日志，
+  也不消耗 writer seq。具体承载（连接级错误或独立 ap_reject 帧）尚未定，
+  见 §16 G12。
 
-  错误响应为普通事件（kind=0，明文控制 payload），不建立独立错误通道。
+  注：0x04 是客户端补齐请求的状态报告，AP MUST NOT 以此拒收事件（§5.3）。
 
 ---
 
@@ -1188,7 +1344,7 @@
     20. >64MiB 的对象带 oss 源 → 拒绝该源
 
   单聊：
-    21. 无接入点时仍可收发（验收项）
+    21. 仅直投可达（无 home AP 在线）时可收发；无任何可达路径时返回 0x15（验收项）
     22. 同 epoch commit 冲突按 hash 字典序收敛
 
 ### 15.1 向量文件
@@ -1205,12 +1361,15 @@
   receipt/typing、report、policy 与 commit 绑定成功/拒绝用例、房间状态机
   （policy 更新、非 owner 拒绝、commit 缺 policy、archived/frozen 闸门）、
   finalize 盖章的证书→ap_id→条约三段绑定、媒体 manifest 与两条取数规则、
-  归属表/可达性/迁移指针、换届阶段机（learner→joint→switch→超时回滚）。
+  归属表/可达性/迁移指针、换届阶段机（learner→joint→switch→超时回滚）、
+  order 线性化（因果链/并发/缺父）、Negentropy 指纹、JOIN/ROOM_SYNC/RECONCILE 帧、
+  challenge 签名、welcome join_cursors。
 
-  RBSR 的索引、区间指纹与差集缩小算法在 crates/ao-core/src/rbsr.rs，
-  仅本地算法（含轮次与传输量断言）；线格式随 ao-transport 补入。
+  RBSR 的索引、Negentropy 式区间指纹与差集缩小算法在 crates/ao-core/src/rbsr.rs；
+  RECONCILE(24/25) 线格式与指纹样例见向量 [rbsr]/[frames]。
 
-  尚未覆盖：kind=17 换届载荷的编解码、邀请审批与 token 表持久化 —— 随对应模块补入。
+  尚未覆盖：kind=17 换届载荷的编解码、JOIN/token 表持久化的向量样例（实现已有，
+  向量待补）—— 随对应模块补入。
 
   两个实现陷阱，写第二种实现前先看：
 
@@ -1222,7 +1381,99 @@
 
 ---
 
-## 16. 参考
+## 16. 已知设计缺口与待决问题
+
+本节是评审确认的缺口：线格式或语义尚未定义，或实现已选择但规范未承认。
+它们不改变上文已规定的 MUST；实现者按条目状态判断能否互操作。
+
+  G1  事件作用域缺失
+      事件结构无 room_id/会话标识，签名域也不覆盖投递作用域；同一份签名事件
+      字节可以被投放到不同房间/会话。客户端用本地 scope 列区分（先到者胜），
+      AP 用帧内 room_id 区分。影响：跨作用域重放无法在协议层拒绝，离线验证
+      无法判断事件属于哪个房间。方向：把 scope（room_id 或会话 id）纳入事件
+      签名域并升 version，或为每个作用域定义独立 writer 子流。
+      状态：已落地（event v1，2026-12-07）；scope 规则见 §5.1。
+
+  G2  writer→member 的离线绑定缺失
+      事件只带 writer（设备公钥），不带 device_cert。AP 靠本次连接的 HELLO
+      证书把 writer 绑定到 member；绑定不落盘、不随事件分发，重启与 AP 间
+      追平后丢失。影响：判据 3（任何成员独立验证每条消息的作者）在离线/第三方
+      路径上不成立。方向：事件携带 device_cert（或可验证引用），并把绑定持久化。
+      状态：已落地（event v1 内嵌证书；AP 在 push/replay 时从事件重建 writer→identity）。
+
+  G3  多设备模型缺失
+      没有 member→devices 注册表、设备枚举、设备列表事件与第二设备 bootstrap。
+      现有实现每台设备各自生成独立 identity，装第二台等于新增成员；remove_member
+      需要移除该身份下所有 leaf，但 owner 无从枚举。影响：多设备不可用，成员移除
+      不彻底。方向：对标 Matrix /devices + /keys/query 或 Signal Sesame 的每设备
+      子流。状态：kind=24 device_add、客户端设备表与全 leaf 移除已落地；第二设备
+      bootstrap（identity seed 导入）仍待做。
+
+  G4  同步域与 checkpoint 作用域
+      设备级 seq 跨房间与单聊共享，但房间日志按 (room_id, writer, seq) 存储；
+      checkpoint payload 无作用域字段。跨 AP 比较 tree_size 无意义（日志集合不同）。
+      影响：checkpoint 的可比性、finalize 的 seen_root 含义、新 AP 追平对象都不确定。
+      方向：明确 checkpoint 的 scope 并在 payload 中携带；同步按作用域分区。
+      状态：welcome join_cursors 与 room_pull 初始游标已落地；checkpoint scope 仍待做。
+
+  G5  邀请 token 的跨 AP 状态
+      规范要求 AP 维护并收敛，但未定义权威源与并发出示的仲裁；实现未接线、未持久化。
+      同一 token 在多个入口 AP 并发出示可双花。方向：以房间日志的 join_request
+      为唯一占用（§10.2 已写），AP 本地表降为缓存。状态：JOIN(26/27)、join_pending
+      表与 owner join_approve 仲裁已落地；单次 grant 会拒掉同 token 的其他 pending。
+
+  G6  邀请入口的可达性
+      链接里的 ap_endpoint 是 32 字节 id，不是地址；纯 UDP 部署的 AP 只能靠
+      http_hint 被引导。带 http_hint 的链接超过 280 字符目标。方向：明确「至少一个
+      入口地址」约束与长度预算（§10.1 已写）。状态：规范已澄清，产品需验证。
+
+  G7  joint 生效点与回滚
+      换届的 joint→switch 由本地 72 小时计时回滚，不是日志事件推进；不同节点的
+      回滚时刻可以不同。方向：对标 Raft joint consensus，把生效点写成日志条目
+      （switch/abort 事件），本地计时只作提示。状态：非阻塞当前 k=3，阻塞换届自动化。
+
+  G8  接入点之间的房间同步与建交语义冲突
+      房间 k 个 AP 需要互相补齐副本、learner 需要追平，但建交（§10.5）只授予
+      代投与可达性查询，不授予内容可见性；实现没有任何 AP↔AP 房间事件同步帧。
+      方向：为「同房间委托」增加独立的、按 room_id 限定的同步授权，而不是扩大
+      建交语义。状态：ROOM_SYNC(28/29) 已接线（按 treaty.ap_decl 授权）；rotation
+      learner 的 new_set 授权待接。
+
+  G9  新成员的条约链不可验证
+      新成员只拿最新条约，不拿 policy 历史，无法验证 version 链与 owner 变更。
+      影响：判据 3/4 在治理面弱化；owner 可以给不同新成员不同条约。方向：加入时
+      附条约 version 链或 checkpoint 证明（对标 Matrix send_join 的 auth_chain）。
+      状态：welcome join_cursors 已落地；policy 历史与 auth chain 仍待做。
+
+  G10 确定性线性化算法未定义
+      正文只说「因果 DAG + 确定性 tie-break」，没有给出算法；design-notes 的
+      「按 writer 字典序再按 seq」若作为全局排序键会破坏因果序。实现按
+      (writer, seq) 字典序展示。方向：写死 causal sort（拓扑序 + 并发 tie-break），
+      并进测试向量。状态：已落地（order.rs；客户端展示已接入 linearize）。
+
+  G11 RBSR 线格式与指纹安全
+      指纹已定为 XOR(SHA-256(writer||seq))；线格式未定义，实现无调用方。
+      XOR 指纹可在 256 位域上构造碰撞（高斯消元），恶意对端可让区间被误判一致。
+      方向：写死线格式与参数；差集应用前逐条验签；不可信对端用加法模 2^256
+      或随机化分片。状态：已落地（Negentropy 式指纹 + RECONCILE 线格式）；
+      runtime 的同步路由仍待接。
+
+  G12 请求级鉴权与错误承载
+      PULL 未要求 recipient==连接身份（PULL_ACK 有）；错误响应承载未定；
+      HTTP 的 CHALLENGE 未由 AP 签名，客户端无法验证服务端 AP 身份（TOFU）。
+      方向：PULL 加同一约束（§11.3 已写）；定义 ap_reject 帧；CHALLENGE 加
+      签名或把 ap_id 绑定进 PROOF。状态：PULL、CHALLENGE 签名与客户端 pin 验签
+      均已落地；错误复用 ERROR(5)。
+
+  G13 finalize 的成本模型
+      finalize 作为普通事件进入日志，每条消息产生 k 条事件；k=9 时放大 9 倍，
+      且所有人同步这些事件。方向：批量盖章（一棵子树一个 finalize）或让
+      finalize 不进入房间日志（独立可验证收据，对标 SCT 不进日志）。状态：
+      非阻塞 1000 人以下，容量评估前必须定。
+
+---
+
+## 17. 参考
 
   RFC 2119  关键词
   RFC 8610  CDDL
