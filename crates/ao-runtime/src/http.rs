@@ -164,9 +164,11 @@ impl HttpWire {
             .copied();
         if let Some(ap_id) = expected {
             if !challenge.verify(&ap_id) {
+                let got: String = challenge.ap_id.iter().map(|b| format!("{b:02x}")).collect();
+                let want: String = ap_id.iter().map(|b| format!("{b:02x}")).collect();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "challenge is not signed by the expected access point",
+                    format!("challenge is not signed by the expected access point (want {want} got {got} ap_time {} expires {})", challenge.ap_time, challenge.expires_at),
                 ));
             }
         }
@@ -232,8 +234,13 @@ impl HttpWire {
                 "access point did not challenge",
             ));
         }
-        let challenge = Challenge::from_frame(&frame)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "challenge"))?;
+        let challenge = Challenge::from_frame(&frame).map_err(|e| {
+            let body: String = frame.body.iter().map(|b| format!("{b:02x}")).collect();
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("challenge decode: {e} (body {body})"),
+            )
+        })?;
         self.check_pinned(endpoint, &challenge)?;
         *self.skew.lock().unwrap_or_else(|e| e.into_inner()) =
             challenge.ap_time as i64 - Self::local_now();
