@@ -152,6 +152,15 @@ impl Transport for StallingTransport {
     ) -> TransportResult<PendingJoinsReply> {
         self.inner.pending_joins(ep, cert, request)
     }
+
+    fn join(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        join: &ao_core::wire::Join,
+    ) -> TransportResult<ao_core::wire::JoinReply> {
+        self.inner.join(ep, cert, join)
+    }
 }
 
 /// A client with `ap_count` home access points and a stalling transport, plus

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use ao_core::checkpoint::Checkpoint;
 use ao_core::event;
 use ao_core::finalize::{self, FinalizePayload};
 use ao_core::identity::DeviceCert;
@@ -59,6 +60,10 @@ pub struct RoomStore {
     devices: HashMap<[u8; 32], [u8; 32]>,
     /// policy event id → payload, so commits can prove their binding (§6.4).
     policies: HashMap<[u8; 32], ao_core::policy::PolicyPayload>,
+    /// Canonical bytes of the genesis treaty, kept only for the version chain
+    /// (§8.3, §16 G9): storage retains the newest revision, so without this a
+    /// restart would lose version 0.
+    genesis: Option<Vec<u8>>,
     archived: Option<u64>,
     /// Merkle checkpoint kept after a room's events are purged by retention.
     checkpoint: Option<(u64, [u8; 32])>,
@@ -97,6 +102,11 @@ pub struct IngestOutcome {
 
 impl RoomStore {
     pub fn new(treaty: Treaty) -> Self {
+        let genesis = if treaty.version == 0 {
+            treaty.to_bytes().ok()
+        } else {
+            None
+        };
         Self {
             treaty,
             logs: HashMap::new(),
@@ -104,6 +114,7 @@ impl RoomStore {
             finals: HashMap::new(),
             devices: HashMap::new(),
             policies: HashMap::new(),
+            genesis,
             archived: None,
             checkpoint: None,
             grants: HashMap::new(),
@@ -126,6 +137,39 @@ impl RoomStore {
 
     pub fn epoch(&self) -> u64 {
         self.treaty.epoch
+    }
+
+    /// Record the genesis treaty bytes this room started from. Startup reloads
+    /// them from meta because storage keeps only the newest revision.
+    pub fn set_genesis(&mut self, raw: Vec<u8>) {
+        if Treaty::from_bytes(&raw).map(|t| t.version == 0) == Ok(true) {
+            self.genesis = Some(raw);
+        }
+    }
+
+    /// Canonical signed treaty bytes from genesis to the newest revision, in
+    /// version order (§8.3, §16 G9). A chain with a hole proves nothing, so a
+    /// missing genesis or an unrecoverable revision answers empty: the joiner
+    /// then behaves as it did before G9 instead of trusting a partial history.
+    pub fn policy_chain(&self) -> Vec<Vec<u8>> {
+        let mut by_version: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        for payload in self.policies.values() {
+            if let Ok(t) = payload.treaty() {
+                by_version.insert(t.version, payload.treaty.clone());
+            }
+        }
+        // Genesis is authoritative at version 0: a policy event never is one.
+        if let Some(raw) = &self.genesis {
+            by_version.insert(0, raw.clone());
+        }
+        let mut out = Vec::with_capacity(by_version.len());
+        for (index, (version, raw)) in by_version.into_iter().enumerate() {
+            if version != index as u64 {
+                return Vec::new();
+            }
+            out.push(raw);
+        }
+        out
     }
 
     pub fn is_member(&self, identity: &[u8; 32]) -> bool {
@@ -286,15 +330,16 @@ impl RoomStore {
     }
 
     /// Which identities may write which kinds. Members write everything a
-    /// normal log carries. A delegated access point may stamp (kind 11) and a
-    /// rotation round's old/new sets may write readiness/ack (kind 17); any
-    /// other kind from a non-member is refused.
+    /// normal log carries. A delegated access point may stamp (kind 11) and
+    /// publish checkpoints (kind 12, §7.3); a rotation round's old/new sets may
+    /// write readiness/ack (kind 17); any other kind from a non-member is
+    /// refused.
     fn authorized(&self, identity: &[u8; 32], kind: u64) -> bool {
         if self.treaty.is_member(identity) {
             return true;
         }
         match kind {
-            11 => self.ap_delegated(identity),
+            11 | 12 => self.ap_delegated(identity),
             17 => self.rotation.as_ref().is_some_and(|r| {
                 r.proposal().old_set.contains(identity) || r.proposal().new_set.contains(identity)
             }),
@@ -426,6 +471,63 @@ impl RoomStore {
         Ok(raw)
     }
 
+    /// Author this access point's kind=12 checkpoint (§7.3): the Merkle root
+    /// over the room log as it stands right now, with the room id as scope.
+    ///
+    /// The declared `tree_size` and `root` cover the log *before* this event is
+    /// inserted, so a peer can rebuild the same tree from the same events and
+    /// compare. Signing with the AP's device key and its identity-bound
+    /// certificate is what makes the claim attributable (§5.1).
+    pub fn checkpoint_event(
+        &mut self,
+        identity: &SigningKey,
+        device: &SigningKey,
+        cert: &DeviceCert,
+        seq: u64,
+        client_time: u64,
+    ) -> Result<Vec<u8>, String> {
+        let checkpoint = Checkpoint {
+            tree_size: self.tree.len() as u64,
+            root: self.tree.root(),
+            epoch: self.treaty.epoch,
+            scope: self.treaty.room_id,
+        };
+        let payload = checkpoint.to_bytes().map_err(|e| e.to_string())?;
+        let mut ev = event::Event {
+            version: event::EVENT_VERSION,
+            writer: device.verifying_key().to_bytes(),
+            seq,
+            parents: Vec::new(),
+            kind: 12,
+            payload,
+            client_time,
+            scope: self.treaty.room_id,
+            device_cert: cert.to_bytes().map_err(|e| e.to_string())?,
+            sig: [0; 64],
+        };
+        ev.sign(device).map_err(|e| e.to_string())?;
+        let raw = ev.to_bytes().map_err(|e| e.to_string())?;
+        let decoded = event::decode_and_verify(&raw).map_err(|e| format!("{e:?}"))?;
+        if decoded.author != identity.verifying_key().to_bytes() {
+            return Err("checkpoint certificate names another identity".into());
+        }
+        let writer = device.verifying_key().to_bytes();
+        let log = self.logs.entry(writer).or_default();
+        log.add(seq, decoded.id, raw.clone())
+            .map_err(|e| e.to_string())?;
+        self.rebuild_tree();
+        Ok(raw)
+    }
+
+    /// RFC 9162 consistency proof from the first `first` entries to the tree as
+    /// it stands now (§7.3 step 3). `None` when the tree has no such prefix.
+    pub fn consistency_proof(&self, first: usize) -> Option<Vec<[u8; 32]>> {
+        if first == 0 || first >= self.tree.len() {
+            return None;
+        }
+        self.tree.consistency_proof(first)
+    }
+
     fn kind_allowed(&self, kind: u64) -> bool {
         match self.archived {
             // readonly: content, receipts, retention hints and infrastructure.
@@ -518,6 +620,25 @@ impl RoomStore {
         self.logs.iter().map(|(w, l)| (*w, l.next)).collect()
     }
 
+    /// Read-only RBSR index over this room's log: `(writer, seq) -> event id`
+    /// (§8.2, §16 G11). Built on demand; the scheduler compares one whole-range
+    /// fingerprint per room and pass.
+    pub fn index(&self) -> ao_core::rbsr::Index {
+        let mut entries = Vec::new();
+        for (writer, log) in &self.logs {
+            for (seq, (id, _)) in &log.entries {
+                entries.push(ao_core::rbsr::Entry {
+                    key: ao_core::rbsr::Key {
+                        writer: *writer,
+                        seq: *seq,
+                    },
+                    id: *id,
+                });
+            }
+        }
+        ao_core::rbsr::Index::new(entries)
+    }
+
     /// Ingest a ROOM_SYNC reply from a delegated access point (§16 G8).
     ///
     /// Each event is checked for its own room scope and authority: members may
@@ -596,10 +717,11 @@ impl RoomStore {
         }
     }
 
-    /// Apply a kind=17 rotation body from the log. Every field is re-checked
-    /// against the event author, so a relayed copy cannot speak for somebody
-    /// else: readiness names its AP, an ack names its signer, a proposal and an
-    /// abort carry their own signature.
+    /// Apply a kind=17 rotation body from the log. The payload carries no
+    /// signature of its own: the event signature is what binds it to
+    /// `decoded.author`, so every field is re-checked against that author. A
+    /// relayed copy cannot speak for somebody else: readiness names its AP, an
+    /// ack names its sender, and a proposal or abort must come from a member.
     ///
     /// The log is ordered by (writer, seq), not by time, so readiness can be
     /// replayed before its proposal. Those events wait here until the round
@@ -618,7 +740,7 @@ impl RoomStore {
                 if proposal.room_id != self.treaty.room_id {
                     return;
                 }
-                if proposal.verify(&decoded.author).is_err() {
+                if !self.is_member(&decoded.author) {
                     return;
                 }
                 let k = self.treaty.access_points.len();
@@ -633,7 +755,11 @@ impl RoomStore {
                     self.drain_pending_rotation();
                 }
             }
-            RotationEvent::Ready { ap_id, info, .. } => {
+            RotationEvent::Ready {
+                proposal_id,
+                ap_id,
+                info,
+            } => {
                 if ap_id != decoded.author {
                     return;
                 }
@@ -641,9 +767,13 @@ impl RoomStore {
                     self.buffer_rotation(buffer, raw);
                     return;
                 }
+                // §6.7: readiness names its round; a late report for another
+                // proposal must not leak into this one.
                 let applied = match &mut self.rotation {
-                    Some(rotation) => rotation.ready(&ap_id, info).is_ok(),
-                    None => false,
+                    Some(rotation) if rotation.proposal_id() == proposal_id => {
+                        rotation.ready(&ap_id, info).is_ok()
+                    }
+                    _ => false,
                 };
                 if applied {
                     // An ack may have arrived before this readiness in log
@@ -651,7 +781,12 @@ impl RoomStore {
                     self.drain_pending_rotation();
                 }
             }
-            RotationEvent::Ack { by, ready_ap, root } => {
+            RotationEvent::Ack {
+                proposal_id,
+                by,
+                ready_ap,
+                root,
+            } => {
                 if by != decoded.author {
                     return;
                 }
@@ -660,7 +795,7 @@ impl RoomStore {
                     return;
                 }
                 let ready_not_seen = match &mut self.rotation {
-                    Some(rotation) => {
+                    Some(rotation) if rotation.proposal_id() == proposal_id => {
                         let ack = rotation.ack(&by, &ready_ap, root);
                         if ack.is_ok()
                             && rotation.can_enter_joint()
@@ -670,7 +805,7 @@ impl RoomStore {
                         }
                         matches!(ack, Err(ao_core::rotation::Error::ReadyNotSeen))
                     }
-                    None => false,
+                    _ => false,
                 };
                 if ready_not_seen {
                     // The readiness report is later in this log order; hold the
@@ -678,9 +813,16 @@ impl RoomStore {
                     self.buffer_rotation(buffer, raw);
                 }
             }
-            RotationEvent::Switch { .. } => {
+            RotationEvent::Switch { proposal_id, .. } => {
                 if !has_round {
                     self.buffer_rotation(buffer, raw);
+                    return;
+                }
+                let current = self
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.proposal_id() == proposal_id);
+                if !current {
                     return;
                 }
                 // `joint_enter` confirms in the log that both sets are stamping;
@@ -702,7 +844,7 @@ impl RoomStore {
                 }
             }
             RotationEvent::Abort(abort) => {
-                if abort.verify(&decoded.author).is_err() {
+                if !self.is_member(&decoded.author) {
                     return;
                 }
                 if !has_round {
@@ -778,6 +920,12 @@ impl RoomStore {
         if decoded.event.kind == 3 {
             if let Ok(payload) = PolicyPayload::from_bytes(&decoded.event.payload) {
                 self.observe_commit(payload.epoch);
+                // Every revision is kept, not just the newest treaty: commit
+                // binding (§6.4) and the version chain (§16 G9) both read the
+                // policy events back after a restart.
+                if payload.treaty().is_ok() {
+                    self.policies.insert(decoded.id, payload);
+                }
             }
         }
         // The certificate travels inside the event, so the writer→identity

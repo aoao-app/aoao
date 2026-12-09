@@ -16,8 +16,8 @@ use ao_client_core::host::{
 use ao_core::event;
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, PeerQuery, PendingJoinRow, PendingJoins, PendingJoinsReply, Pull,
-    PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoinRow, PendingJoins,
+    PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 
 pub type Key32 = [u8; 32];
@@ -409,6 +409,9 @@ struct Ap {
     /// room -> cached join presentations (§10.4). Filled by tests through
     /// [`MemTransport::set_pending`]; the transport only echoes them.
     pending: HashMap<Key32, Vec<PendingJoinRow>>,
+    /// token_hash -> the answer this access point gives to a JOIN (§10.4).
+    /// Seeded through [`MemTransport::set_join_reply`].
+    join_replies: HashMap<Key32, JoinReply>,
 }
 
 #[derive(Default)]
@@ -418,6 +421,9 @@ struct MemState {
     /// Last ROOM_PULL each endpoint received, so tests can assert the cursors
     /// a client actually asked with (§8.3 / §16 G4).
     room_pulls: HashMap<Vec<u8>, RoomPull>,
+    /// Last JOIN each endpoint received (§10.4), so tests can assert what the
+    /// client actually presented.
+    joins: HashMap<Vec<u8>, Join>,
 }
 
 #[derive(Default)]
@@ -510,6 +516,24 @@ impl MemTransport {
             .or_default()
             .pending
             .insert(room_id, rows);
+    }
+
+    /// Seed the answer one access point gives when `token_hash` is presented
+    /// (§10.4). A token without a seeded answer is refused, as a grant the AP
+    /// never saw would be.
+    pub fn set_join_reply(&self, endpoint: &[u8], token_hash: Key32, reply: JoinReply) {
+        self.lock()
+            .aps
+            .entry(endpoint.to_vec())
+            .or_default()
+            .join_replies
+            .insert(token_hash, reply);
+    }
+
+    /// The last JOIN one endpoint received, so a test can check the presented
+    /// profile, requester and token hash instead of trusting the caller.
+    pub fn last_join(&self, endpoint: &[u8]) -> Option<Join> {
+        self.lock().joins.get(endpoint).cloned()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
@@ -740,6 +764,22 @@ impl Transport for MemTransport {
             room_id: request.room_id,
             rows,
         })
+    }
+
+    /// Test double for JOIN (§10.4): record the presentation, then answer from
+    /// the seeded per-token reply. An unseeded token is refused like a grant
+    /// this access point never received.
+    fn join(&self, ep: &Endpoint, _cert: &DeviceCert, join: &Join) -> TransportResult<JoinReply> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        s.joins.insert(ep.bytes.clone(), join.clone());
+        s.aps
+            .get(&ep.bytes)
+            .and_then(|a| a.join_replies.get(&join.token_hash))
+            .cloned()
+            .ok_or(TransportError::Rejected(0x0e))
     }
 }
 

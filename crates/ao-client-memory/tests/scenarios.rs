@@ -5,19 +5,21 @@ use std::sync::Arc;
 
 use ao_client_core::client::{KIND_DEVICE_ADD, KIND_ROOM_WELCOME};
 use ao_client_core::host::{Clock, Endpoint, Storage, Transport};
-use ao_client_core::{Client, ClientError, CoreEvent, Deps, SendState, SessionState};
+use ao_client_core::{Client, ClientError, CoreEvent, Deps, JoinState, SendState, SessionState};
 use ao_client_memory::{
     set_peer, CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport,
 };
 use ao_core::event::{Event, EVENT_VERSION};
 use ao_core::hint::EndpointHint;
 use ao_core::identity::DeviceCert;
+use ao_core::profile::Profile;
 use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::treaty::{
     ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
 };
-use ao_core::wire::{PendingJoinRow, Push, RoomPush};
+use ao_core::wire::{JoinReply, PendingJoinRow, Push, RoomPush, JOIN_APPROVED, JOIN_PENDING};
 use ed25519_dalek::SigningKey;
+use sha2::{Digest, Sha256};
 
 const NOW: u64 = 1_700_000_000;
 const AP1: &[u8] = b"ap1";
@@ -643,7 +645,15 @@ fn accept_invite_cards_the_known_inviter() {
     let accepted = b.accept_invite(&link, NOW + 1).unwrap();
     assert_eq!(accepted.inviter, Some(a.member()));
     assert!(accepted.card_sent);
-    assert_eq!(accepted.entry_aps, vec![h1.clone()]);
+    let entry_id = ao_core::hint::EndpointHint::from_bytes(&h1)
+        .unwrap()
+        .id
+        .to_vec();
+    assert_eq!(
+        accepted.entry_aps,
+        vec![entry_id],
+        "the link carries entry ids, not full hints (§10.1)"
+    );
 
     // a pulls the card with a fresh KeyPackage, ready for add_member.
     assert_eq!(a.pull(b.member(), NOW + 1).unwrap().applied, 1);
@@ -1418,4 +1428,236 @@ fn owner_approves_and_rejects_through_the_room_log() {
         Err(ClientError::OwnerRequired) => {}
         other => panic!("expected OwnerRequired, got {other:?}"),
     }
+}
+
+// ---- §16 G9: JOIN_REPLY policy chain gates the welcome treaty -----------
+
+#[test]
+fn policy_chain_from_join_reply_is_verified_and_binds_the_welcome() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 70);
+    let (mut b, bstore) = new_client(&rig, 71);
+    let (mut c, cstore) = new_client(&rig, 72);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    c.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+    introduce(&mut a, &mut c, NOW);
+
+    // Owner-only room, then one owner-signed revision adding b. The access
+    // point hands both treaties to a newcomer as JOIN_REPLY field 2.
+    let mut genesis = treaty_for(a.member(), a.member(), [0xb4; 32]);
+    genesis.members.retain(|m| m.identity == a.member());
+    let room_id = a
+        .create_room(genesis, &[AP1.to_vec()], NOW)
+        .unwrap()
+        .room_id;
+    let genesis_raw = astore.room(&room_id).unwrap().unwrap().treaty_raw;
+    let mut revised = Treaty::from_bytes(&genesis_raw).unwrap();
+    revised.version = 1;
+    revised.epoch = 1;
+    revised.members.push(Member {
+        identity: b.member(),
+        role: ROLE_MEMBER,
+        joined_at: NOW,
+        invited_by: a.member(),
+    });
+    revised
+        .sign(&SigningKey::from_bytes(&[70; 32]))
+        .expect("a is the owner");
+    let revised_raw = revised.to_bytes().unwrap();
+    let chain = vec![genesis_raw.clone(), revised_raw.clone()];
+
+    // b verifies the chain, keeps it, and then receives the matching welcome.
+    b.accept_policy_chain(room_id, &chain).unwrap();
+    assert_eq!(b.room_policy_chain(room_id).unwrap(), chain);
+    let welcome = RoomWelcome {
+        room_id,
+        treaty: revised_raw.clone(),
+        aps: vec![AP1.to_vec()],
+        welcome: Vec::new(),
+        join_cursors: Vec::new(),
+    };
+    a.send(
+        b.member(),
+        KIND_ROOM_WELCOME,
+        welcome.to_bytes().unwrap(),
+        NOW + 10,
+    )
+    .unwrap();
+    assert_eq!(b.pull(a.member(), NOW + 10).unwrap().applied, 1);
+    assert_eq!(
+        bstore.room(&room_id).unwrap().unwrap().treaty_raw,
+        revised_raw,
+        "the welcome treaty was registered"
+    );
+
+    // c is handed the same welcome but a chain ending at a different treaty:
+    // the room must not be registered at all.
+    c.accept_policy_chain(room_id, &chain).unwrap();
+    let stale = RoomWelcome {
+        room_id,
+        treaty: genesis_raw,
+        aps: vec![AP1.to_vec()],
+        welcome: Vec::new(),
+        join_cursors: Vec::new(),
+    };
+    a.send(
+        c.member(),
+        KIND_ROOM_WELCOME,
+        stale.to_bytes().unwrap(),
+        NOW + 11,
+    )
+    .unwrap();
+    assert_eq!(c.pull(a.member(), NOW + 11).unwrap().applied, 1);
+    assert!(
+        cstore.room(&room_id).unwrap().is_none(),
+        "a welcome that contradicts the chain is refused"
+    );
+
+    // An empty chain is the pre-G9 access point: the join stays compatible and
+    // the room simply has no verified history.
+    let (mut d, dstore) = new_client(&rig, 73);
+    d.set_home_aps(&[AP1.to_vec()]).unwrap();
+    d.accept_policy_chain(room_id, &[]).unwrap();
+    assert!(d.room_policy_chain(room_id).unwrap().is_empty());
+    assert!(dstore.room(&room_id).unwrap().is_none());
+
+    // A chain for another room is refused before it is kept anywhere.
+    assert!(d.accept_policy_chain([0x77; 32], &chain).is_err());
+    assert!(d.room_policy_chain([0x77; 32]).unwrap().is_empty());
+}
+
+#[test]
+fn join_presentation_reaches_the_entry_ap_and_persists_the_state() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 80);
+    let (mut b, _) = new_client(&rig, 81);
+    a.set_profile("owner", None).unwrap();
+    b.set_profile("bob", None).unwrap();
+
+    let ap_key = SigningKey::from_bytes(&[0x31; 32]);
+    let ap_id = ap_key.verifying_key().to_bytes();
+    let mut hint = EndpointHint {
+        version: 0,
+        id: ap_id,
+        addrs: Vec::new(),
+        http: vec!["mem://entry".into()],
+        issued_at: NOW,
+        expires_at: NOW + 365 * 86_400,
+        retention: None,
+        sig: [0; 64],
+    };
+    hint.sign(&ap_key).unwrap();
+    let hint_bytes = hint.to_bytes().unwrap();
+
+    // Owner-only room on that entry AP, so the genesis chain verifies later.
+    let mut genesis = treaty_for(a.member(), a.member(), ap_id);
+    genesis.members.retain(|m| m.identity == a.member());
+    let room_id = a
+        .create_room(genesis, std::slice::from_ref(&hint_bytes), NOW)
+        .unwrap()
+        .room_id;
+    let genesis_raw = astore.room(&room_id).unwrap().unwrap().treaty_raw;
+
+    // A room link carries the entry id plus http_hint (§10.1).
+    let link = a
+        .invite_link(
+            2,
+            Some(room_id),
+            std::slice::from_ref(&hint_bytes),
+            3_600,
+            NOW,
+        )
+        .unwrap();
+    let inv = ao_core::invite::Invite::from_link(&link).unwrap();
+    assert_eq!(
+        inv.ap_endpoints,
+        vec![ap_id.to_vec()],
+        "link keeps ids only"
+    );
+    assert_eq!(inv.http_hint.as_deref(), Some("mem://entry"));
+    let token_hash: [u8; 32] = Sha256::digest(&inv.token).into();
+    let request_id = ao_core::wire::join_request_id(&room_id, &b.member(), &token_hash);
+    rig.transport.set_join_reply(
+        &ap_id,
+        token_hash,
+        JoinReply {
+            state: JOIN_PENDING,
+            request_id,
+            policy_chain: Vec::new(),
+        },
+    );
+
+    let out = b.request_join(&link, &[], NOW + 1).unwrap();
+    assert_eq!(out.state, JoinState::Pending);
+    assert_eq!(out.request_id, request_id);
+    assert_eq!(out.attempts.len(), 1);
+    assert!(out.attempts[0].error.is_none());
+    assert!(!out.chain_verified, "a pending answer carries no chain");
+
+    // The presentation is remembered between runs; approval still comes from
+    // the room log, so this is only local state.
+    let record = b.join_request(room_id).unwrap().unwrap();
+    assert_eq!(record.state, JoinState::Pending);
+    assert_eq!(record.request_id, request_id);
+    assert_eq!(record.token_hash, token_hash);
+
+    // What the access point actually received: identity, token hash, and a
+    // self-signed profile that belongs to the requester.
+    let presented = rig.transport.last_join(&ap_id).unwrap();
+    assert_eq!(presented.room_id, room_id);
+    assert_eq!(presented.requester, b.member());
+    assert_eq!(presented.token_hash, token_hash);
+    let profile = Profile::from_bytes(&presented.profile).unwrap();
+    assert_eq!(profile.member, b.member());
+    assert!(profile.verify().is_ok());
+
+    // An approved answer hands over the chain; it is verified and kept, so the
+    // welcome that follows is bound to the same treaty (§8.3, §16 G9).
+    rig.transport.set_join_reply(
+        &ap_id,
+        token_hash,
+        JoinReply {
+            state: JOIN_APPROVED,
+            request_id,
+            policy_chain: vec![genesis_raw.clone()],
+        },
+    );
+    let approved = b.request_join(&link, &[], NOW + 2).unwrap();
+    assert_eq!(approved.state, JoinState::Approved);
+    assert!(approved.chain_verified);
+    assert_eq!(b.room_policy_chain(room_id).unwrap(), vec![genesis_raw]);
+
+    // A link that carries only ids names no address: report it, never try it.
+    let bare = a
+        .invite_link(
+            2,
+            Some(room_id),
+            std::slice::from_ref(&ap_id.to_vec()),
+            3_600,
+            NOW + 3,
+        )
+        .unwrap();
+    match b.request_join(&bare, &[], NOW + 4) {
+        Err(e) => assert!(e.to_string().contains("entry address"), "{e}"),
+        Ok(_) => panic!("a link with ids only must be refused"),
+    }
+
+    // Without a profile the AP would refuse the presentation (§10.4), so the
+    // core refuses before opening a connection.
+    let (mut c, _) = new_client(&rig, 82);
+    assert!(c.request_join(&link, &[], NOW + 5).is_err());
+
+    // A token no access point granted is refused by every entry.
+    let ungranted = a
+        .invite_link(
+            2,
+            Some(room_id),
+            std::slice::from_ref(&hint_bytes),
+            3_600,
+            NOW + 6,
+        )
+        .unwrap();
+    assert!(b.request_join(&ungranted, &[], NOW + 7).is_err());
 }

@@ -991,6 +991,14 @@ export async function acceptInvite(link) {
 export async function makeInvite(roomId, ttlDays = 7) {
   const ttl = Math.max(1, Number(ttlDays) || 7) * 86400;
   const link = await call("invite_link", { roomId, ttl });
+  // A link is only a token; access points admit it once an owner or admin logs
+  // the grant (kind 6, §10.3). A room link stays reusable (max_uses 0), a
+  // one-time invite is spent on the first approval.
+  try {
+    await call("grant_invite", { link, maxUses: roomId ? 0 : 1 });
+  } catch (e) {
+    toast(`邀请码已生成，但登记失败：${e}`);
+  }
   state.sentInvites.unshift({
     id: `invite-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
     room_id: roomId,

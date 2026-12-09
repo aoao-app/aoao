@@ -29,14 +29,15 @@ use tokio::task::JoinHandle;
 
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
-    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pending_joins_reply,
-    parse_pull_ack_reply, parse_pull_reply, parse_push_reply, parse_room_ack,
-    parse_room_head_reply, PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_credential_reply, parse_join_reply, parse_peer_reply,
+    parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
+    parse_reconcile_reply, parse_room_ack, parse_room_head_reply, parse_room_sync_reply,
+    PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    self, Credential, CredentialReply, Frame, PeerEnvelope, PeerQuery, PendingJoins,
-    PendingJoinsReply, Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
-    Ticket,
+    self, Credential, CredentialReply, Frame, Join, JoinReply, PeerEnvelope, PeerQuery,
+    PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
 };
 
 /// One client request/reply exchange is bounded by this many seconds (§2.4).
@@ -158,6 +159,22 @@ impl IrohAp {
     pub fn own_hint_bytes(&self) -> Option<Vec<u8>> {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         core.own_hint().and_then(|h| h.to_bytes().ok())
+    }
+
+    /// Shared core, so a background task can reconcile without owning the
+    /// access point (§16 G8).
+    pub fn core(&self) -> Arc<Mutex<ApCore>> {
+        Arc::clone(&self.core)
+    }
+
+    /// This access point's device key: the half its certificate names, and what
+    /// an AP-to-AP client connection signs its hello with.
+    pub fn device_key(&self) -> Option<SigningKey> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ap_device()
+            .cloned()
     }
 
     /// Endpoint id as 64 hex chars (what `ao-netcheck` and pod manifests use).
@@ -885,6 +902,38 @@ impl Wire for IrohWire {
         parse_credential_reply(&frame)
     }
 
+    fn reconcile(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &Reconcile,
+    ) -> io::Result<ReconcileReply> {
+        let request = req
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reconcile"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_reconcile_reply(&frame)
+    }
+
+    fn room_sync(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &RoomSync,
+    ) -> io::Result<RoomSyncReply> {
+        let request = req
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room sync"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_room_sync_reply(&frame)
+    }
+
     fn pending_joins(
         &self,
         endpoint: &[u8],
@@ -899,5 +948,16 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pending_joins_reply(&frame)
+    }
+
+    fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply> {
+        let req = join
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "join"))?;
+        let reply = self.exchange(endpoint, cert, req)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_join_reply(&frame)
     }
 }

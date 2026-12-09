@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ao_core::identity::address;
-use ao_runtime::{spawn_http, start_ap_with, ApHandle, IrohAp};
+use ao_runtime::{spawn_http, spawn_room_sync, start_ap_with, ApHandle, IrohAp, IrohWire};
 use ed25519_dalek::SigningKey;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -163,6 +163,17 @@ fn main() {
                 }
             }
             println!("ao-ap data {}", config.data_dir.display());
+            // AP-to-AP room catch-up (§16 G8): the scheduler speaks the protocol
+            // as this access point, so its client connection signs with the
+            // certificate's device key. It only locks the core to read targets
+            // and to merge a reply.
+            match handle.device_key() {
+                Some(device) => match IrohWire::new(&device) {
+                    Ok(wire) => spawn_room_sync(&handle.core(), Arc::new(wire)),
+                    Err(e) => eprintln!("ao-ap: room sync wire: {e}"),
+                },
+                None => eprintln!("ao-ap: room sync disabled: no device key"),
+            }
             let handle = Arc::new(handle);
             if let Some(addr) = config.http {
                 match spawn_http(addr, handle.clone()) {

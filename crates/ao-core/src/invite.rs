@@ -112,7 +112,8 @@ pub struct Invite {
     /// 1 = one-time, 2 = room link, 3 = contact.
     pub kind: u64,
     pub room_id: [u8; 32],
-    /// Entry access points (endpoint hints), not the invitee's home AP.
+    /// Entry access points as 32-byte endpoint ids (not full endpoint hints),
+    /// not the invitee's home AP.
     pub ap_endpoints: Vec<Vec<u8>>,
     pub token: Vec<u8>,
     pub expires_at: u64,

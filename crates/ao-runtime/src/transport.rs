@@ -12,8 +12,9 @@ use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
 use crate::wire::{
-    self, Credential, CredentialReply, Frame, Hello, PeerQuery, PendingJoins, PendingJoinsReply,
-    Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    self, Credential, CredentialReply, Frame, Hello, Join, JoinReply, PeerQuery, PendingJoins,
+    PendingJoinsReply, Pull, PullAck, Push, Reconcile, ReconcileReply, RoomHead, RoomHeadReply,
+    RoomPull, RoomPush, RoomSync, RoomSyncReply,
 };
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
@@ -67,6 +68,22 @@ pub trait Wire: Send + Sync {
         head: &RoomHead,
     ) -> io::Result<RoomHeadReply>;
 
+    /// RBSR probe over a room log (§8.2, §16 G11): one fingerprint per range.
+    fn reconcile(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &Reconcile,
+    ) -> io::Result<ReconcileReply>;
+
+    /// Access-point room catch-up (§16 G8): the peer's log past our cursors.
+    fn room_sync(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &RoomSync,
+    ) -> io::Result<RoomSyncReply>;
+
     /// Submit an attachment or migration pointer (§10.6).
     fn credential(
         &self,
@@ -87,6 +104,11 @@ pub trait Wire: Send + Sync {
         cert: &DeviceCert,
         request: &PendingJoins,
     ) -> io::Result<PendingJoinsReply>;
+
+    /// Present an invite token (§10.4, frame 26/27). An access point answers
+    /// `pending` (cached for an approver), `approved` (with the treaty chain,
+    /// §8.3) or `rejected`; none of those makes the presenter a member.
+    fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply>;
 }
 
 /// TCP endpoint bytes are the `ip:port` text form used by the harness.
@@ -217,6 +239,40 @@ impl Wire for TcpWire {
         parse_room_head_reply(&reply)
     }
 
+    fn reconcile(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &Reconcile,
+    ) -> io::Result<ReconcileReply> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = req
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reconcile"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_reconcile_reply(&reply)
+    }
+
+    fn room_sync(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &RoomSync,
+    ) -> io::Result<RoomSyncReply> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = req
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room sync"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_room_sync_reply(&reply)
+    }
+
     fn credential(
         &self,
         endpoint: &[u8],
@@ -249,6 +305,18 @@ impl Wire for TcpWire {
         let reply = Frame::decode(&read_frame(&mut stream)?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pending_joins_reply(&reply)
+    }
+
+    fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = join
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "join"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_join_reply(&reply)
     }
 }
 
@@ -360,6 +428,30 @@ pub fn parse_room_head_reply(reply: &Frame) -> io::Result<RoomHeadReply> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room head reply"))
 }
 
+/// RBSR probe reply (§8.2, §16 G11).
+pub fn parse_reconcile_reply(reply: &Frame) -> io::Result<ReconcileReply> {
+    if reply.kind != wire::RECONCILE_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    ReconcileReply::from_frame(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reconcile reply"))
+}
+
+/// Access-point room catch-up reply (§16 G8).
+pub fn parse_room_sync_reply(reply: &Frame) -> io::Result<RoomSyncReply> {
+    if reply.kind != wire::ROOM_SYNC_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    RoomSyncReply::from_frame(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room sync reply"))
+}
+
 /// Credential submission reply (§10.6).
 pub fn parse_credential_reply(reply: &Frame) -> io::Result<CredentialReply> {
     if reply.kind != wire::CREDENTIAL_REPLY {
@@ -382,6 +474,18 @@ pub fn parse_pending_joins_reply(reply: &Frame) -> io::Result<PendingJoinsReply>
     }
     PendingJoinsReply::from_frame(reply)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pending joins reply"))
+}
+
+/// Join presentation reply (§10.4, frame 27).
+pub fn parse_join_reply(reply: &Frame) -> io::Result<JoinReply> {
+    if reply.kind != wire::JOIN_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    JoinReply::from_frame(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "join reply"))
 }
 
 fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {

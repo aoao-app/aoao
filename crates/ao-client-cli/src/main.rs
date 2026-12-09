@@ -487,6 +487,52 @@ fn cmd_invite(client: &mut Client, args: &[String]) -> Result<(), String> {
                 .unwrap_or_else(|| "-".into()),
             out.card_sent
         );
+        // Presenting the token is a separate act (§10.4): without a profile or
+        // an entry address it cannot be done, and the card still went out.
+        match client.request_join(link, &[], client.now()) {
+            Ok(join) => print_join(&join),
+            Err(e) => println!("join not presented: {e}"),
+        }
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("join") {
+        let link = args.get(1).ok_or("invite join needs LINK")?;
+        let mut extra: Vec<Vec<u8>> = Vec::new();
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "--entry" {
+                i += 1;
+                extra.push(unhex(args.get(i).ok_or("--entry needs HEX")?)?);
+            }
+            i += 1;
+        }
+        let out = client
+            .request_join(link, &extra, client.now())
+            .map_err(err)?;
+        print_join(&out);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("grant") {
+        let link = args.get(1).ok_or("invite grant needs LINK")?;
+        let uses = match args.iter().position(|a| a == "--uses") {
+            Some(i) => args
+                .get(i + 1)
+                .ok_or("--uses needs N")?
+                .parse::<u64>()
+                .map_err(|_| "--uses must be a number")?,
+            None => 1,
+        };
+        let out = client
+            .grant_invite_link(link, 2, uses, client.now())
+            .map_err(err)?;
+        println!(
+            "granted room {} token {} accepted={}/{} rejected={:?}",
+            hex(&out.room_id),
+            hex(&out.token_hash),
+            out.accepted,
+            out.attempted,
+            out.rejected
+        );
         return Ok(());
     }
     let kind = match args.first().map(String::as_str) {
@@ -565,6 +611,25 @@ fn print_rotation(r: &ao_client_core::Rotation) {
     );
     for hint in &r.home_aps {
         println!("ap {}", hex(hint));
+    }
+}
+
+fn print_join(j: &ao_client_core::JoinRequest) {
+    println!(
+        "join room {} request {} state {:?} chain_verified={}",
+        hex(&j.room_id),
+        hex(&j.request_id),
+        j.state,
+        j.chain_verified
+    );
+    for a in &j.attempts {
+        println!(
+            "entry {} state {:?} chain={} error={}",
+            hex(&a.entry),
+            a.state,
+            a.chain_len,
+            a.error.as_deref().unwrap_or("-")
+        );
     }
 }
 

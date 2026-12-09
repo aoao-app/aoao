@@ -49,7 +49,18 @@ function finish() {
     </form>
 
     <div v-else class="stack">
-      <div class="note" role="status">申请已提交，等待群主批准。</div>
+      <div v-if="result.join_state === 'Pending'" class="note" role="status">
+        申请已提交，等待群主批准。
+      </div>
+      <div v-else-if="result.join_state === 'Approved'" class="note" role="status">
+        群主已批准，房间即将出现。
+      </div>
+      <div v-else-if="result.join_state === 'Rejected'" class="note danger" role="alert">
+        申请被拒绝。
+      </div>
+      <div v-else-if="result.join_error" class="note danger" role="alert">
+        申请未送达：{{ result.join_error }}
+      </div>
       <div class="kv">
         <span class="k">房间</span><span class="v">{{ roomName(result.room_id) }}</span>
         <span class="k">邀请人</span><span class="v">{{ inviterName }}</span>

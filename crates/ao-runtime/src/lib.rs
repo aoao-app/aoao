@@ -12,7 +12,10 @@ pub mod transport;
 pub mod wire;
 
 pub use ap::{start_ap, start_ap_with, ApHandle};
-pub use ap_core::{spawn_cleanup, ApCore, HelloAuth};
+pub use ap_core::{
+    spawn_cleanup, spawn_room_sync, spawn_room_sync_with, sync_pass, ApCore, HelloAuth,
+    SyncBackoff, SyncState,
+};
 pub use client::Client;
 pub use http::{spawn_http, HttpWire, RoutingWire};
 pub use iroh::{IrohAp, IrohWire};

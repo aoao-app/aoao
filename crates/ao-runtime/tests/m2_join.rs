@@ -731,3 +731,169 @@ fn owner_reads_the_pending_queue_and_others_are_refused() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn approved_join_reply_carries_the_treaty_chain() {
+    let d = dir("chain");
+    let _ = std::fs::remove_dir_all(&d);
+    let owner = key(9);
+    let owner_device = key(90);
+    let bob = key(8);
+    let carol = key(7);
+    let ap_key = key(1);
+
+    let room_id = {
+        let mut core = ApCore::open(Some(NOW), Some(d.clone())).unwrap();
+        core.set_identity(ap_key.clone()).unwrap();
+        let room_id = open_room(&mut core, &owner, &owner_device, id(&ap_key));
+
+        // One revision, pushed the way the owner's add_member does it: the new
+        // treaty travels with the policy event that carries it (§6.3).
+        let mut revised = genesis(&owner, &[id(&ap_key)], Vec::new());
+        revised.version = 1;
+        revised.epoch = 1;
+        revised.members.push(Member {
+            identity: id(&carol),
+            role: 2,
+            joined_at: NOW,
+            invited_by: id(&owner),
+        });
+        revised.sign(&owner).unwrap();
+        let revised_raw = revised.to_bytes().unwrap();
+        let policy = ao_core::policy::PolicyPayload {
+            treaty: revised_raw.clone(),
+            epoch: 1,
+        };
+        let auth = HelloAuth {
+            writer: id(&owner_device),
+            identity: id(&owner),
+        };
+        core.room_push(
+            &auth,
+            &RoomPush {
+                room_id,
+                treaty: Some(revised_raw),
+                events: vec![control_event(
+                    &owner,
+                    &owner_device,
+                    room_id,
+                    1,
+                    3,
+                    policy.to_bytes().unwrap(),
+                )],
+            },
+        )
+        .unwrap();
+
+        // A pending answer proves nothing about history, so it carries none.
+        let pending = reply(&present(&mut core, &bob, room_id).unwrap());
+        assert_eq!(pending.state, JOIN_PENDING);
+        assert!(pending.policy_chain.is_empty());
+
+        let approve = control_event(
+            &owner,
+            &owner_device,
+            room_id,
+            2,
+            8,
+            JoinApprove {
+                request_id: pending.request_id,
+            }
+            .to_bytes()
+            .unwrap(),
+        );
+        core.room_push(
+            &auth,
+            &RoomPush {
+                room_id,
+                treaty: None,
+                events: vec![approve],
+            },
+        )
+        .unwrap();
+
+        let answer = reply(&present(&mut core, &bob, room_id).unwrap());
+        assert_eq!(answer.state, JOIN_APPROVED);
+        assert_eq!(answer.policy_chain.len(), 2, "genesis plus the revision");
+        let newest = ao_core::policy::verify_chain(&answer.policy_chain).unwrap();
+        assert_eq!(newest.version, 1);
+        assert_eq!(newest.room_id, room_id);
+        assert!(newest.is_member(&id(&carol)), "the revision lists carol");
+        room_id
+    };
+
+    // Genesis lives in meta, so the chain is still complete after a restart
+    // even though storage kept only the newest revision.
+    let mut core = ApCore::open(Some(NOW), Some(d.clone())).unwrap();
+    core.set_identity(ap_key).unwrap();
+    let answer = reply(&present(&mut core, &bob, room_id).unwrap());
+    assert_eq!(answer.state, JOIN_APPROVED);
+    assert_eq!(answer.policy_chain.len(), 2, "chain survived the restart");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A device certificate for `identity`'s `device` (§3.2).
+fn identity_cert(identity: &SigningKey, device: &SigningKey) -> DeviceCert {
+    let mut cert = DeviceCert {
+        identity_pub: id(identity),
+        device_pub: id(device),
+        scope: 0,
+        not_before: 0,
+        not_after: u64::MAX,
+        sig: [0; 64],
+    };
+    cert.sign(identity).unwrap();
+    cert
+}
+
+/// The HTTP entry (§2.2) carries frame 26/27 like every other transport, so a
+/// client that only knows a URL can still present its token.
+#[test]
+fn join_frame_round_trips_over_the_http_entry() {
+    use ao_runtime::{spawn_http, HttpWire, IrohAp, Wire};
+    use std::sync::Arc;
+
+    let ap_key = key(1);
+    let ap_id = id(&ap_key);
+    let owner = key(9);
+    let owner_device = key(90);
+    let bob = key(8);
+    let bob_device = key(80);
+
+    let ap = IrohAp::start(
+        ap_key,
+        Some("127.0.0.1:0".parse().unwrap()),
+        &[],
+        &[],
+        None,
+        Some(NOW),
+    )
+    .expect("bind quic loopback");
+    let room_id = {
+        let core = ap.core();
+        let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+        open_room(&mut c, &owner, &owner_device, ap_id)
+    };
+    let ap = Arc::new(ap);
+    let addr = spawn_http("127.0.0.1:0".parse().unwrap(), ap).expect("spawn http entry");
+    let url = format!("http://{addr}/ao").into_bytes();
+
+    let wire = HttpWire::new(&bob_device).expect("client endpoint");
+    let cert = identity_cert(&bob, &bob_device);
+    let join = Join {
+        room_id,
+        token_hash: TOKEN_HASH,
+        requester: id(&bob),
+        profile: profile_bytes(&bob),
+    };
+    let answer = wire.join(&url, &cert, &join).expect("join over http");
+
+    assert_eq!(answer.state, JOIN_PENDING);
+    assert_eq!(
+        answer.request_id,
+        wire::join_request_id(&room_id, &id(&bob), &TOKEN_HASH),
+        "the reply names the derived request id"
+    );
+    assert!(answer.policy_chain.is_empty(), "pending carries no chain");
+}

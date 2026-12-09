@@ -8,8 +8,8 @@ use std::fmt;
 
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull,
+    PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 
 pub type Key32 = [u8; 32];
@@ -306,6 +306,10 @@ pub trait Transport: Send + Sync {
         cert: &DeviceCert,
         request: &PendingJoins,
     ) -> TransportResult<PendingJoinsReply>;
+    /// Present an invite token at one entry access point (§10.4, frame 26/27).
+    /// The answer only reports the AP's state; membership follows the owner's
+    /// `join_approve` in the room log.
+    fn join(&self, ep: &Endpoint, cert: &DeviceCert, join: &Join) -> TransportResult<JoinReply>;
 }
 
 /// Unix seconds. Tests use a settable clock; the core never calls `SystemTime`.

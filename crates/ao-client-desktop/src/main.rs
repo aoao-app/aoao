@@ -125,6 +125,35 @@ struct InviteView {
     inviter: Option<String>,
     card_sent: bool,
     expires_at: u64,
+    /// Presentation state when the token could be presented; `None` when it
+    /// could not, with `join_error` saying why (§10.4).
+    join_state: Option<String>,
+    join_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JoinEntryView {
+    entry: String,
+    state: String,
+    chain_len: usize,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JoinView {
+    room_id: String,
+    request_id: String,
+    state: String,
+    chain_verified: bool,
+    entries: Vec<JoinEntryView>,
+}
+
+#[derive(Serialize)]
+struct GrantView {
+    room_id: String,
+    token: String,
+    accepted: usize,
+    attempted: usize,
 }
 
 #[derive(Serialize)]
@@ -495,12 +524,74 @@ async fn accept_invite(state: State<'_, AppState>, link: String) -> Result<Invit
     submit(state.worker.clone(), move |c| {
         let now = c.now();
         let out = c.accept_invite(&link, now).map_err(|e| e.to_string())?;
+        // Resolving a link only sends our card. Presenting the token is the
+        // act that asks for admission (§10.4); a missing profile or entry
+        // address is reported, not hidden, and the card still went out.
+        let joined = c.request_join(&link, &[], now);
         Ok(InviteView {
             room_id: hex(&out.room_id),
             entry_aps: out.entry_aps.iter().map(|h| hex(h)).collect(),
             inviter: out.inviter.map(|m| ao_core::identity::address(&m)),
             card_sent: out.card_sent,
             expires_at: out.expires_at,
+            join_state: joined.as_ref().ok().map(|j| format!("{:?}", j.state)),
+            join_error: joined.err().map(|e| e.to_string()),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn join_room(
+    state: State<'_, AppState>,
+    link: String,
+    extra_entries: Vec<String>,
+) -> Result<JoinView, String> {
+    let mut extras = Vec::with_capacity(extra_entries.len());
+    for entry in &extra_entries {
+        extras.push(unhex(entry)?);
+    }
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .request_join(&link, &extras, now)
+            .map_err(|e| e.to_string())?;
+        Ok(JoinView {
+            room_id: hex(&out.room_id),
+            request_id: hex(&out.request_id),
+            state: format!("{:?}", out.state),
+            chain_verified: out.chain_verified,
+            entries: out
+                .attempts
+                .into_iter()
+                .map(|a| JoinEntryView {
+                    entry: hex(&a.entry),
+                    state: format!("{:?}", a.state),
+                    chain_len: a.chain_len,
+                    error: a.error,
+                })
+                .collect(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn grant_invite(
+    state: State<'_, AppState>,
+    link: String,
+    max_uses: u64,
+) -> Result<GrantView, String> {
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .grant_invite_link(&link, 2, max_uses, now)
+            .map_err(|e| e.to_string())?;
+        Ok(GrantView {
+            room_id: hex(&out.room_id),
+            token: hex(&out.token_hash),
+            accepted: out.accepted,
+            attempted: out.attempted,
         })
     })
     .await
@@ -1722,6 +1813,8 @@ fn main() {
             add_member,
             remove_member,
             accept_invite,
+            join_room,
+            grant_invite,
             attach_home_ap,
             rotate_home_ap,
             finish_rotation,

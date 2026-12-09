@@ -21,11 +21,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
 use crate::cbor::{self, Value};
-use crate::identity;
 
 /// Joint phase alert threshold: past this, the room warns that joint has been
 /// open for 72 hours. It is only an alert (§6.7, decision 74).
@@ -51,9 +49,6 @@ pub struct RotationProposal {
     pub reason: String,
     /// After this timestamp the proposal is void.
     pub deadline: u64,
-    /// Field 5. Any member may sign, not only the owner; the signature is part
-    /// of the proposal id so a proposal cannot be rewritten under its id.
-    pub sig: [u8; 64],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,15 +93,9 @@ impl From<cbor::Error> for ProposalError {
 }
 
 impl RotationProposal {
-    /// Canonical body: fields 0..=5 of `propose` (§6.7).
+    /// Canonical body: fields 0..=4 of `propose` (§6.7).
     pub fn to_value(&self) -> Value {
-        let mut entries = self.unsigned_value_entries();
-        entries.push((Value::Uint(5), Value::Bytes(self.sig.to_vec())));
-        Value::Map(entries)
-    }
-
-    fn unsigned_value_entries(&self) -> Vec<(Value, Value)> {
-        vec![
+        Value::Map(vec![
             (Value::Uint(0), Value::Bytes(self.room_id.to_vec())),
             (
                 Value::Uint(1),
@@ -128,12 +117,7 @@ impl RotationProposal {
             ),
             (Value::Uint(3), Value::Text(self.reason.clone())),
             (Value::Uint(4), Value::Uint(self.deadline)),
-        ]
-    }
-
-    /// The bytes the signer signs: everything but field 5.
-    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
-        Ok(cbor::to_bytes(&Value::Map(self.unsigned_value_entries()))?)
+        ])
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
@@ -146,7 +130,7 @@ impl RotationProposal {
     }
 
     pub fn from_value(v: &Value) -> Result<Self, Error> {
-        let mut proposal = Self {
+        Ok(Self {
             version: 0,
             room_id: fixed32(v.get(0).ok_or(Error::BadField("room_id"))?)?,
             old_set: ap_list(v.get(1).ok_or(Error::BadField("old_set"))?)?,
@@ -160,30 +144,11 @@ impl RotationProposal {
                 .get(4)
                 .and_then(Value::as_uint)
                 .ok_or(Error::BadField("deadline"))?,
-            sig: [0; 64],
-        };
-        // Field 5 is required by §6.7, but decoding an unsigned proposal is
-        // useful (drafts in tests, and the id is still well defined); the
-        // signature is the caller's to verify.
-        if let Some(sig) = v.get(5) {
-            proposal.sig = fixed64(sig)?;
-        }
-        Ok(proposal)
+        })
     }
 
-    pub fn sign(&mut self, key: &SigningKey) -> Result<(), Error> {
-        self.sig = key.sign(&self.unsigned_bytes()?).to_bytes();
-        Ok(())
-    }
-
-    /// Check the proposal against the member the event attributes it to.
-    pub fn verify(&self, signer: &[u8; 32]) -> Result<(), Error> {
-        identity::verify(signer, &self.unsigned_bytes()?, &self.sig)
-            .map_err(|_| Error::BadSignature)
-    }
-
-    /// `proposal_id = SHA-256(canonical(propose))`, signature included, so an
-    /// abort can name exactly this proposal (§6.7).
+    /// `proposal_id = SHA-256(canonical(propose))`, no signature in the body,
+    /// so an abort can name exactly this proposal (§6.7).
     pub fn id(&self) -> Result<[u8; 32], cbor::Error> {
         Ok(Sha256::digest(self.to_bytes()?).into())
     }
@@ -262,8 +227,6 @@ pub enum Error {
     BadField(&'static str),
     /// A kind=17 body cannot be canonically encoded.
     Encoding(cbor::Error),
-    /// A signed kind=17 body does not verify against its author.
-    BadSignature,
 }
 
 impl std::fmt::Display for Error {
@@ -278,7 +241,6 @@ impl std::fmt::Display for Error {
             Error::EpochNotAdvanced => write!(f, "new epoch does not advance the proposal epoch"),
             Error::BadField(n) => write!(f, "bad or missing rotation field: {n}"),
             Error::Encoding(e) => write!(f, "bad encoding: {e}"),
-            Error::BadSignature => write!(f, "bad signature"),
         }
     }
 }
@@ -498,8 +460,8 @@ impl Rotation {
     /// Returns `true` when the phase moved to [`Phase::RolledBack`]. An abort
     /// naming a different proposal is ignored, and so is one that arrives after
     /// the round already settled — a late cancellation cannot undo a switch or
-    /// a previous rollback. The caller verifies the abort's signature against
-    /// its author before calling this ([`RotationAbort::verify`]).
+    /// a previous rollback. The caller checks the abort came from a member; its
+    /// signature is the enclosing event's.
     pub fn observe_abort(&mut self, proposal_id: &[u8; 32]) -> bool {
         if *proposal_id != self.proposal_id {
             return false;
@@ -530,40 +492,28 @@ impl Rotation {
     }
 }
 
-/// kind=17 type=4 `abort` (§6.7): any member may sign it, and it cancels the
+/// kind=17 type=4 `abort` (§6.7): any member may send it, and it cancels the
 /// proposal it names.
 ///
-/// The signature covers fields 0..=2 — proposal id, epoch, reason — and lives
-/// in field 3. An abort for a different proposal id MUST be ignored, which is
-/// what [`Rotation::observe_abort`] enforces.
+/// The body is fields 0..=2 — proposal id, epoch, reason — and its signature is
+/// the enclosing event's. An abort for a different proposal id MUST be
+/// ignored, which is what [`Rotation::observe_abort`] enforces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotationAbort {
     pub proposal_id: [u8; 32],
     /// Epoch the abort was issued in.
     pub epoch: u64,
     pub reason: String,
-    pub sig: [u8; 64],
 }
 
 impl RotationAbort {
-    /// Canonical body: fields 0..=3 of `abort`.
+    /// Canonical body: fields 0..=2 of `abort`.
     pub fn to_value(&self) -> Value {
-        let mut entries = self.unsigned_value_entries();
-        entries.push((Value::Uint(3), Value::Bytes(self.sig.to_vec())));
-        Value::Map(entries)
-    }
-
-    fn unsigned_value_entries(&self) -> Vec<(Value, Value)> {
-        vec![
+        Value::Map(vec![
             (Value::Uint(0), Value::Bytes(self.proposal_id.to_vec())),
             (Value::Uint(1), Value::Uint(self.epoch)),
             (Value::Uint(2), Value::Text(self.reason.clone())),
-        ]
-    }
-
-    /// The bytes the signer signs: everything but field 3.
-    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
-        Ok(cbor::to_bytes(&Value::Map(self.unsigned_value_entries()))?)
+        ])
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, cbor::Error> {
@@ -587,19 +537,7 @@ impl RotationAbort {
                 .and_then(Value::as_text)
                 .ok_or(Error::BadField("reason"))?
                 .to_string(),
-            sig: fixed64(v.get(3).ok_or(Error::BadField("sig"))?)?,
         })
-    }
-
-    pub fn sign(&mut self, key: &SigningKey) -> Result<(), Error> {
-        self.sig = key.sign(&self.unsigned_bytes()?).to_bytes();
-        Ok(())
-    }
-
-    /// Check against the signer the event attributes the abort to.
-    pub fn verify(&self, signer: &[u8; 32]) -> Result<(), Error> {
-        identity::verify(signer, &self.unsigned_bytes()?, &self.sig)
-            .map_err(|_| Error::BadSignature)
     }
 }
 
@@ -612,20 +550,29 @@ impl RotationAbort {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RotationEvent {
     Proposal(RotationProposal),
+    /// Type 1 `ready` (§6.7): a new access point reporting the log it caught up
+    /// to. `proposal_id` binds the report to one round, so a late report cannot
+    /// be applied to a later proposal that reuses the same set.
     Ready {
+        proposal_id: [u8; 32],
         ap_id: [u8; 32],
         info: ReadyInfo,
-        ready_at: u64,
     },
+    /// Type 2 `ready_ack`: an incumbent access point confirming one newcomer's
+    /// root, also bound to the round it answers.
     Ack {
+        proposal_id: [u8; 32],
         by: [u8; 32],
         ready_ap: [u8; 32],
         root: [u8; 32],
     },
-    /// Type 3. §6.7 names this body `joint_enter`; the body here carries the
-    /// epoch joint was entered at.
+    /// Type 3. §6.7 names this body `joint_enter`: the round entered joint
+    /// consensus at `new_epoch`, recorded in the log rather than inferred from
+    /// a local clock.
     Switch {
+        proposal_id: [u8; 32],
         new_epoch: u64,
+        at: u64,
     },
     Abort(RotationAbort),
 }
@@ -646,31 +593,39 @@ impl RotationEvent {
         let body = match self {
             RotationEvent::Proposal(p) => p.to_value(),
             RotationEvent::Ready {
+                proposal_id,
                 ap_id,
                 info,
-                ready_at,
             } => Value::int_map(vec![
-                (0, Value::Bytes(ap_id.to_vec())),
-                (1, Value::Uint(info.epoch)),
-                (2, Value::Uint(info.tree_size)),
-                (3, Value::Bytes(info.root.to_vec())),
-                (4, Value::Uint(*ready_at)),
+                (0, Value::Bytes(proposal_id.to_vec())),
+                (1, Value::Bytes(ap_id.to_vec())),
+                (2, Value::Uint(info.epoch)),
+                (3, Value::Uint(info.tree_size)),
+                (4, Value::Bytes(info.root.to_vec())),
             ]),
-            RotationEvent::Ack { by, ready_ap, root } => Value::int_map(vec![
-                (0, Value::Bytes(by.to_vec())),
-                (1, Value::Bytes(ready_ap.to_vec())),
-                (2, Value::Bytes(root.to_vec())),
+            RotationEvent::Ack {
+                proposal_id,
+                by,
+                ready_ap,
+                root,
+            } => Value::int_map(vec![
+                (0, Value::Bytes(proposal_id.to_vec())),
+                (1, Value::Bytes(by.to_vec())),
+                (2, Value::Bytes(ready_ap.to_vec())),
+                (3, Value::Bytes(root.to_vec())),
             ]),
-            RotationEvent::Switch { new_epoch } => {
-                Value::int_map(vec![(0, Value::Uint(*new_epoch))])
-            }
+            RotationEvent::Switch {
+                proposal_id,
+                new_epoch,
+                at,
+            } => Value::int_map(vec![
+                (0, Value::Bytes(proposal_id.to_vec())),
+                (1, Value::Uint(*new_epoch)),
+                (2, Value::Uint(*at)),
+            ]),
             RotationEvent::Abort(a) => a.to_value(),
         };
-        Value::int_map(vec![
-            (0, Value::Uint(0)),
-            (1, Value::Uint(self.kind())),
-            (2, body),
-        ])
+        Value::int_map(vec![(0, Value::Uint(self.kind())), (1, body)])
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
@@ -683,41 +638,45 @@ impl RotationEvent {
     }
 
     pub fn from_value(v: &Value) -> Result<Self, Error> {
+        // §6.7 outer map: {0: type, 1: body}.
         let kind = v
-            .get(1)
+            .get(0)
             .and_then(Value::as_uint)
             .ok_or(Error::BadField("type"))?;
-        let body = v.get(2).ok_or(Error::BadField("body"))?;
+        let body = v.get(1).ok_or(Error::BadField("body"))?;
         Ok(match kind {
             ROTATION_PROPOSE => RotationEvent::Proposal(RotationProposal::from_value(body)?),
             ROTATION_READY => RotationEvent::Ready {
-                ap_id: fixed32(body.get(0).ok_or(Error::BadField("ap_id"))?)?,
+                proposal_id: fixed32(body.get(0).ok_or(Error::BadField("proposal_id"))?)?,
+                ap_id: fixed32(body.get(1).ok_or(Error::BadField("ap_id"))?)?,
                 info: ReadyInfo {
                     epoch: body
-                        .get(1)
+                        .get(2)
                         .and_then(Value::as_uint)
                         .ok_or(Error::BadField("epoch"))?,
                     tree_size: body
-                        .get(2)
+                        .get(3)
                         .and_then(Value::as_uint)
                         .ok_or(Error::BadField("tree_size"))?,
-                    root: fixed32(body.get(3).ok_or(Error::BadField("root"))?)?,
+                    root: fixed32(body.get(4).ok_or(Error::BadField("root"))?)?,
                 },
-                ready_at: body
-                    .get(4)
-                    .and_then(Value::as_uint)
-                    .ok_or(Error::BadField("ready_at"))?,
             },
             ROTATION_READY_ACK => RotationEvent::Ack {
-                by: fixed32(body.get(0).ok_or(Error::BadField("by"))?)?,
-                ready_ap: fixed32(body.get(1).ok_or(Error::BadField("ready_ap"))?)?,
-                root: fixed32(body.get(2).ok_or(Error::BadField("root"))?)?,
+                proposal_id: fixed32(body.get(0).ok_or(Error::BadField("proposal_id"))?)?,
+                by: fixed32(body.get(1).ok_or(Error::BadField("by"))?)?,
+                ready_ap: fixed32(body.get(2).ok_or(Error::BadField("ready_ap"))?)?,
+                root: fixed32(body.get(3).ok_or(Error::BadField("root"))?)?,
             },
             ROTATION_JOINT_ENTER => RotationEvent::Switch {
+                proposal_id: fixed32(body.get(0).ok_or(Error::BadField("proposal_id"))?)?,
                 new_epoch: body
-                    .get(0)
+                    .get(1)
                     .and_then(Value::as_uint)
                     .ok_or(Error::BadField("new_epoch"))?,
+                at: body
+                    .get(2)
+                    .and_then(Value::as_uint)
+                    .ok_or(Error::BadField("at"))?,
             },
             ROTATION_ABORT => RotationEvent::Abort(RotationAbort::from_value(body)?),
             _ => return Err(Error::BadField("type")),
@@ -729,12 +688,6 @@ fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
     v.as_bytes()
         .and_then(|b| b.try_into().ok())
         .ok_or(Error::BadField("fixed32"))
-}
-
-fn fixed64(v: &Value) -> Result<[u8; 64], Error> {
-    v.as_bytes()
-        .and_then(|b| b.try_into().ok())
-        .ok_or(Error::BadField("fixed64"))
 }
 
 fn ap_list(v: &Value) -> Result<Vec<[u8; 32]>, Error> {
@@ -758,15 +711,7 @@ mod tests {
             new_set: vec![ap(1), ap(2), ap(4)],
             reason: "termin expired".into(),
             deadline: 10_000,
-            sig: [0; 64],
         }
-    }
-
-    fn signed_proposal() -> (RotationProposal, SigningKey) {
-        let key = SigningKey::from_bytes(&[0x70; 32]);
-        let mut p = proposal();
-        p.sign(&key).unwrap();
-        (p, key)
     }
 
     fn abort_for(proposal_id: [u8; 32]) -> RotationAbort {
@@ -774,7 +719,6 @@ mod tests {
             proposal_id,
             epoch: 1,
             reason: "term revoked".into(),
-            sig: [0; 64],
         }
     }
 
@@ -952,23 +896,25 @@ mod tests {
 
     #[test]
     fn rotation_event_round_trips_all_five_bodies() {
-        let (proposal, key) = signed_proposal();
-        let mut abort = abort_for([0x33; 32]);
-        abort.sign(&key).unwrap();
         let events = vec![
-            RotationEvent::Proposal(proposal),
+            RotationEvent::Proposal(proposal()),
             RotationEvent::Ready {
+                proposal_id: [0x31; 32],
                 ap_id: ap(1),
                 info: ready_info(),
-                ready_at: 7,
             },
             RotationEvent::Ack {
+                proposal_id: [0x31; 32],
                 by: ap(1),
                 ready_ap: ap(2),
                 root: [3; 32],
             },
-            RotationEvent::Switch { new_epoch: 9 },
-            RotationEvent::Abort(abort),
+            RotationEvent::Switch {
+                proposal_id: [0x31; 32],
+                new_epoch: 9,
+                at: 11,
+            },
+            RotationEvent::Abort(abort_for([0x33; 32])),
         ];
         for ev in events {
             let bytes = ev.to_bytes().unwrap();
@@ -977,37 +923,19 @@ mod tests {
     }
 
     #[test]
-    fn abort_signature_covers_the_body_but_not_the_sig_field() {
-        let key = SigningKey::from_bytes(&[0x71; 32]);
-        let signer = key.verifying_key().to_bytes();
-        let mut abort = abort_for([0x33; 32]);
-        abort.sign(&key).unwrap();
-        abort.verify(&signer).unwrap();
+    fn bodies_carry_no_signature_field() {
+        // kind=17 signatures are the enclosing event's; the payload must not
+        // embed a second one (§6.7).
+        let propose = proposal().to_value();
+        assert_eq!(propose.as_map().unwrap().len(), 5);
+        assert!(propose.get(5).is_none());
 
-        // The signed domain is fields 0..=2: three keys, no signature.
-        let unsigned = cbor::decode(&abort.unsigned_bytes().unwrap()).unwrap();
-        assert_eq!(unsigned.as_map().unwrap().len(), 3);
-        assert!(unsigned.get(3).is_none());
-        // The full body carries the signature in field 3.
-        let full = abort.to_value();
-        assert_eq!(full.as_map().unwrap().len(), 4);
-        assert_eq!(
-            full.get(3).and_then(Value::as_bytes),
-            Some(&abort.sig[..]),
-            "field 3 is the signature"
-        );
+        let abort = abort_for([0x33; 32]);
+        let body = abort.to_value();
+        assert_eq!(body.as_map().unwrap().len(), 3);
+        assert!(body.get(3).is_none());
 
-        // A rewritten reason or proposal id no longer verifies, while the
-        // signature bytes themselves are untouched.
-        let mut rewritten = abort.clone();
-        rewritten.reason = "never mind".into();
-        assert!(rewritten.verify(&signer).is_err());
-        let mut renamed = abort.clone();
-        renamed.proposal_id = [0x34; 32];
-        assert!(renamed.verify(&signer).is_err());
-        assert!(abort.verify(&[0x72; 32]).is_err(), "wrong signer");
-
-        // The wire form round-trips, signature included.
+        // Both bodies round-trip and the event wrapper carries them unchanged.
         let bytes = abort.to_bytes().unwrap();
         assert_eq!(RotationAbort::from_bytes(&bytes).unwrap(), abort);
         assert_eq!(
@@ -1018,46 +946,16 @@ mod tests {
     }
 
     #[test]
-    fn proposal_id_covers_the_signature() {
-        let (signed, key) = signed_proposal();
-        let signer = key.verifying_key().to_bytes();
-        signed.verify(&signer).unwrap();
+    fn proposal_id_is_the_canonical_propose_body() {
+        let p = proposal();
+        let id: [u8; 32] = Sha256::digest(p.to_bytes().unwrap()).into();
+        assert_eq!(p.id().unwrap(), id);
+        assert_eq!(Rotation::new(p.clone(), 3, 0, 0).unwrap().proposal_id(), id);
 
-        let id = signed.id().unwrap();
-        assert_eq!(
-            Rotation::new(signed.clone(), 3, 0, 0)
-                .unwrap()
-                .proposal_id(),
-            id
-        );
-
-        // Same body, different signer: different id. Same signed proposal:
-        // stable id.
-        let mut other_signature = signed.clone();
-        other_signature
-            .sign(&SigningKey::from_bytes(&[0x71; 32]))
-            .unwrap();
-        assert_ne!(other_signature.id().unwrap(), id);
-        assert_eq!(signed.id().unwrap(), id);
-
-        // A rewrite under the same signature is a different proposal.
-        let mut rewritten = signed.clone();
+        // Stable for the same body; a rewrite is a different proposal.
+        assert_eq!(p.id().unwrap(), id);
+        let mut rewritten = p.clone();
         rewritten.reason = "other reason".into();
         assert_ne!(rewritten.id().unwrap(), id);
-        assert!(rewritten.verify(&signer).is_err());
-    }
-
-    #[test]
-    fn proposal_wire_form_round_trips_with_and_without_sig() {
-        let (signed, _key) = signed_proposal();
-        assert_eq!(
-            RotationProposal::from_bytes(&signed.to_bytes().unwrap()).unwrap(),
-            signed
-        );
-        let unsigned = proposal();
-        assert_eq!(
-            RotationProposal::from_bytes(&unsigned.to_bytes().unwrap()).unwrap(),
-            unsigned
-        );
     }
 }

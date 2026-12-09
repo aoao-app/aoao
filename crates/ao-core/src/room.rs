@@ -81,6 +81,8 @@ pub enum Error {
         kind: u64,
     },
     BadArchiveMode(u64),
+    /// A treaty version chain did not hold together (§8.3, §16 G9).
+    BadChain(&'static str),
 }
 
 impl From<cbor::Error> for Error {
@@ -94,6 +96,7 @@ impl From<crate::policy::Error> for Error {
         match e {
             crate::policy::Error::Encoding(c) => Error::Encoding(c),
             crate::policy::Error::BadField(n) => Error::BadField(n),
+            crate::policy::Error::BadChain(why) => Error::BadChain(why),
         }
     }
 }
@@ -120,6 +123,7 @@ impl std::fmt::Display for Error {
             Error::Archived { kind } => write!(f, "room is read-only, kind {kind} rejected"),
             Error::Frozen { kind } => write!(f, "room is frozen, kind {kind} rejected"),
             Error::BadArchiveMode(m) => write!(f, "bad archive mode {m}"),
+            Error::BadChain(why) => write!(f, "bad treaty chain: {why}"),
         }
     }
 }
@@ -142,6 +146,7 @@ impl Error {
             Error::CommitEpochMismatch { .. } => EpochMismatch,
             Error::Archived { .. } | Error::Frozen { .. } => Archived,
             Error::BadArchiveMode(_) => BadEncoding,
+            Error::BadChain(_) => BadEncoding,
         }
     }
 }

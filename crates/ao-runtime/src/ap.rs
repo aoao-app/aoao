@@ -26,6 +26,11 @@ pub struct ApHandle {
 }
 
 impl ApHandle {
+    /// Shared core, for background tasks and tests that drive the scheduler.
+    pub fn core(&self) -> Arc<Mutex<ApCore>> {
+        Arc::clone(&self.core)
+    }
+
     pub fn attach(&self, att: &Attachment) -> Result<(), AttachmentError> {
         let mut c = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let ap_id = self.ap_id;

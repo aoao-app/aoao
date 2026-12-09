@@ -4,9 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use ao_core::{
+    checkpoint::{Checkpoint, Rejection, Tracker as CheckpointTracker},
     credentials::{Attachment, Redirect},
     event,
     hint::EndpointHint,
@@ -14,6 +16,7 @@ use ao_core::{
     identity::DeviceCert,
     peer::{ApInvite, ApPeer, ApUnpeer},
     profile::Profile,
+    rbsr,
     treaty::Treaty,
     ErrorCode,
 };
@@ -21,11 +24,12 @@ use ao_storage::{AppendEvent, CleanupStats, JoinPending, Retention, Storage};
 
 use crate::join;
 use crate::room_store::RoomStore;
+use crate::transport::Wire;
 use crate::wire::{
     self, Challenge, Credential, CredentialReply, ErrorReply, Frame, Hello, Join, JoinReply,
     PeerEnvelope, PeerQuery, PeerReply, PendingJoinRow, PendingJoins, PendingJoinsReply, Proof,
-    Pull, PullAck, PullAckReply, PullReply, Push, PushAck, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush, RoomSync, RoomSyncReply, Ticket,
+    Pull, PullAck, PullAckReply, PullReply, Push, PushAck, Range, Reconcile, ReconcileReply,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -52,12 +56,19 @@ pub const JOIN_PENDING_RETENTION_DAYS: u64 = 30;
 
 const DAY_SECS: u64 = 86_400;
 
+/// Publish a kind=12 checkpoint after this many new events in a room (§7.3).
+pub const CHECKPOINT_EVENT_INTERVAL: u64 = 100;
+/// ... or after this many seconds without one, whichever comes first (§7.3).
+pub const CHECKPOINT_PUBLISH_SECS: u64 = 600;
+
 /// What one peer room sync ingested.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncStats {
     pub accepted: usize,
     pub stored: usize,
     pub rejected: usize,
+    /// RBSR probes this pass spent reaching the peer's id lists (§8.2).
+    pub rounds: usize,
 }
 
 pub struct ApCore {
@@ -84,6 +95,16 @@ pub struct ApCore {
     /// Rooms holding at least one pending join presentation, so a push does not
     /// have to scan the pending table on every event (§10.4).
     pending_rooms: HashSet<[u8; 32]>,
+    /// §7.3 publishing bookkeeping: room → (tree_size at the last published
+    /// checkpoint, publish time). Memory only; a restart simply publishes once
+    /// more, which is harmless.
+    checkpoint_state: HashMap<[u8; 32], (u64, u64)>,
+    /// §7.3 monitor: (writer, scope) → that writer's checkpoint history. One
+    /// tracker per pair, never shared across scopes.
+    checkpoint_trackers: HashMap<([u8; 32], [u8; 32]), CheckpointTracker>,
+    /// Alerts the checkpoint monitor raised (rollback, split view, bad
+    /// consistency), newest last. Diagnostics; they do not change a room phase.
+    checkpoint_alerts: Vec<String>,
 }
 
 impl ApCore {
@@ -104,6 +125,9 @@ impl ApCore {
             retention: Retention::default(),
             http_nonces: HashMap::new(),
             pending_rooms: HashSet::new(),
+            checkpoint_state: HashMap::new(),
+            checkpoint_trackers: HashMap::new(),
+            checkpoint_alerts: Vec::new(),
         };
         if let Some(dir) = &data_dir {
             let store = ao_storage::SqliteStorage::open(&dir.join("ap.db"))
@@ -155,6 +179,12 @@ impl ApCore {
         for (room_id, archived, raw) in store.load_treaties().map_err(std::io::Error::other)? {
             if let Ok(treaty) = Treaty::from_bytes(&raw) {
                 let mut room = RoomStore::new(treaty);
+                if let Some(raw) = store
+                    .meta(&genesis_key(&room_id))
+                    .map_err(std::io::Error::other)?
+                {
+                    room.set_genesis(raw);
+                }
                 if let Some(mode) = archived {
                     room.set_archived(mode);
                 }
@@ -274,6 +304,12 @@ impl ApCore {
     /// The device certificate used in the hello frame (ap_id as identity).
     pub fn ap_cert(&self) -> Option<&DeviceCert> {
         self.ap_cert.as_ref()
+    }
+
+    /// The device key behind [`Self::ap_cert`]; background tasks that speak the
+    /// protocol as this access point sign with it (room sync, §16 G8).
+    pub fn ap_device(&self) -> Option<&ed25519_dalek::SigningKey> {
+        self.ap_device.as_ref()
     }
 
     /// This access point's `ap_peer` record: self-signed and carrying its hint.
@@ -467,6 +503,14 @@ impl ApCore {
                         .verify_genesis()
                         .or_else(|_| treaty.verify())
                         .map_err(|_| ErrorCode::OwnerRequired.as_u8())?;
+                    // Storage keeps only the newest revision, so a room that
+                    // later revises must have its version 0 kept somewhere:
+                    // this is the foot of the policy chain (§8.3, §16 G9).
+                    if treaty.version == 0 {
+                        if let Some(store) = &self.storage {
+                            let _ = store.set_meta(&genesis_key(&push.room_id), bytes);
+                        }
+                    }
                     self.rooms.insert(push.room_id, RoomStore::new(treaty));
                 }
                 Some(existing) => {
@@ -528,6 +572,21 @@ impl ApCore {
                         .map_err(|_| ErrorCode::NotAttached.as_u8())?;
                 }
             }
+        }
+
+        // §7.3: judge every kind=12 claim this push carried, per writer. Our
+        // own checkpoints are skipped inside the monitor.
+        let incoming: Vec<([u8; 32], Vec<u8>)> = outcome
+            .accepted
+            .iter()
+            .zip(&outcome.stored)
+            .filter_map(|((writer, _), (_, raw, _))| {
+                let d = event::decode_and_verify(raw).ok()?;
+                (d.event.kind == 12).then(|| (*writer, d.event.payload.clone()))
+            })
+            .collect();
+        for (writer, payload) in incoming {
+            self.observe_checkpoint(&push.room_id, &writer, &payload);
         }
 
         // An approval or rejection in this batch decides cached presentations:
@@ -640,7 +699,6 @@ impl ApCore {
     where
         F: FnOnce(&RoomSync) -> Result<RoomSyncReply, u8>,
     {
-        let now = self.now();
         let room = self
             .rooms
             .get(&room_id)
@@ -654,6 +712,34 @@ impl ApCore {
         }
         let cursors = room.cursors();
         let reply = fetch(&RoomSync { room_id, cursors })?;
+        self.ingest_sync_reply(peer, room_id, &reply)
+    }
+
+    /// Merge one ROOM_SYNC reply into this access point's room log (§16 G8).
+    ///
+    /// Split out of [`Self::sync_from_peer`] so the background scheduler can
+    /// fetch over the network with no core lock held and only take the lock for
+    /// this merge. The authority checks are repeated here, not assumed: a reply
+    /// is only merged when the peer is delegated for the room and every event
+    /// belongs to this room's scope and is writable by its author.
+    pub fn ingest_sync_reply(
+        &mut self,
+        peer: &[u8; 32],
+        room_id: [u8; 32],
+        reply: &RoomSyncReply,
+    ) -> Result<SyncStats, u8> {
+        let now = self.now();
+        let room = self
+            .rooms
+            .get(&room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        if !room.ap_delegated(peer) {
+            return Err(if room.is_member(peer) {
+                ErrorCode::NotMember.as_u8()
+            } else {
+                ErrorCode::NoPeer.as_u8()
+            });
+        }
         if reply.room_id != room_id {
             return Err(ErrorCode::BadEncoding.as_u8());
         }
@@ -678,6 +764,21 @@ impl ApCore {
                     .map_err(|_| ErrorCode::NotAttached.as_u8())?;
             }
         }
+
+        // §7.3: the synced log may carry peers' checkpoints; judge them the
+        // same way a push does.
+        let incoming: Vec<([u8; 32], Vec<u8>)> = outcome
+            .stored
+            .iter()
+            .filter(|(_, _, kind, _)| *kind == 12)
+            .filter_map(|(writer, _, _, raw)| {
+                let d = event::decode_and_verify(raw).ok()?;
+                Some((*writer, d.event.payload.clone()))
+            })
+            .collect();
+        for (writer, payload) in incoming {
+            self.observe_checkpoint(&room_id, &writer, &payload);
+        }
         if let Some(bytes) = &treaty_bytes {
             // The synced log carried a treaty revision; keep the stored row in
             // step so retention and a restart see the same revision.
@@ -688,7 +789,236 @@ impl ApCore {
             accepted: outcome.accepted.len(),
             stored: outcome.stored.len(),
             rejected: outcome.rejected.len(),
+            rounds: 0,
         })
+    }
+
+    /// Whole-range RBSR fingerprint of one room log (§8.2, §16 G11), or `None`
+    /// when this access point does not hold the room.
+    pub fn room_fingerprint(&self, room_id: &[u8; 32]) -> Option<[u8; 16]> {
+        self.rooms
+            .get(room_id)
+            .map(|room| room.index().full_fingerprint())
+    }
+
+    /// Publish this access point's kind=12 checkpoints (§7.3).
+    ///
+    /// A room is due when [`CHECKPOINT_EVENT_INTERVAL`] events arrived since
+    /// its last checkpoint or [`CHECKPOINT_PUBLISH_SECS`] passed; `force`
+    /// publishes every live room regardless. The event is authored by the AP's
+    /// device key and scoped to the room, so consumers judge it per
+    /// `(writer, scope)` and the room log carries the claim like any other
+    /// event. Archived rooms are skipped: they accept no new events.
+    pub fn publish_checkpoints(&mut self, force: bool) -> usize {
+        let (Some(identity), Some(device), Some(cert)) = (
+            self.ap_identity.clone(),
+            self.ap_device.clone(),
+            self.ap_cert.clone(),
+        ) else {
+            return 0;
+        };
+        let now = self.now();
+        let writer = device.verifying_key().to_bytes();
+        let rooms: Vec<[u8; 32]> = self.rooms.keys().copied().collect();
+        let mut published = 0;
+        for room_id in rooms {
+            let Some(room) = self.rooms.get_mut(&room_id) else {
+                continue;
+            };
+            if room.archived_mode().is_some() {
+                continue;
+            }
+            let (baseline, at) = self
+                .checkpoint_state
+                .get(&room_id)
+                .copied()
+                .unwrap_or((0, 0));
+            let current = room.tree_size() as u64;
+            // A claim that repeats the previous one says nothing; only publish
+            // when the log actually moved.
+            let due = current.saturating_sub(baseline) >= CHECKPOINT_EVENT_INTERVAL
+                || (current > baseline && now >= at.saturating_add(CHECKPOINT_PUBLISH_SECS));
+            if !force && !due {
+                continue;
+            }
+            let seq = room.writer_next_seq(&writer);
+            let Ok(raw) = room.checkpoint_event(&identity, &device, &cert, seq, now) else {
+                continue;
+            };
+            self.checkpoint_state
+                .insert(room_id, (room.tree_size() as u64, now));
+            if let Some(store) = &self.storage {
+                let _ = store.append_room_event(&room_id, &writer, seq, 12, &raw, now);
+            }
+            published += 1;
+        }
+        published
+    }
+
+    /// Alerts the §7.3 monitor raised, oldest first. Diagnostics only.
+    pub fn checkpoint_alerts(&self) -> &[String] {
+        &self.checkpoint_alerts
+    }
+
+    /// Judge one kind=12 checkpoint this access point just stored (§7.3).
+    ///
+    /// The scope must be this room: a checkpoint for another scope says nothing
+    /// here. Our own claims are skipped (we published them). A growth needs a
+    /// consistency proof from the previous maximum; the proof is taken from
+    /// this AP's own copy of the same log, which is sound exactly when the two
+    /// copies are the same size — otherwise the claim stays unrecorded, as the
+    /// spec requires, because recording it first would let one lying claim
+    /// poison every later honest checkpoint.
+    fn observe_checkpoint(&mut self, room_id: &[u8; 32], writer: &[u8; 32], payload: &[u8]) {
+        let Ok(checkpoint) = Checkpoint::from_bytes(payload) else {
+            return;
+        };
+        if checkpoint.scope != *room_id {
+            // A checkpoint must name the log it describes. One claiming another
+            // scope under this room's event is malformed, and the two scopes
+            // MUST never be compared (§7.3).
+            self.note_checkpoint_alert(format!(
+                "checkpoint {} from {}: scope mismatch (claim {})",
+                hex32(room_id),
+                hex32(writer),
+                hex32(&checkpoint.scope)
+            ));
+            return;
+        }
+        let own_writer = self
+            .ap_device
+            .as_ref()
+            .map(|d| d.verifying_key().to_bytes());
+        if own_writer.as_ref() == Some(writer) {
+            return;
+        }
+
+        let verdict = {
+            let tracker = self
+                .checkpoint_trackers
+                .entry((*writer, *room_id))
+                .or_default();
+            match tracker.observe(&checkpoint) {
+                Ok(()) => None,
+                Err(Rejection::MissingConsistency { first, second }) => {
+                    // Only a same-size copy can judge: the proof must come from
+                    // the exact tree the peer claims, not a shorter or longer
+                    // one.
+                    let proof = match self.rooms.get(room_id) {
+                        Some(room) if room.tree_size() as u64 == second => {
+                            room.consistency_proof(first as usize)
+                        }
+                        _ => None,
+                    };
+                    match proof {
+                        None => None,
+                        Some(proof) => match tracker.observe_update(&checkpoint, &proof) {
+                            Ok(()) => None,
+                            Err(e) => Some(e.to_string()),
+                        },
+                    }
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        };
+        if let Some(why) = verdict {
+            self.note_checkpoint_alert(format!(
+                "checkpoint {} from {}: {why}",
+                hex32(room_id),
+                hex32(writer)
+            ));
+        }
+    }
+
+    /// Record one monitor verdict: stderr for operators, a bounded in-memory
+    /// list for diagnostics. Never changes room state.
+    fn note_checkpoint_alert(&mut self, line: String) {
+        eprintln!("ao-ap {line}");
+        if self.checkpoint_alerts.len() >= 64 {
+            self.checkpoint_alerts.remove(0);
+        }
+        self.checkpoint_alerts.push(line);
+    }
+
+    /// Every `(room, peer, hint)` this access point should reconcile on its own
+    /// (§16 G8): the treaty delegates the peer for the room, the peer is not
+    /// this access point, and a hint for it is known. A room that is archived
+    /// for good has nothing to merge, so it is left out; each pair appears once.
+    pub fn sync_targets(&self) -> Vec<([u8; 32], [u8; 32], Vec<u8>)> {
+        let Some(self_id) = self.ap_id() else {
+            return Vec::new();
+        };
+        let mut seen: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
+        let mut out = Vec::new();
+        for (room_id, room) in &self.rooms {
+            if room.archived_mode() == Some(1) {
+                continue;
+            }
+            for decl in &room.treaty().access_points {
+                if decl.ap_id == self_id || !seen.insert((*room_id, decl.ap_id)) {
+                    continue;
+                }
+                let Some(hint) = self.peers.get(&decl.ap_id).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if let Ok(bytes) = hint.to_bytes() {
+                    out.push((*room_id, decl.ap_id, bytes));
+                }
+            }
+        }
+        out
+    }
+
+    /// RBSR probe (§8.2, §16 G11): answer one range per request, skipping ranges
+    /// whose fingerprint already matches and sending the records themselves for
+    /// ranges at or below [`rbsr::THRESHOLD`]. That is the terminal step of the
+    /// caller's recursive drill-down: it never has to ask which keys exist,
+    /// only whether a range differs.
+    ///
+    /// Same authority rule as ROOM_SYNC: only an access point the treaty
+    /// delegates may look at the log.
+    pub fn reconcile(&mut self, auth: &HelloAuth, req: &Reconcile) -> Result<Vec<u8>, u8> {
+        let room_id = req.room_id.ok_or(ErrorCode::BadEncoding.as_u8())?;
+        let room = self
+            .rooms
+            .get(&room_id)
+            .ok_or(ErrorCode::NotAttached.as_u8())?;
+        if !room.ap_delegated(&auth.identity) {
+            return Err(if room.is_member(&auth.identity) {
+                ErrorCode::NotMember.as_u8()
+            } else {
+                ErrorCode::NoPeer.as_u8()
+            });
+        }
+        let index = room.index();
+        let entries = index.entries();
+        let mut ranges = Vec::with_capacity(req.ranges.len());
+        let mut lower: Option<rbsr::Key> = None;
+        for range in &req.ranges {
+            let lo = lower.map_or(0, |k| entries.partition_point(|e| e.key <= k));
+            let hi = entries.partition_point(|e| e.key <= range.upper).max(lo);
+            let slice = &entries[lo..hi];
+            let fingerprint = rbsr::range_fingerprint(slice);
+            let answer = if range.mode == wire::RECONCILE_FINGERPRINT {
+                if range.payload == fingerprint {
+                    Range::skip(range.upper)
+                } else if slice.len() <= rbsr::THRESHOLD {
+                    // Small enough: hand over the ids instead of another split.
+                    Range::idlist(range.upper, slice).map_err(|_| ErrorCode::BadEncoding.as_u8())?
+                } else {
+                    Range::fingerprint(range.upper, fingerprint)
+                }
+            } else {
+                // The caller asked for records outright (mode 2).
+                Range::idlist(range.upper, slice).map_err(|_| ErrorCode::BadEncoding.as_u8())?
+            };
+            ranges.push(answer);
+            lower = Some(range.upper);
+        }
+        ReconcileReply { ranges }
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
 
     /// One housekeeping pass: rotation timeout alerts and the daily join
@@ -759,7 +1089,7 @@ impl ApCore {
         // Already in the room: the join already took effect, so say so instead
         // of queueing a request nobody has to approve.
         if room.is_member(&request.requester) {
-            return join_reply(wire::JOIN_APPROVED, request_id);
+            return join_reply(wire::JOIN_APPROVED, request_id, room.policy_chain());
         }
         let grant = room
             .invite_grant(&request.token_hash)
@@ -828,7 +1158,16 @@ impl ApCore {
             // this token; let the same pass that runs on room push do it.
             self.settle_join_pending(&request.room_id);
         }
-        join_reply(state, request_id)
+        let chain = if state == join::APPROVED {
+            self.rooms
+                .get(&request.room_id)
+                .map(RoomStore::policy_chain)
+                .unwrap_or_default()
+        } else {
+            // Only an admitted newcomer needs the history (§8.3, §16 G9).
+            Vec::new()
+        };
+        join_reply(state, request_id, chain)
     }
 
     /// Owner-only, read-only view of this access point's pending join
@@ -1264,6 +1603,364 @@ pub fn spawn_cleanup(core: &Arc<std::sync::Mutex<ApCore>>) {
     });
 }
 
+/// How often the reconciliation pass runs (§16 G8).
+pub const ROOM_SYNC_PERIOD_SECS: u64 = 60;
+
+/// Retry delays for one `(room, peer)` target after a failed exchange; the last
+/// entry is the cap. A success drops the target straight back to the shortest.
+const ROOM_SYNC_BACKOFF: [u64; 4] = [60, 120, 300, 600];
+
+/// Per-target retry state: the next attempt is due at `due` (AP clock, seconds)
+/// and `delay` is the backoff that produced it (`0` before any failure). Memory
+/// only, so a restart retries immediately.
+#[derive(Clone, Copy, Debug)]
+pub struct SyncBackoff {
+    pub due: u64,
+    pub delay: u64,
+}
+
+pub type SyncState = HashMap<([u8; 32], [u8; 32]), SyncBackoff>;
+
+/// Start the access-point room sync task (§16 G8): every period it compares one
+/// whole-range fingerprint per `(room, peer)` target and catches up by cursor.
+/// Holds only a weak reference, like [`spawn_cleanup`].
+pub fn spawn_room_sync(core: &Arc<Mutex<ApCore>>, wire: Arc<dyn Wire>) {
+    spawn_room_sync_with(
+        core,
+        wire,
+        std::time::Duration::from_secs(ROOM_SYNC_PERIOD_SECS),
+    );
+}
+
+/// [`spawn_room_sync`] with an injectable period, so tests need not wait a
+/// minute between passes.
+pub fn spawn_room_sync_with(core: &Arc<Mutex<ApCore>>, wire: Arc<dyn Wire>, period: Duration) {
+    let weak: Weak<Mutex<ApCore>> = Arc::downgrade(core);
+    let mut state = SyncState::new();
+    std::thread::spawn(move || loop {
+        let Some(core) = weak.upgrade() else {
+            return;
+        };
+        sync_pass(&core, wire.as_ref(), &mut state);
+        // The sleep must not keep the access point alive.
+        drop(core);
+        std::thread::sleep(period);
+    });
+}
+
+/// One reconciliation pass over every target. The core lock only covers
+/// reading targets/fingerprints and merging a reply; every network exchange
+/// happens unlocked, so a slow peer cannot stall the access point.
+pub fn sync_pass(core: &Arc<Mutex<ApCore>>, wire: &dyn Wire, state: &mut SyncState) {
+    // §7.3: each pass also publishes whichever checkpoints are due (100 events
+    // or 10 minutes). Publishing needs no network, so it happens under the
+    // lock before the exchanges.
+    {
+        let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+        guard.publish_checkpoints(false);
+    }
+    let (now, cert, targets) = {
+        let guard = core.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cert) = guard.ap_cert().cloned() else {
+            return;
+        };
+        let targets: Vec<_> = guard
+            .sync_targets()
+            .into_iter()
+            .filter_map(|(room_id, peer, hint)| {
+                guard
+                    .room_fingerprint(&room_id)
+                    .map(|fingerprint| (room_id, peer, hint, fingerprint))
+            })
+            .collect();
+        (guard.now(), cert, targets)
+    };
+
+    for (room_id, peer, hint, fingerprint) in targets {
+        let entry = state
+            .entry((room_id, peer))
+            .or_insert(SyncBackoff { due: 0, delay: 0 });
+        if entry.due > now {
+            continue;
+        }
+        match sync_target(core, wire, &cert, room_id, &peer, &hint, fingerprint) {
+            Ok(stats) => {
+                entry.due = now;
+                // A success drops the target straight back to the base cadence.
+                entry.delay = 0;
+                if stats.stored > 0 {
+                    eprintln!(
+                        "ao-ap room sync {} <- {} stored {}",
+                        hex32(&room_id),
+                        hex32(&peer),
+                        stats.stored
+                    );
+                }
+            }
+            Err(e) => {
+                entry.delay = ROOM_SYNC_BACKOFF
+                    .iter()
+                    .copied()
+                    .find(|d| *d > entry.delay)
+                    .unwrap_or(ROOM_SYNC_BACKOFF[ROOM_SYNC_BACKOFF.len() - 1]);
+                entry.due = now.saturating_add(entry.delay);
+                eprintln!(
+                    "ao-ap room sync {} <- {}: {e}",
+                    hex32(&room_id),
+                    hex32(&peer)
+                );
+            }
+        }
+    }
+}
+
+/// Reconcile and catch up one target, trying every entry its hint offers.
+fn sync_target(
+    core: &Arc<Mutex<ApCore>>,
+    wire: &dyn Wire,
+    cert: &DeviceCert,
+    room_id: [u8; 32],
+    peer: &[u8; 32],
+    hint: &[u8],
+    fingerprint: [u8; 16],
+) -> Result<SyncStats, String> {
+    let hint = EndpointHint::from_bytes(hint).map_err(|e| format!("hint: {e:?}"))?;
+    let mut endpoints: Vec<Vec<u8>> = Vec::new();
+    if let Some(first) = hint.addrs.first() {
+        // QUIC dial form: endpoint id, then the direct addresses.
+        let mut addr = hint.id.to_vec();
+        addr.push(b'@');
+        addr.extend_from_slice(hint.addrs.join(",").as_bytes());
+        endpoints.push(addr);
+        // TCP harness form: the bare `ip:port` text.
+        endpoints.push(first.clone().into_bytes());
+    }
+    endpoints.extend(hint.http.iter().map(|url| url.as_bytes().to_vec()));
+    if endpoints.is_empty() {
+        return Err("hint carries no address".into());
+    }
+
+    let mut last = String::new();
+    for endpoint in endpoints {
+        match sync_at(core, wire, cert, room_id, peer, &endpoint, fingerprint) {
+            Ok(stats) => return Ok(stats),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Key-space bounds for a drill-down: the first range covers everything up to
+/// `KEY_MAX`.
+const KEY_MIN: rbsr::Key = rbsr::Key {
+    writer: [0u8; 32],
+    seq: 0,
+};
+const KEY_MAX: rbsr::Key = rbsr::Key {
+    writer: [0xff; 32],
+    seq: u64::MAX,
+};
+
+/// One recursive RBSR probe against one endpoint (§8.2, §16 G11).
+///
+/// The peer answers a matching range with `skip`, a divergent range at or
+/// below its threshold with the records themselves, and anything larger with a
+/// fingerprint; a fingerprint reply is split at the key-space midpoint and both
+/// halves are probed. Each leaf therefore either matches or names exactly the
+/// records this side lacks, which is what the caller pulls by cursor.
+struct Drill<'a> {
+    wire: &'a dyn Wire,
+    cert: &'a DeviceCert,
+    endpoint: &'a [u8],
+    room_id: [u8; 32],
+    local: &'a rbsr::Index,
+    missing: Vec<rbsr::Key>,
+    rounds: usize,
+    /// A divergent point range cannot be split any further; the caller then
+    /// falls back to a cursor pull over the whole log.
+    force_full: bool,
+}
+
+impl Drill<'_> {
+    fn walk(&mut self, lower: Option<rbsr::Key>, upper: rbsr::Key) -> Result<(), String> {
+        let lo = lower
+            .as_ref()
+            .map_or(0, |k| self.local.entries().partition_point(|e| e.key <= *k));
+        let hi = self
+            .local
+            .entries()
+            .partition_point(|e| e.key <= upper)
+            .max(lo);
+        let fingerprint = self.local.fingerprint(lo, hi);
+        let request = Reconcile {
+            ranges: vec![Range::fingerprint(upper, fingerprint)],
+            room_id: Some(self.room_id),
+        };
+        let reply = self
+            .wire
+            .reconcile(self.endpoint, self.cert, &request)
+            .map_err(|e| e.to_string())?;
+        self.rounds += 1;
+        let range = reply
+            .ranges
+            .last()
+            .cloned()
+            .ok_or("empty reconcile reply")?;
+        match range.mode {
+            wire::RECONCILE_SKIP => Ok(()),
+            wire::RECONCILE_IDLIST => self.collect_ids(&range.payload),
+            _ => {
+                // Split at a local record strictly inside the range: the peer's
+                // log normally shares most keys, so recursion stays O(log n).
+                let low_bound = lower.as_ref().unwrap_or(&KEY_MIN);
+                let mut split = None;
+                if hi - lo >= 2 {
+                    let mut idx = lo + (hi - lo) / 2;
+                    loop {
+                        let key = self.local.entries()[idx].key;
+                        if key > *low_bound && key < upper {
+                            split = Some(key);
+                            break;
+                        }
+                        if idx == lo {
+                            break;
+                        }
+                        idx -= 1;
+                    }
+                }
+                match split {
+                    Some(mid) => {
+                        self.walk(lower, mid)?;
+                        self.walk(Some(mid), upper)
+                    }
+                    // Nothing local to split at (this side is empty, or every
+                    // key sits on a boundary): ask for the ids outright. One
+                    // extra round beats bisecting empty 320-bit key space.
+                    None => self.fetch_ids(upper),
+                }
+            }
+        }
+    }
+
+    /// Ask for the records of one range in `idlist` mode and note those this
+    /// side lacks (§8.2 mode 2).
+    fn fetch_ids(&mut self, upper: rbsr::Key) -> Result<(), String> {
+        let request = Reconcile {
+            ranges: vec![Range {
+                upper,
+                mode: wire::RECONCILE_IDLIST,
+                payload: Vec::new(),
+            }],
+            room_id: Some(self.room_id),
+        };
+        let reply = self
+            .wire
+            .reconcile(self.endpoint, self.cert, &request)
+            .map_err(|e| e.to_string())?;
+        self.rounds += 1;
+        let range = reply.ranges.last().ok_or("empty reconcile reply")?;
+        if range.mode != wire::RECONCILE_IDLIST {
+            self.force_full = true;
+            return Ok(());
+        }
+        self.collect_ids(&range.payload)
+    }
+
+    fn collect_ids(&mut self, payload: &[u8]) -> Result<(), String> {
+        let entries = rbsr::decode_idlist(payload).map_err(|e| format!("idlist: {e}"))?;
+        for entry in entries {
+            if self.local.get(&entry.key).is_none() {
+                self.missing.push(entry.key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Cursors for the catch-up pull: the earliest missing seq for each writer that
+/// lacks records, and the local head for every other writer so its log is not
+/// re-sent.
+fn cursors_for(local: &rbsr::Index, missing: &[rbsr::Key], full: bool) -> Vec<([u8; 32], u64)> {
+    if full {
+        // Pull everything: an empty cursor list means seq 0 per writer.
+        return Vec::new();
+    }
+    let mut per_writer: HashMap<[u8; 32], u64> = HashMap::new();
+    for entry in local.entries() {
+        let next = entry.key.seq.saturating_add(1);
+        per_writer
+            .entry(entry.key.writer)
+            .and_modify(|seq| *seq = (*seq).max(next))
+            .or_insert(next);
+    }
+    for key in missing {
+        per_writer
+            .entry(key.writer)
+            .and_modify(|seq| *seq = (*seq).min(key.seq))
+            .or_insert(key.seq);
+    }
+    let mut out: Vec<([u8; 32], u64)> = per_writer.into_iter().collect();
+    out.sort_by_key(|(writer, _)| *writer);
+    out
+}
+
+/// One exchange against one endpoint: drill down over fingerprints until the
+/// peer hands over id lists, then pull the log past the earliest missing seq
+/// per writer.
+fn sync_at(
+    core: &Arc<Mutex<ApCore>>,
+    wire: &dyn Wire,
+    cert: &DeviceCert,
+    room_id: [u8; 32],
+    peer: &[u8; 32],
+    endpoint: &[u8],
+    _fingerprint: [u8; 16],
+) -> Result<SyncStats, String> {
+    let local = {
+        let guard = core.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .rooms()
+            .get(&room_id)
+            .map(RoomStore::index)
+            .unwrap_or_default()
+    };
+    let mut drill = Drill {
+        wire,
+        cert,
+        endpoint,
+        room_id,
+        local: &local,
+        missing: Vec::new(),
+        rounds: 0,
+        force_full: false,
+    };
+    drill.walk(None, KEY_MAX)?;
+    if drill.missing.is_empty() && !drill.force_full {
+        return Ok(SyncStats::default());
+    }
+
+    let cursors = cursors_for(&local, &drill.missing, drill.force_full);
+    let reply = wire
+        .room_sync(endpoint, cert, &RoomSync { room_id, cursors })
+        .map_err(|e| e.to_string())?;
+    let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stats = guard
+        .ingest_sync_reply(peer, room_id, &reply)
+        .map_err(|code| format!("ingest 0x{code:02x}"))?;
+    stats.rounds = drill.rounds;
+    Ok(stats)
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Meta key holding a room's genesis treaty bytes (§8.3, §16 G9).
+fn genesis_key(room_id: &[u8; 32]) -> String {
+    let hex: String = room_id.iter().map(|b| format!("{b:02x}")).collect();
+    format!("room.genesis.{hex}")
+}
+
 /// Map a credential error onto the §13 codes.
 fn attachment_code(e: AttachmentError) -> u8 {
     match e {
@@ -1286,11 +1983,15 @@ fn peer_envelope(kind: u64, payload: Vec<u8>) -> Result<Vec<u8>, ao_core::cbor::
     PeerEnvelope { payload }.to_frame(kind)?.encode()
 }
 
-fn join_reply(state: u64, request_id: [u8; 32]) -> Result<Vec<u8>, u8> {
-    JoinReply { state, request_id }
-        .to_frame()
-        .and_then(|f| f.encode())
-        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+fn join_reply(state: u64, request_id: [u8; 32], policy_chain: Vec<Vec<u8>>) -> Result<Vec<u8>, u8> {
+    JoinReply {
+        state,
+        request_id,
+        policy_chain,
+    }
+    .to_frame()
+    .and_then(|f| f.encode())
+    .map_err(|_| ErrorCode::BadEncoding.as_u8())
 }
 
 /// Result of one request after the handshake.
@@ -1417,6 +2118,13 @@ impl ApCore {
             },
             wire::ROOM_SYNC => match RoomSync::from_frame(&frame) {
                 Ok(s) => match self.room_sync(auth, &s) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::RECONCILE => match Reconcile::from_frame(&frame) {
+                Ok(r) => match self.reconcile(auth, &r) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

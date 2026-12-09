@@ -154,24 +154,36 @@ fn checkpoint_vectors() {
     println!("tree_size_20_root = {}", hex(&tree.root()));
 
     let mut t = Tracker::new();
-    t.observe(&Checkpoint::new(10, root10, 0)).unwrap();
+    let scope = [0x11; 32];
+    println!(
+        "checkpoint_10 = {}",
+        hex(&Checkpoint::new(10, root10, 0, scope).to_bytes().unwrap())
+    );
+    t.observe(&Checkpoint::new(10, root10, 0, scope)).unwrap();
     println!(
         "judge_rollback_9 = {}",
-        match t.observe(&Checkpoint::new(9, root10, 0)) {
+        match t.observe(&Checkpoint::new(9, root10, 0, scope)) {
             Err(e) => format!("reject: {e}"),
             Ok(()) => "accept".to_string(),
         }
     );
     println!(
         "judge_split_view_10 = {}",
-        match t.observe(&Checkpoint::new(10, [0x11; 32], 0)) {
+        match t.observe(&Checkpoint::new(10, [0x11; 32], 0, scope)) {
+            Err(e) => format!("reject: {e}"),
+            Ok(()) => "accept".to_string(),
+        }
+    );
+    println!(
+        "judge_other_scope_9 = {}",
+        match t.observe(&Checkpoint::new(9, root10, 0, [0x22; 32])) {
             Err(e) => format!("reject: {e}"),
             Ok(()) => "accept".to_string(),
         }
     );
     println!(
         "judge_growth_20_no_proof = {}",
-        match t.observe(&Checkpoint::new(20, tree.root(), 0)) {
+        match t.observe(&Checkpoint::new(20, tree.root(), 0, scope)) {
             Err(e) => format!("reject: {e}"),
             Ok(()) => "accept".to_string(),
         }
@@ -179,7 +191,7 @@ fn checkpoint_vectors() {
     println!(
         "judge_growth_20_with_proof = {}",
         match t.observe_update(
-            &Checkpoint::new(20, tree.root(), 0),
+            &Checkpoint::new(20, tree.root(), 0, scope),
             &tree.consistency_proof(10).unwrap(),
         ) {
             Err(e) => format!("reject: {e}"),
@@ -1161,7 +1173,6 @@ fn rotation_vectors() {
         new_set: vec![ap(1), ap(2), ap(4)],
         reason: "term expired".into(),
         deadline: 10_000,
-        sig: [0; 64],
     };
     println!(
         "two_swaps = {}",
@@ -1231,25 +1242,17 @@ fn rotation_abort_vectors() {
     use ao_core::rotation::{Rotation, RotationAbort, RotationEvent, RotationProposal};
 
     let ap = |n: u8| [n; 32];
-    let key = SigningKey::from_bytes(&[0x74u8; 32]);
-    let signer = key.verifying_key().to_bytes();
-    let mut proposal = RotationProposal {
+    let proposal = RotationProposal {
         version: 0,
         room_id: [0x11; 32],
         old_set: vec![ap(1), ap(2), ap(3)],
         new_set: vec![ap(1), ap(2), ap(4)],
         reason: "term expired".into(),
         deadline: 10_000,
-        sig: [0; 64],
     };
-    proposal.sign(&key).unwrap();
     let proposal_id = proposal.id().unwrap();
-    println!(
-        "proposal_unsigned = {}",
-        hex(&proposal.unsigned_bytes().unwrap())
-    );
+    println!("proposal_body = {}", hex(&proposal.to_bytes().unwrap()));
     println!("proposal_id = {}", hex(&proposal_id));
-    println!("proposal_verifies = {}", proposal.verify(&signer).is_ok());
     println!(
         "propose_event = {}",
         hex(&RotationEvent::Proposal(proposal.clone())
@@ -1257,22 +1260,12 @@ fn rotation_abort_vectors() {
             .unwrap())
     );
 
-    let mut abort = RotationAbort {
+    let abort = RotationAbort {
         proposal_id,
         epoch: 1,
         reason: "term revoked".into(),
-        sig: [0; 64],
     };
-    abort.sign(&key).unwrap();
-    println!("abort_unsigned = {}", hex(&abort.unsigned_bytes().unwrap()));
-    println!("abort_sig = {}", hex(&abort.sig));
-    println!("abort_verifies = {}", abort.verify(&signer).is_ok());
-    let mut rewritten = abort.clone();
-    rewritten.reason = "other reason".into();
-    println!(
-        "abort_rewritten_verifies = {}",
-        rewritten.verify(&signer).is_ok()
-    );
+    println!("abort_body = {}", hex(&abort.to_bytes().unwrap()));
     println!(
         "abort_event = {}",
         hex(&RotationEvent::Abort(abort).to_bytes().unwrap())
@@ -1287,7 +1280,6 @@ fn rotation_abort_vectors() {
                 new_set: vec![[1; 32], [2; 32], [4; 32]],
                 reason: "term expired".into(),
                 deadline: 10_000,
-                sig: [0; 64],
             },
             3,
             0,
@@ -1514,6 +1506,7 @@ fn frame_vectors() {
             &JoinReply {
                 state: JOIN_PENDING,
                 request_id,
+                policy_chain: Vec::new(),
             }
             .to_frame()
             .unwrap()
@@ -1525,6 +1518,22 @@ fn frame_vectors() {
             &JoinReply {
                 state: JOIN_APPROVED,
                 request_id,
+                policy_chain: Vec::new(),
+            }
+            .to_frame()
+            .unwrap()
+        )
+    );
+    // §16 G9: field 2 carries the treaty version chain, genesis first. The
+    // chain bytes are placeholders like the JOIN profile above; the vector pins
+    // the encoding, not a signature.
+    println!(
+        "join_reply_approved_chain = {}",
+        frame_hex(
+            &JoinReply {
+                state: JOIN_APPROVED,
+                request_id,
+                policy_chain: vec![vec![0xa0], vec![0xa1]],
             }
             .to_frame()
             .unwrap()
@@ -1578,7 +1587,8 @@ fn frame_vectors() {
         "reconcile = {}",
         frame_hex(
             &Reconcile {
-                ranges: ranges.clone()
+                ranges: ranges.clone(),
+                room_id: None,
             }
             .to_frame()
             .unwrap()

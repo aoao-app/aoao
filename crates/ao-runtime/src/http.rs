@@ -25,14 +25,16 @@ use sha2::{Digest, Sha256};
 
 use crate::iroh::IrohAp;
 use crate::transport::{
-    hello_bytes, parse_credential_reply, parse_peer_reply, parse_pending_joins_reply,
-    parse_pull_ack_reply, parse_pull_reply, parse_push_reply, parse_room_ack,
-    parse_room_head_reply, PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_credential_reply, parse_join_reply, parse_peer_reply,
+    parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
+    parse_reconcile_reply, parse_room_ack, parse_room_head_reply, parse_room_sync_reply,
+    PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    Challenge, Credential, CredentialReply, Frame, PeerQuery, PendingJoins, PendingJoinsReply,
-    Proof, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush, Ticket, CHALLENGE,
-    REF_NONCE, REF_TICKET, TICKET,
+    Challenge, Credential, CredentialReply, Frame, Join, JoinReply, PeerQuery, PendingJoins,
+    PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply, RoomHead,
+    RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket, CHALLENGE, REF_NONCE,
+    REF_TICKET, TICKET,
 };
 
 /// One POST is bounded by this many seconds (§2.4). The HTTP client has no
@@ -457,6 +459,30 @@ impl Wire for HttpWire {
         parse_credential_reply(&self.exchange(endpoint, cert, &frame)?)
     }
 
+    fn reconcile(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &Reconcile,
+    ) -> io::Result<ReconcileReply> {
+        let frame = req
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reconcile"))?;
+        parse_reconcile_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
+
+    fn room_sync(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &RoomSync,
+    ) -> io::Result<RoomSyncReply> {
+        let frame = req
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room sync"))?;
+        parse_room_sync_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
+
     fn pending_joins(
         &self,
         endpoint: &[u8],
@@ -467,6 +493,13 @@ impl Wire for HttpWire {
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pending joins"))?;
         parse_pending_joins_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
+
+    fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply> {
+        let frame = join
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "join"))?;
+        parse_join_reply(&self.exchange(endpoint, cert, &frame)?)
     }
 }
 /// Routes each request by endpoint form: a text URL goes to the HTTP entry
@@ -590,6 +623,32 @@ impl Wire for RoutingWire {
         }
     }
 
+    fn reconcile(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &Reconcile,
+    ) -> io::Result<ReconcileReply> {
+        if Self::is_http(endpoint) {
+            self.http.reconcile(endpoint, cert, req)
+        } else {
+            self.iroh.reconcile(endpoint, cert, req)
+        }
+    }
+
+    fn room_sync(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        req: &RoomSync,
+    ) -> io::Result<RoomSyncReply> {
+        if Self::is_http(endpoint) {
+            self.http.room_sync(endpoint, cert, req)
+        } else {
+            self.iroh.room_sync(endpoint, cert, req)
+        }
+    }
+
     fn pending_joins(
         &self,
         endpoint: &[u8],
@@ -600,6 +659,14 @@ impl Wire for RoutingWire {
             self.http.pending_joins(endpoint, cert, request)
         } else {
             self.iroh.pending_joins(endpoint, cert, request)
+        }
+    }
+
+    fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply> {
+        if Self::is_http(endpoint) {
+            self.http.join(endpoint, cert, join)
+        } else {
+            self.iroh.join(endpoint, cert, join)
         }
     }
 }

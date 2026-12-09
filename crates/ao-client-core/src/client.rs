@@ -18,7 +18,7 @@ use ao_core::session::{
     session_id, ContactCard, SessionAnswer, SessionOffer, ANSWER_CONFLICT, ANSWER_OK, ANSWER_STALE,
     ANSWER_UNREACHABLE, KIND_SESSION_ANSWER, KIND_SESSION_OFFER,
 };
-use ao_core::treaty::Treaty;
+use ao_core::treaty::{Treaty, ROLE_ADMIN, ROLE_OWNER};
 use ao_core::wire::{Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomPull, RoomPush};
 use ed25519_dalek::SigningKey;
 
@@ -73,6 +73,10 @@ const META_SESSION_NONCE: &str = "session.nonce.";
 /// Per-room pull lower bound learned from a welcome (§8.3 / §16 G4), keyed by
 /// room id: `[(writer, next_seq)]` the newcomer must not pull below.
 const META_JOIN_CURSORS: &str = "room.join_cursors.";
+/// Treaty version chain an access point returned in JOIN_REPLY, keyed by room
+/// id: CBOR array of canonical signed treaty bytes, genesis first (§8.3,
+/// §16 G9). Absent means the access point could not prove its history.
+const META_POLICY_CHAIN: &str = "policy_chain.";
 /// After this many fast attempts the outbox slows down to [`HOURLY_RETRY_SECS`]
 /// instead of dropping the event: an unreachable peer is a terminal state, but
 /// the user's message still belongs to them. Nothing is ever deleted here.
@@ -268,6 +272,86 @@ pub struct InviteAccepted {
     /// Whether our card (with a fresh KeyPackage) went out to them.
     pub card_sent: bool,
     pub expires_at: u64,
+}
+
+/// State an access point reported for one join presentation (§10.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinState {
+    /// Cached and waiting for an approver.
+    Pending,
+    /// The room log already carries `join_approve`; the welcome follows.
+    Approved,
+    /// Refused, or approved then rejected (§10.4 kind 9).
+    Rejected,
+}
+
+impl JoinState {
+    pub fn code(self) -> u64 {
+        match self {
+            JoinState::Pending => ao_core::wire::JOIN_PENDING,
+            JoinState::Approved => ao_core::wire::JOIN_APPROVED,
+            JoinState::Rejected => ao_core::wire::JOIN_REJECTED,
+        }
+    }
+
+    pub fn from_code(code: u64) -> Self {
+        match code {
+            ao_core::wire::JOIN_APPROVED => JoinState::Approved,
+            ao_core::wire::JOIN_REJECTED => JoinState::Rejected,
+            _ => JoinState::Pending,
+        }
+    }
+}
+
+/// One entry access point's answer to a presentation (§10.4).
+#[derive(Clone, Debug)]
+pub struct JoinAttempt {
+    /// Endpoint bytes the JOIN was sent to.
+    pub entry: Vec<u8>,
+    pub state: JoinState,
+    pub request_id: host::Key32,
+    /// Treaty links the answer carried; empty when the AP could not prove its
+    /// history, or when the answer was not an approval (§8.3).
+    pub chain_len: usize,
+    /// Set when this entry failed, with the carrier's explanation.
+    pub error: Option<String>,
+}
+
+/// Persisted presentation state for one room (§10.4). The approval itself lives
+/// in the room log; this is what the client remembers between runs.
+#[derive(Clone, Debug)]
+pub struct JoinRecord {
+    pub room_id: host::Key32,
+    pub request_id: host::Key32,
+    pub token_hash: host::Key32,
+    pub state: JoinState,
+    pub updated_at: u64,
+}
+
+/// Outcome of logging an `invite_grant` (§10.3) for an invite link.
+#[derive(Clone, Debug)]
+pub struct GrantSent {
+    pub room_id: host::Key32,
+    pub token_hash: host::Key32,
+    /// Access points that took the grant.
+    pub accepted: usize,
+    pub attempted: usize,
+    /// Per-event reject codes from the access points.
+    pub rejected: Vec<u64>,
+}
+
+/// Result of presenting one invite token (§10.4). Approving still happens in
+/// the room log; this carries whatever the entry access points answered.
+#[derive(Clone, Debug)]
+pub struct JoinRequest {
+    pub room_id: host::Key32,
+    pub request_id: host::Key32,
+    /// Most advanced state seen across the entry access points.
+    pub state: JoinState,
+    /// One row per entry AP, in link order.
+    pub attempts: Vec<JoinAttempt>,
+    /// Whether the approved answer's treaty chain verified and is stored.
+    pub chain_verified: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,9 +719,9 @@ impl Client {
     }
 
     /// Build an invite link (§6.10): `kind` 1 = one-time, 2 = room, 3 = contact.
-    /// Entry APs are the hints handed to the invitee; `http_hint` is taken from
-    /// the first entry AP's published HTTP URL so the link works through an
-    /// HTTPS reverse proxy.
+    /// Entry APs are given as endpoint hints; the link keeps only their 32-byte
+    /// ids (§10.1) plus the first published HTTP URL as `http_hint`, which is
+    /// what keeps the link printable and QR-scannable.
     pub fn invite_link(
         &mut self,
         kind: u64,
@@ -648,15 +732,33 @@ impl Client {
     ) -> Result<String> {
         let mut token = vec![0u8; 32];
         self.random.fill(&mut token);
-        let http_hint = entry_aps
-            .first()
-            .and_then(|h| ao_core::hint::EndpointHint::from_bytes(h).ok())
-            .and_then(|h| h.http.first().cloned());
+        let mut ids: Vec<Vec<u8>> = Vec::new();
+        let mut http_hint: Option<String> = None;
+        for hint_bytes in entry_aps {
+            match ao_core::hint::EndpointHint::from_bytes(hint_bytes) {
+                Ok(hint) => {
+                    if !ids.iter().any(|id| id.as_slice() == hint.id) {
+                        ids.push(hint.id.to_vec());
+                    }
+                    if http_hint.is_none() {
+                        http_hint = hint.http.first().cloned();
+                    }
+                }
+                // A bare id is already the link form; anything else is not an
+                // entry this client can express.
+                Err(_) if hint_bytes.len() == 32 => {
+                    if !ids.iter().any(|id| id == hint_bytes) {
+                        ids.push(hint_bytes.clone());
+                    }
+                }
+                Err(e) => return Err(protocol(e)),
+            }
+        }
         let inv = ao_core::invite::Invite {
             version: 0,
             kind,
             room_id: room_id.unwrap_or([0u8; 32]),
-            ap_endpoints: entry_aps.to_vec(),
+            ap_endpoints: ids,
             token,
             expires_at: now + ttl,
             recipient_pub: None,
@@ -1470,6 +1572,47 @@ impl Client {
         Some(parsed)
     }
 
+    /// Take the treaty chain an access point returned in JOIN_REPLY field 2
+    /// (§8.3, §16 G9) and verify it before the welcome arrives.
+    ///
+    /// Every link is an owner-signed treaty, so a chain that verifies is the
+    /// room's real version history: one room id, versions 0..n with no gap,
+    /// epochs that never step back. An empty chain means the access point has
+    /// no history to show (pre-G9 or an incomplete log); the join then behaves
+    /// as it did before G9, and the room is reported chain-unverified.
+    pub fn accept_policy_chain(&mut self, room_id: host::Key32, chain: &[Vec<u8>]) -> Result<()> {
+        if chain.is_empty() {
+            return Ok(());
+        }
+        let latest = ao_core::policy::verify_chain(chain).map_err(protocol)?;
+        if latest.room_id != room_id {
+            return Err(protocol("policy chain belongs to another room"));
+        }
+        let items = chain.iter().map(|raw| Value::Bytes(raw.clone())).collect();
+        let bytes = ao_core::cbor::to_bytes(&Value::Array(items)).map_err(protocol)?;
+        self.storage.set_meta(&policy_chain_key(&room_id), &bytes)?;
+        Ok(())
+    }
+
+    /// Verified chain for `room_id`, genesis first, empty when the join carried
+    /// none. Read-only: display and diagnostics, not admission.
+    pub fn room_policy_chain(&self, room_id: host::Key32) -> Result<Vec<Vec<u8>>> {
+        let Some(bytes) = self.storage.meta(&policy_chain_key(&room_id))? else {
+            return Ok(Vec::new());
+        };
+        ao_core::cbor::decode(&bytes)
+            .map_err(protocol)?
+            .as_array()
+            .ok_or_else(|| protocol("stored policy chain is not an array"))?
+            .iter()
+            .map(|raw| {
+                raw.as_bytes()
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| protocol("stored policy chain entry is not bytes"))
+            })
+            .collect()
+    }
+
     /// Accept a room welcome (§8.3): register the treaty it carries, persist the
     /// join cursors it carries, and join the MLS group so this client can read
     /// the room right away.
@@ -1482,6 +1625,16 @@ impl Client {
         let treaty = Treaty::from_bytes(&welcome.treaty).map_err(protocol)?;
         if treaty.room_id != welcome.room_id {
             return Err(protocol("welcome room id does not match its treaty"));
+        }
+        // §16 G9: a chain verified at join time must end exactly at the treaty
+        // the welcome hands over. A mismatch means the access point showed one
+        // history and admitted this client into another; refuse the room.
+        if let Some(latest) = self.room_policy_chain(welcome.room_id)?.last() {
+            if latest != &welcome.treaty {
+                return Err(protocol(
+                    "welcome treaty does not match the verified policy chain",
+                ));
+            }
         }
         self.register_room(&treaty, &welcome.aps)?;
         // Only a device that is not yet in the group may lower its cursors to
@@ -2148,9 +2301,255 @@ impl Client {
         })
     }
 
-    /// Session proposal, ICE-style (§11.1): gather both anchors plus a neutral
-    /// candidate, check every pair locally, then offer the fixed set. The
-    /// answer arrives as a direct event (kind 23) and is applied in `pull`.
+    /// Present the token in an invite link to its entry access points
+    /// (§10.4, frame 26/27).
+    ///
+    /// Every entry AP is tried once, in link order; an unreachable one is
+    /// recorded and skipped, because a second entry may still answer. The most
+    /// advanced answer wins (approved beats pending beats rejected), and an
+    /// approved answer's treaty chain is verified and stored before it is
+    /// reported — the same chain `accept_room_welcome` later binds the welcome
+    /// to (§8.3, §16 G9).
+    ///
+    /// Presenting a token never makes this client a member: the owner's
+    /// `join_approve` in the room log does, and the welcome arrives by direct
+    /// event afterwards. So this returns `pending` in the normal case.
+    ///
+    /// `extra_entries` are endpoint hints distributed out of band (§10.1): a
+    /// link normally carries ids plus `http_hint`, and an id alone is not an
+    /// address. A link with neither is refused explicitly instead of being
+    /// tried silently.
+    pub fn request_join(
+        &mut self,
+        link: &str,
+        extra_entries: &[Vec<u8>],
+        now: u64,
+    ) -> Result<JoinRequest> {
+        use sha2::{Digest, Sha256};
+
+        let inv = ao_core::invite::Invite::from_link(link).map_err(protocol)?;
+        inv.validate().map_err(protocol)?;
+        if inv.kind == 3 {
+            return Err(protocol("contact link does not join a room"));
+        }
+        if now > inv.expires_at {
+            return Err(protocol("invite expired"));
+        }
+        if let Some(bound) = inv.recipient_pub {
+            if bound != self.member {
+                return Err(protocol("invite is bound to another identity"));
+            }
+        }
+        // §10.4: the AP checks the profile is self-signed and belongs to the
+        // requester; a join without one would be refused there anyway.
+        let profile = self
+            .storage
+            .meta(META_PROFILE)?
+            .ok_or_else(|| protocol("join needs a profile: set one first"))?;
+        let token_hash: [u8; 32] = Sha256::digest(&inv.token).into();
+        let entries = entry_endpoints(&inv, extra_entries)?;
+        let join = ao_core::wire::Join {
+            room_id: inv.room_id,
+            token_hash,
+            requester: self.member,
+            profile,
+        };
+        let cert = self.device_cert(now)?;
+        let mut attempts = Vec::new();
+        let mut best: Option<(JoinState, [u8; 32])> = None;
+        let mut chain: Option<Vec<Vec<u8>>> = None;
+        for ep in &entries {
+            match self.transport.join(ep, &cert, &join) {
+                Ok(reply) => {
+                    let state = JoinState::from_code(reply.state);
+                    if state == JoinState::Approved && !reply.policy_chain.is_empty() {
+                        chain = Some(reply.policy_chain.clone());
+                    }
+                    attempts.push(JoinAttempt {
+                        entry: ep.bytes.clone(),
+                        state,
+                        request_id: reply.request_id,
+                        chain_len: reply.policy_chain.len(),
+                        error: None,
+                    });
+                    best = Some(match best {
+                        None => (state, reply.request_id),
+                        Some((current, id)) => match (current, state) {
+                            (JoinState::Approved, _) => (current, id),
+                            (_, JoinState::Approved) => (state, reply.request_id),
+                            (JoinState::Pending, JoinState::Rejected) => (state, reply.request_id),
+                            _ => (current, id),
+                        },
+                    });
+                }
+                Err(e) => attempts.push(JoinAttempt {
+                    entry: ep.bytes.clone(),
+                    state: JoinState::Pending,
+                    request_id: [0; 32],
+                    chain_len: 0,
+                    error: Some(e.to_string()),
+                }),
+            }
+        }
+        let (state, request_id) = best.ok_or_else(|| {
+            let why = attempts
+                .first()
+                .and_then(|a| a.error.clone())
+                .unwrap_or_else(|| "no entry access point answered".into());
+            protocol(why)
+        })?;
+        let mut chain_verified = false;
+        if let Some(chain) = chain {
+            self.accept_policy_chain(inv.room_id, &chain)?;
+            chain_verified = true;
+        }
+        self.store_join(&inv.room_id, request_id, token_hash, state, now)?;
+        Ok(JoinRequest {
+            room_id: inv.room_id,
+            request_id,
+            state,
+            attempts,
+            chain_verified,
+        })
+    }
+
+    /// Last presentation this client made for `room_id`, from local metadata.
+    /// Absent means this client never presented a token for that room.
+    pub fn join_request(&self, room_id: host::Key32) -> Result<Option<JoinRecord>> {
+        let Some(bytes) = self.storage.meta(&join_key(&room_id))? else {
+            return Ok(None);
+        };
+        let v = ao_core::cbor::decode(&bytes).map_err(protocol)?;
+        let request_id: [u8; 32] = v
+            .get(0)
+            .and_then(Value::as_bytes)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| protocol("stored join record is corrupt"))?;
+        let state = JoinState::from_code(
+            v.get(1)
+                .and_then(Value::as_uint)
+                .ok_or_else(|| protocol("stored join record is corrupt"))?,
+        );
+        let token_hash: [u8; 32] = v
+            .get(2)
+            .and_then(Value::as_bytes)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| protocol("stored join record is corrupt"))?;
+        let updated_at = v.get(3).and_then(Value::as_uint).unwrap_or(0);
+        Ok(Some(JoinRecord {
+            room_id,
+            request_id,
+            token_hash,
+            state,
+            updated_at,
+        }))
+    }
+
+    fn store_join(
+        &mut self,
+        room_id: &host::Key32,
+        request_id: [u8; 32],
+        token_hash: [u8; 32],
+        state: JoinState,
+        now: u64,
+    ) -> Result<()> {
+        let record = Value::int_map(vec![
+            (0, Value::Bytes(request_id.to_vec())),
+            (1, Value::Uint(state.code())),
+            (2, Value::Bytes(token_hash.to_vec())),
+            (3, Value::Uint(now)),
+        ]);
+        let bytes = ao_core::cbor::to_bytes(&record).map_err(protocol)?;
+        self.storage.set_meta(&join_key(room_id), &bytes)?;
+        Ok(())
+    }
+
+    /// Log the `invite_grant` (kind 6) that makes an invite token real
+    /// (§10.3). An invite link alone grants nothing: access points only admit
+    /// a presentation whose token hash an owner or admin wrote into the room
+    /// log, so issuing a link for somebody else is a two-step act.
+    ///
+    /// `max_uses` 1 spends the token on the first approved join; 0 marks a
+    /// reusable room link where each requester still needs an approval.
+    pub fn grant_invite_link(
+        &mut self,
+        link: &str,
+        role_hint: u64,
+        max_uses: u64,
+        now: u64,
+    ) -> Result<GrantSent> {
+        use sha2::{Digest, Sha256};
+
+        let inv = ao_core::invite::Invite::from_link(link).map_err(protocol)?;
+        inv.validate().map_err(protocol)?;
+        if inv.kind == 3 {
+            return Err(protocol("contact link does not join a room"));
+        }
+        let room = self
+            .storage
+            .room(&inv.room_id)?
+            .ok_or(ClientError::NoRoom(inv.room_id))?;
+        let treaty = Treaty::from_bytes(&room.treaty_raw).map_err(protocol)?;
+        if !matches!(
+            treaty.role_of(&self.member),
+            Some(ROLE_OWNER) | Some(ROLE_ADMIN)
+        ) {
+            return Err(ClientError::OwnerRequired);
+        }
+        let token_hash: [u8; 32] = Sha256::digest(&inv.token).into();
+        let payload = ao_core::join::InviteGrant {
+            token_hash,
+            kind: inv.kind,
+            role_hint,
+            expires_at: inv.expires_at,
+            max_uses,
+            issuer: self.member,
+        }
+        .to_bytes()
+        .map_err(protocol)?;
+        // Unsealed like the join decisions: the AP has no MLS state and must
+        // read the grant to build its token table (§6.3 control events).
+        let (raw, _decoded) = self.make_event(
+            ao_core::join::KIND_INVITE_GRANT,
+            payload,
+            inv.room_id,
+            Some(inv.room_id),
+            now,
+        )?;
+        let targets = self.room_targets(&inv.room_id)?;
+        let cert = self.device_cert(now)?;
+        let mut accepted = 0usize;
+        let mut attempted = 0usize;
+        let mut rejected = Vec::new();
+        for target in &targets {
+            let ep = Endpoint::from_hint(target);
+            attempted += 1;
+            let push = RoomPush {
+                room_id: inv.room_id,
+                treaty: None,
+                events: vec![raw.clone()],
+            };
+            if let Ok(ack) = self.transport.room_push(&ep, &cert, &push) {
+                if ack.rejected.is_empty() {
+                    accepted += 1;
+                } else {
+                    rejected.extend(ack.rejected);
+                }
+            }
+        }
+        if accepted == 0 {
+            self.storage
+                .enqueue(&raw, &inv.room_id, &targets, now, Some(&inv.room_id))?;
+        }
+        Ok(GrantSent {
+            room_id: inv.room_id,
+            token_hash,
+            accepted,
+            attempted,
+            rejected,
+        })
+    }
+
     pub fn propose_session(
         &mut self,
         peer: host::Key32,
@@ -2746,6 +3145,77 @@ fn room_aps_key(room_id: &host::Key32) -> String {
 /// Where a room's join cursors from its welcome are kept (§8.3, §16 G4).
 fn join_cursors_key(room_id: &host::Key32) -> String {
     format!("{META_JOIN_CURSORS}{}", hex(room_id))
+}
+
+fn policy_chain_key(room_id: &host::Key32) -> String {
+    format!("{META_POLICY_CHAIN}{}", hex(room_id))
+}
+
+/// Local presentation state for one room (§10.4).
+fn join_key(room_id: &host::Key32) -> String {
+    format!("join.{}", hex(room_id))
+}
+
+/// Entry access points a JOIN presentation should try (§10.1).
+///
+/// A link carries 32-byte ids, so an id alone names no address; `http_hint`
+/// gives the HTTP entry, and `extra` hints (full `EndpointHint` bytes shared
+/// out of band) supply QUIC addresses for the same ids. Extras are merged only
+/// onto ids the link already lists — a hint for an unrelated AP must not
+/// silently add an entry.
+fn entry_endpoints(inv: &ao_core::invite::Invite, extra: &[Vec<u8>]) -> Result<Vec<Endpoint>> {
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut out: Vec<Endpoint> = Vec::new();
+    for raw in &inv.ap_endpoints {
+        let id: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| protocol("entry access point id must be 32 bytes"))?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut ep = Endpoint {
+            ap_id: Some(id),
+            bytes: id.to_vec(),
+            addrs: Vec::new(),
+            http: Vec::new(),
+        };
+        if let Some(url) = &inv.http_hint {
+            ep.http.push(url.clone());
+        }
+        for hint_bytes in extra {
+            let Ok(hint) = ao_core::hint::EndpointHint::from_bytes(hint_bytes) else {
+                continue;
+            };
+            if hint.id != id {
+                continue;
+            }
+            for addr in hint.addrs {
+                if !ep.addrs.contains(&addr) {
+                    ep.addrs.push(addr);
+                }
+            }
+            for url in hint.http {
+                if !ep.http.contains(&url) {
+                    ep.http.push(url);
+                }
+            }
+        }
+        out.push(ep);
+    }
+    if out.is_empty() {
+        return Err(protocol("invite link lists no entry access point"));
+    }
+    if out
+        .iter()
+        .all(|ep| ep.http.is_empty() && ep.addrs.is_empty())
+    {
+        // §10.1: report the missing address, never try an id silently.
+        return Err(protocol(
+            "invite link carries no entry address: no http_hint, no endpoint hint supplied",
+        ));
+    }
+    Ok(out)
 }
 
 /// Cursor pairs in the shared list codec: each item is `writer || next_seq`.

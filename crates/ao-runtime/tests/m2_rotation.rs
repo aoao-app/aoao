@@ -119,23 +119,15 @@ struct Fixture {
     proposal: RotationProposal,
 }
 
-fn proposal(
-    room_id: [u8; 32],
-    owner: &SigningKey,
-    old: &[[u8; 32]],
-    new: &[[u8; 32]],
-) -> RotationProposal {
-    let mut proposal = RotationProposal {
+fn proposal(room_id: [u8; 32], old: &[[u8; 32]], new: &[[u8; 32]]) -> RotationProposal {
+    RotationProposal {
         version: 0,
         room_id,
         old_set: old.to_vec(),
         new_set: new.to_vec(),
         reason: "term expired".into(),
         deadline: NOW + 10_000,
-        sig: [0; 64],
-    };
-    proposal.sign(owner).unwrap();
-    proposal
+    }
 }
 
 fn fixture() -> Fixture {
@@ -162,7 +154,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
 
-    let proposal = proposal(room_id, &owner, &aps, &[aps[0], aps[1], newcomer]);
+    let proposal = proposal(room_id, &aps, &[aps[0], aps[1], newcomer]);
     push(
         &mut core,
         &auth,
@@ -176,7 +168,10 @@ fn fixture() -> Fixture {
         )],
     );
 
-    // The joining AP reports it caught up.
+    // The joining AP reports it caught up, naming this round.
+    let proposal_id = ao_core::rotation::Rotation::new(proposal.clone(), aps.len(), 0, NOW)
+        .unwrap()
+        .proposal_id();
     let ready_device = key(0x41);
     push(
         &mut core,
@@ -191,13 +186,13 @@ fn fixture() -> Fixture {
             room_id,
             0,
             RotationEvent::Ready {
+                proposal_id,
                 ap_id: newcomer,
                 info: ReadyInfo {
                     epoch: 0,
                     tree_size: 1,
                     root: [7; 32],
                 },
-                ready_at: NOW,
             },
         )],
     );
@@ -217,6 +212,7 @@ fn fixture() -> Fixture {
             room_id,
             0,
             RotationEvent::Ack {
+                proposal_id,
                 by: aps[0],
                 ready_ap: newcomer,
                 root: [7; 32],
@@ -309,13 +305,11 @@ fn abort_for_this_proposal_rolls_back_and_foreign_aborts_are_ignored() {
     };
 
     // An abort naming another proposal is not ours.
-    let mut foreign = RotationAbort {
+    let foreign = RotationAbort {
         proposal_id: [0xee; 32],
         epoch: 1,
         reason: "stale".into(),
-        sig: [0; 64],
     };
-    foreign.sign(&fix.owner).unwrap();
     push(
         &mut fix.core,
         &auth,
@@ -331,13 +325,11 @@ fn abort_for_this_proposal_rolls_back_and_foreign_aborts_are_ignored() {
     assert_eq!(phase(&fix), Phase::Joint { since: NOW });
 
     // The same proposal is cancelled: the old set is authoritative again.
-    let mut abort = RotationAbort {
+    let abort = RotationAbort {
         proposal_id,
         epoch: 1,
         reason: "term revoked".into(),
-        sig: [0; 64],
     };
-    abort.sign(&fix.owner).unwrap();
     push(
         &mut fix.core,
         &auth,
@@ -435,4 +427,39 @@ fn round_is_rebuilt_from_the_room_log() {
         Some(f.proposal.id().unwrap()),
         "the same round id survives replay"
     );
+}
+
+#[test]
+fn rotation_events_from_non_members_are_ignored() {
+    let owner = key(9);
+    let aps = [id(&key(1)), id(&key(2)), id(&key(3))];
+    let treaty = genesis(&owner, &aps);
+    let room_id = treaty.room_id;
+    let mut room = ao_runtime::RoomStore::new(treaty);
+
+    // The payload is signed only by the enclosing event, so the author's
+    // membership is what decides whether a proposal or abort counts.
+    let outsider = key(7);
+    let outsider_device = key(70);
+    room.replay_event(&rotation_event(
+        &outsider,
+        &outsider_device,
+        room_id,
+        0,
+        RotationEvent::Proposal(proposal(room_id, &aps, &[aps[0], aps[1], id(&key(4))])),
+    ));
+    assert_eq!(room.rotation_phase(), None);
+
+    room.replay_event(&rotation_event(
+        &outsider,
+        &outsider_device,
+        room_id,
+        1,
+        RotationEvent::Abort(RotationAbort {
+            proposal_id: [0xee; 32],
+            epoch: 1,
+            reason: "stale".into(),
+        }),
+    ));
+    assert_eq!(room.rotation_phase(), None);
 }

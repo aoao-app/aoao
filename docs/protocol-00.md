@@ -573,22 +573,27 @@
 
     rotation = {
       0: uint,    ; type：0=propose, 1=ready, 2=ready_ack, 3=joint_enter, 4=abort
-      1: bstr,    ; body：该 type 的 canonical CBOR
+      1: map,     ; body：该 type 的 canonical CBOR map
     }
 
     propose   = { 0: hash32 room_id, 1: [* pubkey] old_set, 2: [* pubkey] new_set,
-                  3: tstr reason, 4: timestamp deadline, 5: signature }
-                ; 任何成员可签，不限于 owner
+                  3: tstr reason, 4: timestamp deadline }
+                ; 任何成员可发，不限于 owner
     ready     = { 0: hash32 proposal_id, 1: pubkey ap_id, 2: uint epoch,
-                  3: uint tree_size, 4: hash32 root, 5: signature }
-                ; 新接入点在追平后签
+                  3: uint tree_size, 4: hash32 root }
+                ; 新接入点在追平后发
     ready_ack = { 0: hash32 proposal_id, 1: pubkey by_ap, 2: pubkey ready_ap,
-                  3: hash32 root, 4: signature }
-                ; 现任接入点比对 root 后签，每个新接入点至少一个 ack
-    joint_enter = { 0: hash32 proposal_id, 1: uint epoch, 2: timestamp at,
-                    3: signature }            ; owner 签
+                  3: hash32 root }
+                ; 现任接入点比对 root 后发，每个新接入点至少一个 ack
+    joint_enter = { 0: hash32 proposal_id, 1: uint epoch, 2: timestamp at }
+                                              ; owner 发
 
-    proposal_id = SHA-256(canonical(propose))，含签名，防止提案被改写。
+    proposal_id = SHA-256(canonical(propose))，不含签名字段，防止提案被改写。
+
+  kind=17 各 payload 的签名由外层事件签名承载，接收方校验事件作者身份
+  （propose/abort 须为房间成员，ready 的 ap_id、ack 的 by 必须等于事件作者）。
+  ready/ready_ack/joint_enter 的 field 0 是 proposal_id；节点 MUST 忽略
+  proposal_id 与当前轮不符的事件 —— 迟到的旧轮报告不得计入新轮。
 
   一次只换一个接入点：new_set 与 old_set 大小相等，对称差恰好一对
   （一个离开、一个加入）。多换必须串行多次提案。
@@ -608,8 +613,8 @@
 
   abort payload（与 rotation 外层同构）：
 
-    abort = { 0: hash32 proposal_id, 1: uint epoch, 2: tstr reason, 3: signature }
-            ; 任一成员可签；不同 proposal_id 的 abort MUST 忽略
+    abort = { 0: hash32 proposal_id, 1: uint epoch, 2: tstr reason }
+            ; 任一成员可发；不同 proposal_id 的 abort MUST 忽略
 
 ---
 
@@ -652,13 +657,19 @@
     0: uint,       ; tree_size
     1: hash32,     ; root（RFC 9162 Merkle 根）
     2: uint,       ; epoch
+    3: hash32,     ; scope：房间为 room_id；单聊/全局为全零
   }
 
-  接入点定期（默认每 100 条事件或每 10 分钟）发布 kind=12 事件。
+  接入点定期（默认每 100 条事件或每 10 分钟）发布 kind=12 事件；日志自上次声明后
+  没有变化时 SHOULD 跳过，重复声明不携带新信息。
 
   收到其他接入点的 checkpoint 时：
-    - tree_size 小于本地已记录的该接入点最大 tree_size → 拒绝并告警（回退攻击）
+    - tree_size 小于本地已记录的该接入点在同一 scope 下的最大 tree_size
+      → 拒绝并告警（回退攻击）
     - 同 tree_size 不同 root → 立即告警（split view）
+
+  不同 scope 的 checkpoint MUST NOT 互相比较 tree_size：房间日志与单聊日志
+  的事件集合不同，大小关系没有意义。判定只在同一 (writer, scope) 内进行。
 
   判定顺序 MUST 为：
 
@@ -701,20 +712,30 @@
 
 ### 8.2 RBSR
 
-  同步使用范围集合协调（range-based set reconciliation）：
+  同步使用范围集合协调（range-based set reconciliation），线格式为 RECONCILE(24)
+  与 RECONCILE_REPLY(25)，指纹算法固定（§16 G11）：
 
   - 记录排序键： (writer_bytes, seq)，按字节序
   - 记录摘要： SHA-256(writer || seq 的 8 字节大端)
-  - 区间指纹：对区间内所有记录摘要做逐字节 XOR（32 字节）。MUST NOT 使用事件 ID，
-    MUST NOT 让实现自选哈希 —— 双方算法不一致时同步会退化为全量交换
+  - 区间指纹：区间内摘要按 32 字节小端整数相加 mod 2^256，附条目数的 base-128
+    varint（高位在前、除末字节外置续位），对拼接结果取 SHA-256 前 16 字节。
+    空区间的指纹是固定值（零和 + 单字节 0x00）。MUST NOT 使用事件 ID，
+    MUST NOT 让实现自选哈希或编码 —— 双方算法不一致时同步会退化为全量交换
+  - 区间描述为 {0: upper (writer, seq), 1: mode, 2: payload}，按 upper 升序排列，
+    每段下界是上一段的 upper；mode 0=skip（指纹一致，跳过，payload 空）、
+    1=fingerprint（16 字节指纹，对方继续下钻）、2=idlist（区间条目少于阈值时
+    直接发 [{0: writer, 1: seq, 2: event_id}]）
   - 递归下钻，只传输不匹配区间
   - 阈值 t：区间内条目少于 t 时直接发送条目，不再切分（默认 t = 64）
 
-  XOR 指纹可被恶意构造碰撞（256 位域上高斯消元即可），因此差集应用前 MUST 逐条
-  校验事件签名与 (writer, seq) 内容；对不可信对端 SHOULD 随机化区间边界，或改用
-  加法模 2^256 的 multiset 指纹（见 §16 G11）。
+  指纹是 multiset 摘要，恶意对端仍可在 256 位域上构造碰撞，因此差集应用前 MUST
+  逐条校验事件签名与 (writer, seq) 内容；对不可信对端 SHOULD 随机化区间边界。
 
   通信量应为 O(对称差)，轮次 O(log n)。
+
+  接入点之间由后台任务主动对账：先做 RBSR 多轮下钻定位缺失的 (writer, seq)，再按
+  每个 writer 最早的缺失 seq 作游标用 ROOM_SYNC 补副本；共享前缀不重发。
+  AP↔AP 的 RECONCILE 用可选字段 1 (room_id) 指明协调的房间，下钻轮次为 O(log n)。
 
 ### 8.3 加入
 
@@ -728,6 +749,14 @@
     - 当前 epoch 之后的事件
 
   代价：新成员看不到加入前的内容。这是已定取舍，不是缺陷。
+
+  条约版本链（§16 G9）：接入点在 JOIN_REPLY（§10.4）字段 2 附 policy_chain，
+  从 genesis 到最新版逐版排列，每版是 owner 签名的规范条约字节。新成员 MUST 验证：
+  room_id 全部一致、version 从 0 连续递增、epoch 单调不减、最新版与随后 kind 21
+  welcome 携带的条约逐字节相同；任一项不符 MUST 拒绝登记房间。链缺失（旧接入点，
+  或该接入点未持有完整历史）MUST 按兼容处理，但客户端 MUST 在界面与诊断中标记
+  「版本链未验证」。链只证明版本历史未被替换，不证明 owner 交接：v1 条约没有
+  prev_owner 字段，换 owner 只能作为既有 owner 签名的某一版出现。
 
   实现映射（房间事件加密）：
     - 房间事件一律以 kind 30 sealed 投递，payload 是 MLS PrivateMessage，明文为
@@ -893,7 +922,12 @@
     join        = { 0: hash32 room_id, 1: hash32 token_hash, 2: pubkey requester,
                     3: bstr profile（自签名 profile 字节） }
     join_reply  = { 0: uint state（0=pending, 1=approved, 2=rejected）,
-                    1: hash32 request_id }
+                    1: hash32 request_id,
+                    2: [* bstr] policy_chain? }   ; genesis→最新，仅 approved（§8.3）
+
+  policy_chain 逐版是 owner 签名的规范条约字节，按 version 升序；只在 state=approved
+  时填充，pending/rejected 省略。接入点无法给出完整链（缺 genesis 或版本断号）时
+  省略字段，申请人按兼容处理并标记「版本链未验证」（§8.3）。
 
   request_id = SHA-256(room_id || requester || token_hash)，确定性；同一申请人在
   不同入口接入点出示同一 token 得到同一 request_id，重复出示按幂等返回。
@@ -1459,7 +1493,12 @@
       checkpoint payload 无作用域字段。跨 AP 比较 tree_size 无意义（日志集合不同）。
       影响：checkpoint 的可比性、finalize 的 seen_root 含义、新 AP 追平对象都不确定。
       方向：明确 checkpoint 的 scope 并在 payload 中携带；同步按作用域分区。
-      状态：welcome join_cursors 与 room_pull 初始游标已落地；checkpoint scope 仍待做。
+      状态：welcome join_cursors 与 room_pull 初始游标已落地；checkpoint payload
+      带 scope（房间 room_id，单聊全零），不同 scope 不比较，追踪器按
+      (writer, scope) 隔离；kind=12 发布与互监判定已接线：接入点按 100 事件 /
+      10 分钟发布（日志无变化时跳过），接收方判回退（拒绝并告警）、同 size 异
+      root（split view 告警）、增长（本地副本同 size 时自建 consistency proof
+      验证，验证通过才记录；否则只告警不记录）。
 
   G5  邀请 token 的跨 AP 状态
       规范要求 AP 维护并收敛，但未定义权威源与并发出示的仲裁；实现未接线、未持久化。
@@ -1470,27 +1509,32 @@
   G6  邀请入口的可达性
       链接里的 ap_endpoint 是 32 字节 id，不是地址；纯 UDP 部署的 AP 只能靠
       http_hint 被引导。带 http_hint 的链接超过 280 字符目标。方向：明确「至少一个
-      入口地址」约束与长度预算（§10.1 已写）。状态：规范已澄清，产品需验证。
+      入口地址」约束与长度预算（§10.1 已写）。状态：规范已澄清，Invite 注释已
+      对齐「32 字节 endpoint id」；入口可达性实测仍待做。
 
   G7  joint 生效点与回滚
       换届的 joint→switch 由本地 72 小时计时回滚，不是日志事件推进；不同节点的
       回滚时刻可以不同。方向：对标 Raft joint consensus，把生效点写成日志条目
-      （switch/abort 事件），本地计时只作提示。状态：结构已落地（Abort type=4、
-      switch_by_commit、observe_abort、tick 只告警）；运行时已接线（replay 重建、
-      commit 切换、abort 回滚、过期只告警）；ready/ready_ack 的签名字段对齐待做。
+      （switch/abort 事件），本地计时只作提示。状态：已落地（日志驱动 + payload
+      不再内嵌 sig，签名由事件承载）。
 
   G8  接入点之间的房间同步与建交语义冲突
       房间 k 个 AP 需要互相补齐副本、learner 需要追平，但建交（§10.5）只授予
       代投与可达性查询，不授予内容可见性；实现没有任何 AP↔AP 房间事件同步帧。
       方向：为「同房间委托」增加独立的、按 room_id 限定的同步授权，而不是扩大
-      建交语义。状态：ROOM_SYNC(28/29) 已接线（按 treaty.ap_decl 授权），ROOM_SYNC_REPLY
-      经 sync_from_peer 摄入本地日志；learner 追平走同一路径。
+      建交语义。状态：已落地（ROOM_SYNC 授权/摄入 + AP 主动调度），
+      ROOM_SYNC_REPLY 经 sync_from_peer 摄入本地日志；learner 追平走同一路径，
+      后台任务按 treaty.ap_decl 与已知 hint 定期对账并补副本。
 
   G9  新成员的条约链不可验证
       新成员只拿最新条约，不拿 policy 历史，无法验证 version 链与 owner 变更。
       影响：判据 3/4 在治理面弱化；owner 可以给不同新成员不同条约。方向：加入时
       附条约 version 链或 checkpoint 证明（对标 Matrix send_join 的 auth_chain）。
-      状态：welcome join_cursors 已落地；policy 历史与 auth chain 仍待做。
+      状态：已落地（JOIN_REPLY 携带 policy_chain，客户端逐版验签并与 welcome 条约
+      比对；链缺失时保持旧行为，room_policy_chain 为空即表示未验证）；客户端
+      JOIN 流程已接线：request_join 逐入口出示（入口地址缺失显式报错、approved
+      链先验后存），owner/admin 侧 grant_invite_link 写 kind=6 登记 token，
+      pending/approved 状态落盘。
 
   G10 确定性线性化算法未定义
       正文只说「因果 DAG + 确定性 tie-break」，没有给出算法；design-notes 的
@@ -1499,11 +1543,12 @@
       并进测试向量。状态：已落地（order.rs；客户端展示已接入 linearize）。
 
   G11 RBSR 线格式与指纹安全
-      指纹已定为 XOR(SHA-256(writer||seq))；线格式未定义，实现无调用方。
+      评审时指纹为 XOR(SHA-256(writer||seq))，线格式未定义、无调用方；
       XOR 指纹可在 256 位域上构造碰撞（高斯消元），恶意对端可让区间被误判一致。
       方向：写死线格式与参数；差集应用前逐条验签；不可信对端用加法模 2^256
-      或随机化分片。状态：已落地（Negentropy 式指纹 + RECONCILE 线格式）；
-      runtime 的同步路由仍待接。
+      或随机化分片。状态：已落地（指纹/线格式/差集 + 多轮下钻：接入点对 ≤t
+      区间直接回 idlist，调度侧按本地中位数递归切分，终局按每个 writer 最早
+      缺失 seq 补拉；共享前缀不重发）。
 
   G12 请求级鉴权与错误承载
       PULL 未要求 recipient==连接身份（PULL_ACK 有）；错误响应承载未定；

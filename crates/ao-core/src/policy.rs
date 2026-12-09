@@ -18,6 +18,8 @@ use crate::treaty::{Treaty, ROLE_OWNER};
 pub enum Error {
     Encoding(cbor::Error),
     BadField(&'static str),
+    /// A treaty version chain did not hold together (§8.3, §16 G9).
+    BadChain(&'static str),
 }
 
 impl From<cbor::Error> for Error {
@@ -31,6 +33,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Encoding(e) => write!(f, "bad encoding: {e}"),
             Error::BadField(n) => write!(f, "bad or missing field: {n}"),
+            Error::BadChain(why) => write!(f, "bad treaty chain: {why}"),
         }
     }
 }
@@ -223,6 +226,44 @@ pub fn check_binding(
     Ok(treaty)
 }
 
+/// Verify a treaty version chain: canonical signed treaty bytes from genesis to
+/// the newest revision, in version order (§8.3, §16 G9).
+///
+/// The chain proves the history a newcomer was handed is the one the room
+/// actually went through: one room id throughout, versions starting at 0 with
+/// no gap, epochs never stepping back, every link signed by its treaty owner.
+/// A new owner can only appear through a revision an existing owner signed, so
+/// v1 has no separate `prev_owner` field (§16 G9). Returns the newest treaty.
+pub fn verify_chain(chain: &[Vec<u8>]) -> Result<Treaty, Error> {
+    let mut newest: Option<Treaty> = None;
+    for raw in chain {
+        let treaty =
+            Treaty::from_bytes(raw).map_err(|_| Error::BadChain("treaty does not parse"))?;
+        treaty
+            .verify()
+            .map_err(|_| Error::BadChain("treaty signature does not verify"))?;
+        match &newest {
+            None if treaty.version != 0 => {
+                return Err(Error::BadChain("chain does not start at version 0"));
+            }
+            Some(prev) => {
+                if treaty.room_id != prev.room_id {
+                    return Err(Error::BadChain("room id changed inside the chain"));
+                }
+                if treaty.version != prev.version + 1 {
+                    return Err(Error::BadChain("version is not one more than its parent"));
+                }
+                if treaty.epoch < prev.epoch {
+                    return Err(Error::BadChain("epoch steps back inside the chain"));
+                }
+            }
+            None => {}
+        }
+        newest = Some(treaty);
+    }
+    newest.ok_or(Error::BadChain("empty chain"))
+}
+
 fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
     v.as_bytes()
         .ok_or(Error::BadField("32-byte value"))?
@@ -377,6 +418,101 @@ mod tests {
         assert_eq!(
             check_binding(&commit, &id, &bad, &owner).unwrap_err(),
             BindingError::BadTreaty
+        );
+    }
+
+    /// Genesis, then `count` owner-signed revisions that bump version, epoch
+    /// and membership, as the chain a joining client receives (§16 G9).
+    fn chain(owner_seed: u8, count: u64) -> Vec<Treaty> {
+        let mut out = vec![genesis(owner_seed)];
+        for step in 1..=count {
+            let mut t = out.last().unwrap().clone();
+            t.version = step;
+            t.epoch = step;
+            t.members.push(Member {
+                identity: key(step as u8 + 10).verifying_key().to_bytes(),
+                role: ROLE_MEMBER,
+                joined_at: 100 + step,
+                invited_by: t.owner,
+            });
+            t.sign(&key(owner_seed)).unwrap();
+            out.push(t);
+        }
+        out
+    }
+
+    fn encoded(chain: &[Treaty]) -> Vec<Vec<u8>> {
+        chain.iter().map(|t| t.to_bytes().unwrap()).collect()
+    }
+
+    #[test]
+    fn valid_chain_returns_the_newest_treaty() {
+        let t = verify_chain(&encoded(&chain(1, 3))).unwrap();
+        assert_eq!(t.version, 3);
+        assert_eq!(t.epoch, 3);
+        // A chain of one is the untouched room.
+        assert_eq!(verify_chain(&encoded(&chain(1, 0))).unwrap().version, 0);
+    }
+
+    #[test]
+    fn chain_with_a_version_gap_is_rejected() {
+        let mut c = chain(1, 2);
+        c.remove(1);
+        assert_eq!(
+            verify_chain(&encoded(&c)).unwrap_err(),
+            Error::BadChain("version is not one more than its parent")
+        );
+    }
+
+    #[test]
+    fn chain_that_does_not_start_at_genesis_is_rejected() {
+        let c = chain(1, 2);
+        assert_eq!(
+            verify_chain(&encoded(&c[1..])).unwrap_err(),
+            Error::BadChain("chain does not start at version 0")
+        );
+    }
+
+    #[test]
+    fn chain_with_a_foreign_room_id_is_rejected() {
+        let mut c = chain(1, 2);
+        c[1].room_id = [0x99; 32]; // a treaty for another room
+        c[1].sign(&key(1)).unwrap();
+        assert_eq!(
+            verify_chain(&encoded(&c)).unwrap_err(),
+            Error::BadChain("room id changed inside the chain")
+        );
+    }
+
+    #[test]
+    fn chain_with_a_bad_signature_is_rejected() {
+        let c = chain(1, 2);
+        let mut raw = c[1].to_bytes().unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 1; // flip a bit inside the signature
+        let bad = vec![c[0].to_bytes().unwrap(), raw];
+        assert_eq!(
+            verify_chain(&bad).unwrap_err(),
+            Error::BadChain("treaty signature does not verify")
+        );
+    }
+
+    #[test]
+    fn chain_with_an_epoch_step_back_is_rejected() {
+        let mut c = chain(1, 2);
+        c[2].epoch = 0; // newer version, older epoch
+        c[2].sign(&key(1)).unwrap();
+        assert_eq!(
+            verify_chain(&encoded(&c)).unwrap_err(),
+            Error::BadChain("epoch steps back inside the chain")
+        );
+    }
+
+    #[test]
+    fn empty_chain_is_rejected() {
+        assert_eq!(
+            verify_chain(&[]).unwrap_err(),
+            Error::BadChain("empty chain")
         );
     }
 }

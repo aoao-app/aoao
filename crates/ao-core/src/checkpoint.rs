@@ -1,13 +1,16 @@
 //! Checkpoints and rollback / split-view detection (protocol-00 §7.3).
 //!
-//! A checkpoint is an `(tree_size, root, epoch)` payload carried by a kind=12
-//! event; the event signature is what makes it attributable. This module only
-//! models the payload and the state a peer must keep to judge later
-//! checkpoints from the same writer:
+//! A checkpoint is an `(tree_size, root, epoch, scope)` payload carried by a
+//! kind=12 event; the event signature is what makes it attributable. This
+//! module only models the payload and the state a peer must keep to judge
+//! later checkpoints from the same writer:
 //!
-//!   * a smaller `tree_size` than already seen is a rollback attack,
+//!   * a smaller `tree_size` than already seen in the same scope is a rollback
 //!   * an equal `tree_size` with a different root is a split view,
 //!   * a larger `tree_size` must be accompanied by a consistency proof.
+//!
+//! Scopes are never compared with each other: a room log and a direct-chat log
+//! hold different event sets, so their sizes say nothing about one another.
 
 use std::collections::HashMap;
 
@@ -20,14 +23,17 @@ pub struct Checkpoint {
     /// RFC 9162 Merkle root over the writer's log.
     pub root: [u8; 32],
     pub epoch: u64,
+    /// Room id for a room checkpoint; all-zero for a direct chat or global.
+    pub scope: [u8; 32],
 }
 
 impl Checkpoint {
-    pub fn new(tree_size: u64, root: [u8; 32], epoch: u64) -> Self {
+    pub fn new(tree_size: u64, root: [u8; 32], epoch: u64, scope: [u8; 32]) -> Self {
         Self {
             tree_size,
             root,
             epoch,
+            scope,
         }
     }
 
@@ -36,6 +42,7 @@ impl Checkpoint {
             (0, Value::Uint(self.tree_size)),
             (1, Value::Bytes(self.root.to_vec())),
             (2, Value::Uint(self.epoch)),
+            (3, Value::Bytes(self.scope.to_vec())),
         ])
     }
 
@@ -62,10 +69,17 @@ impl Checkpoint {
             .get(2)
             .and_then(Value::as_uint)
             .ok_or(cbor::Error::UnsupportedType("checkpoint.epoch"))?;
+        let scope: [u8; 32] = v
+            .get(3)
+            .and_then(Value::as_bytes)
+            .ok_or(cbor::Error::UnsupportedType("checkpoint.scope"))?
+            .try_into()
+            .map_err(|_| cbor::Error::UnsupportedType("checkpoint.scope length"))?;
         Ok(Self {
             tree_size,
             root,
             epoch,
+            scope,
         })
     }
 }
@@ -105,12 +119,19 @@ impl std::fmt::Display for Rejection {
     }
 }
 
-/// Per-writer checkpoint state.
+/// Per-writer checkpoint state, kept separately for every scope.
 ///
 /// Root history is kept for every size seen; a node may prune old entries,
-/// but must keep at least the largest size and its root.
+/// but must keep at least the largest size and its root. State from one scope
+/// never informs another: a checkpoint is judged only against the writer's
+/// own history in the same scope.
 #[derive(Clone, Debug, Default)]
 pub struct Tracker {
+    scopes: HashMap<[u8; 32], ScopeState>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScopeState {
     max_size: u64,
     roots: HashMap<u64, [u8; 32]>,
 }
@@ -120,12 +141,14 @@ impl Tracker {
         Self::default()
     }
 
-    pub fn max_size(&self) -> u64 {
-        self.max_size
+    pub fn max_size(&self, scope: &[u8; 32]) -> u64 {
+        self.scopes.get(scope).map_or(0, |state| state.max_size)
     }
 
-    pub fn root_at(&self, size: u64) -> Option<[u8; 32]> {
-        self.roots.get(&size).copied()
+    pub fn root_at(&self, scope: &[u8; 32], size: u64) -> Option<[u8; 32]> {
+        self.scopes
+            .get(scope)
+            .and_then(|state| state.roots.get(&size).copied())
     }
 
     /// Judge a checkpoint that arrives without a consistency proof.
@@ -133,6 +156,21 @@ impl Tracker {
     /// Growth without a proof cannot be judged here; use
     /// [`Tracker::observe_update`] for that.
     pub fn observe(&mut self, cp: &Checkpoint) -> Result<(), Rejection> {
+        self.scopes.entry(cp.scope).or_default().observe(cp)
+    }
+
+    /// Judge a checkpoint that grows the tree and comes with a consistency
+    /// proof from the previous maximum size in the same scope.
+    pub fn observe_update(&mut self, cp: &Checkpoint, proof: &[[u8; 32]]) -> Result<(), Rejection> {
+        self.scopes
+            .entry(cp.scope)
+            .or_default()
+            .observe_update(cp, proof)
+    }
+}
+
+impl ScopeState {
+    fn observe(&mut self, cp: &Checkpoint) -> Result<(), Rejection> {
         if cp.tree_size < self.max_size {
             return Err(Rejection::Rollback {
                 known: self.max_size,
@@ -159,9 +197,7 @@ impl Tracker {
         Ok(())
     }
 
-    /// Judge a checkpoint that grows the tree and comes with a consistency
-    /// proof from the previous maximum size.
-    pub fn observe_update(&mut self, cp: &Checkpoint, proof: &[[u8; 32]]) -> Result<(), Rejection> {
+    fn observe_update(&mut self, cp: &Checkpoint, proof: &[[u8; 32]]) -> Result<(), Rejection> {
         if cp.tree_size < self.max_size {
             return Err(Rejection::Rollback {
                 known: self.max_size,
@@ -172,7 +208,7 @@ impl Tracker {
             return self.observe(cp);
         }
         let Some(prev_root) = self.roots.get(&self.max_size).copied() else {
-            // First checkpoint from this writer.
+            // First checkpoint in this scope.
             self.record(cp);
             return Ok(());
         };
@@ -197,13 +233,31 @@ mod tests {
     use super::*;
 
     fn cp(size: u64, root: [u8; 32]) -> Checkpoint {
-        Checkpoint::new(size, root, 0)
+        Checkpoint::new(size, root, 0, SCOPE)
     }
+
+    const SCOPE: [u8; 32] = [0x11; 32];
 
     #[test]
     fn payload_roundtrip() {
         let c = cp(42, [3; 32]);
         assert_eq!(Checkpoint::from_bytes(&c.to_bytes().unwrap()).unwrap(), c);
+        assert_eq!(
+            c.to_value().get(3).and_then(Value::as_bytes),
+            Some(&c.scope[..])
+        );
+    }
+
+    #[test]
+    fn scopes_are_judged_separately() {
+        let mut t = Tracker::new();
+        t.observe(&cp(10, [1; 32])).unwrap();
+        // A smaller size in another scope is not a rollback of this one.
+        let other = Checkpoint::new(9, [2; 32], 0, [0x22; 32]);
+        t.observe(&other).unwrap();
+        assert_eq!(t.max_size(&SCOPE), 10);
+        assert_eq!(t.max_size(&other.scope), 9);
+        assert_eq!(t.root_at(&SCOPE, 9), None);
     }
 
     #[test]
@@ -246,7 +300,7 @@ mod tests {
         t.observe(&cp(10, first_root)).unwrap();
         let proof = tree.consistency_proof(10).unwrap();
         t.observe_update(&cp(20, tree.root()), &proof).unwrap();
-        assert_eq!(t.max_size(), 20);
+        assert_eq!(t.max_size(&SCOPE), 20);
     }
 
     #[test]

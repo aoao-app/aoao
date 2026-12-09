@@ -906,20 +906,26 @@ fn key_from_value(v: &Value) -> Result<Key, cbor::Error> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reconcile {
     pub ranges: Vec<Range>,
+    /// Room the ranges are drawn from (§8.2, §16 G11). AP-to-AP reconciliation
+    /// is always room-scoped, so a server needs it to pick the index; a
+    /// member-driven exchange that names no room omits it (field 1 absent).
+    pub room_id: Option<[u8; 32]>,
 }
 
 impl Reconcile {
     pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
-        Frame::new(
-            RECONCILE,
-            Value::int_map(vec![(0, range_list_value(&self.ranges))]),
-        )
+        let mut fields = vec![(0, range_list_value(&self.ranges))];
+        if let Some(room_id) = self.room_id {
+            fields.push((1, Value::Bytes(room_id.to_vec())));
+        }
+        Frame::new(RECONCILE, Value::int_map(fields))
     }
 
     pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
         let v = cbor::decode(&f.body)?;
         Ok(Self {
             ranges: range_list_from(v.get(0))?,
+            room_id: v.get(1).map(fixed32).transpose()?,
         })
     }
 }
@@ -1021,6 +1027,11 @@ pub struct JoinReply {
     /// One of `JOIN_PENDING`, `JOIN_APPROVED`, `JOIN_REJECTED`.
     pub state: u64,
     pub request_id: [u8; 32],
+    /// Canonical signed treaty bytes from genesis to the newest revision, in
+    /// version order (§8.3, §16 G9). Only an approved reply carries it; a
+    /// pending or rejected one leaves it empty, and so does an access point
+    /// that does not hold the whole history.
+    pub policy_chain: Vec<Vec<u8>>,
 }
 
 impl JoinReply {
@@ -1028,13 +1039,22 @@ impl JoinReply {
         if self.state > JOIN_REJECTED {
             return Err(cbor::Error::UnsupportedType("join_reply.state"));
         }
-        Frame::new(
-            JOIN_REPLY,
-            Value::int_map(vec![
-                (0, Value::Uint(self.state)),
-                (1, Value::Bytes(self.request_id.to_vec())),
-            ]),
-        )
+        let mut body = vec![
+            (0, Value::Uint(self.state)),
+            (1, Value::Bytes(self.request_id.to_vec())),
+        ];
+        if !self.policy_chain.is_empty() {
+            body.push((
+                2,
+                Value::Array(
+                    self.policy_chain
+                        .iter()
+                        .map(|raw| Value::Bytes(raw.clone()))
+                        .collect(),
+                ),
+            ));
+        }
+        Frame::new(JOIN_REPLY, Value::int_map(body))
     }
 
     pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
@@ -1052,6 +1072,19 @@ impl JoinReply {
                 v.get(1)
                     .ok_or(cbor::Error::UnsupportedType("join_reply.request_id"))?,
             )?,
+            policy_chain: match v.get(2) {
+                None => Vec::new(),
+                Some(items) => items
+                    .as_array()
+                    .ok_or(cbor::Error::UnsupportedType("join_reply.policy_chain"))?
+                    .iter()
+                    .map(|raw| {
+                        raw.as_bytes()
+                            .map(<[u8]>::to_vec)
+                            .ok_or(cbor::Error::UnsupportedType("join_reply.policy_chain"))
+                    })
+                    .collect::<Result<Vec<_>, cbor::Error>>()?,
+            },
         })
     }
 }
@@ -1680,6 +1713,7 @@ mod tests {
         ];
         let msg = Reconcile {
             ranges: ranges.clone(),
+            room_id: Some([0x42; 32]),
         };
         let frame = msg.to_frame().unwrap();
         assert_eq!(frame.kind, RECONCILE);
@@ -1731,13 +1765,27 @@ mod tests {
         let reply = JoinReply {
             state: JOIN_PENDING,
             request_id: id,
+            policy_chain: Vec::new(),
         };
         let frame = reply.to_frame().unwrap();
         assert_eq!(frame.kind, JOIN_REPLY);
         assert_eq!(JoinReply::from_frame(&frame).unwrap(), reply);
+        // §16 G9: an approved reply may carry the treaty chain; a pending one
+        // must not spend bytes on it.
+        assert!(cbor::decode(&frame.body).unwrap().get(2).is_none());
+        let chained = JoinReply {
+            state: JOIN_APPROVED,
+            request_id: id,
+            policy_chain: vec![vec![0xa0], vec![0xa1]],
+        };
+        assert_eq!(
+            JoinReply::from_frame(&chained.to_frame().unwrap()).unwrap(),
+            chained
+        );
         assert!(JoinReply {
             state: 3,
             request_id: id,
+            policy_chain: Vec::new(),
         }
         .to_frame()
         .is_err());
