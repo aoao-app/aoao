@@ -61,6 +61,11 @@ pub struct IrohAp {
     /// `external` rather than from `Endpoint::addr()` (see
     /// [`ao_transport::advertised_addr`]).
     advertised: Vec<u8>,
+    /// Inputs the discovery hint is rebuilt from on every request, so a
+    /// long-running access point never hands out an expired hint.
+    hint_key: SigningKey,
+    hint_external: Vec<SocketAddr>,
+    hint_http: Vec<String>,
     rt: Option<Runtime>,
     core: Arc<Mutex<ApCore>>,
     join: Option<JoinHandle<()>>,
@@ -94,6 +99,7 @@ impl IrohAp {
             ))
             .map_err(io::Error::other)?;
         let ap_id = identity.verifying_key().to_bytes();
+        let hint_key = identity.clone();
         if !external.is_empty() {
             rt.block_on(async {
                 for addr in external {
@@ -137,6 +143,9 @@ impl IrohAp {
             ap_id,
             endpoint,
             advertised,
+            hint_key,
+            hint_external: external.to_vec(),
+            hint_http: http.to_vec(),
             rt: Some(rt),
             core,
             join: Some(join),
@@ -159,6 +168,23 @@ impl IrohAp {
     pub fn own_hint_bytes(&self) -> Option<Vec<u8>> {
         let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         core.own_hint().and_then(|h| h.to_bytes().ok())
+    }
+
+    /// The endpoint hint re-signed at the current AP clock.
+    ///
+    /// The startup hint and this one describe the same access point; only the
+    /// validity window moves. Discovery (§10.1) serves this one, so an access
+    /// point that has been up longer than the hint lifetime does not publish
+    /// an expired document.
+    pub fn fresh_hint(&self) -> ao_core::hint::EndpointHint {
+        let now = self.core.lock().unwrap_or_else(|e| e.into_inner()).now();
+        own_hint(
+            &self.hint_key,
+            &self.endpoint,
+            &self.hint_external,
+            &self.hint_http,
+            now,
+        )
     }
 
     /// Shared core, so a background task can reconcile without owning the

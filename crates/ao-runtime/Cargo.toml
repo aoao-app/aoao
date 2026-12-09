@@ -25,4 +25,5 @@ http-body-util = "0.1"
 
 [dev-dependencies]
 ao-mls = { path = "../ao-mls" }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "test-util"] }

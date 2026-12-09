@@ -5,6 +5,10 @@
 //! single POST body. TLS is terminated by the HTTPS reverse proxy in front of
 //! this port (Ingress controller, nginx, Caddy, …);
 //! the access point never holds a public certificate.
+//!
+//! One GET path is not a frame: `/.well-known/aoao/ap-hint` hands out the
+//! access point's currently signed endpoint hint (§10.1 deployment
+//! convention), so a user can reach an access point by typing its domain.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -44,6 +48,11 @@ use crate::wire::{
 pub const HTTP_TIMEOUT_SECS: u64 = 5;
 /// DNS/TCP/TLS establishment bound; separate from the per-request deadline.
 pub const CONNECT_TIMEOUT_SECS: u64 = 3;
+
+/// Discovery path served by the HTTP entry (§10.1). A user only types the
+/// access point's domain; this document tells the client which endpoint the
+/// domain actually fronts.
+pub const AP_HINT_PATH: &str = "/.well-known/aoao/ap-hint";
 
 /// Start the HTTP entry and return the address it bound (port 0 gets a real
 /// port back). Same `handle_request` path as the QUIC server.
@@ -96,6 +105,9 @@ async fn handle_http(
     req: Request<Incoming>,
     ap: Arc<IrohAp>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.method() == Method::GET && is_hint_path(req.uri().path()) {
+        return Ok(hint_response(&ap));
+    }
     if req.method() != Method::POST {
         return Ok(Response::builder()
             .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
@@ -112,6 +124,40 @@ async fn handle_http(
         .header(hyper::header::CONTENT_TYPE, "application/aoao")
         .body(Full::new(Bytes::from(out)))
         .unwrap())
+}
+
+/// Discovery is served at the path, with or without one trailing slash.
+fn is_hint_path(path: &str) -> bool {
+    path.strip_suffix('/').unwrap_or(path) == AP_HINT_PATH
+}
+
+/// `{"hint":"<hex>","ap_id":"<hex>"}` with the hint re-signed at the AP clock.
+///
+/// Replying with the hint captured at startup would hand out an expired
+/// document from an access point that has been running longer than the hint
+/// lifetime (30 days), so the hint is rebuilt per request.
+fn hint_response(ap: &IrohAp) -> Response<Full<Bytes>> {
+    let hint = ap.fresh_hint();
+    let Ok(bytes) = hint.to_bytes() else {
+        return Response::builder()
+            .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+    };
+    let body = format!(
+        "{{\"hint\":\"{}\",\"ap_id\":\"{}\"}}",
+        hex(&bytes),
+        hex(&hint.id)
+    );
+    Response::builder()
+        .status(hyper::StatusCode::OK)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Client-side HTTP wire. `endpoint` is the access point's HTTP URL (the
@@ -508,6 +554,54 @@ impl Wire for HttpWire {
         parse_join_reply(&self.exchange(endpoint, cert, &frame)?)
     }
 }
+
+/// One bounded `GET` against any HTTP entry.
+///
+/// Used for access point discovery: the caller gets the status code and raw
+/// body, so it can tell "the entry does not serve discovery" (404/405) from
+/// "the answer is not ours" without decoding a protocol frame. `timeout`
+/// bounds the whole exchange; DNS/TCP/TLS establishment gets the same
+/// [`CONNECT_TIMEOUT_SECS`] budget the framed wire uses.
+pub fn http_get(url: &str, timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
+    // A TLS client needs a process-wide provider before the first handshake.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let url = url.to_string();
+    rt.block_on(async move {
+        let mut tcp = hyper_util::client::legacy::connect::HttpConnector::new();
+        tcp.set_connect_timeout(Some(Duration::from_secs(CONNECT_TIMEOUT_SECS)));
+        tcp.enforce_http(false);
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(tcp);
+        let client = hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build::<_, Full<Bytes>>(connector);
+        let req = Request::get(&url)
+            .header(hyper::header::USER_AGENT, "aoao-client/0.0")
+            .body(Full::new(Bytes::new()))
+            .map_err(io::Error::other)?;
+        let exchange = async move {
+            let resp = client.request(req).await.map_err(io::Error::other)?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(io::Error::other)?
+                .to_bytes();
+            Ok((status, body.to_vec()))
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http timeout"))?
+    })
+}
+
 /// Routes each request by endpoint form: a text URL goes to the HTTP entry
 /// (§2.2), anything else to the QUIC wire. A client that holds both hint forms
 /// can use one wire and still try every path.
@@ -677,8 +771,296 @@ impl Wire for RoutingWire {
     }
 }
 
+// ------------------------------------------------------------ typed domains
+
+/// Split an authority (`host`, `host:port`, `[::1]:port`) without pulling in a
+/// URL parser. Brackets stay on IPv6 names so the result is a valid URL host.
+fn split_authority(authority: &str) -> (String, Option<String>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let name = format!("[{}]", &rest[..end]);
+            let port = rest[end + 1..].strip_prefix(':').map(str::to_string);
+            return (name, port);
+        }
+    }
+    match authority.matches(':').count() {
+        // One colon separates host and port; more than one is a bare IPv6
+        // literal, which carries no port in this form.
+        1 => {
+            let (name, port) = authority.split_once(':').unwrap_or((authority, ""));
+            (
+                name.to_string(),
+                (!port.is_empty()).then(|| port.to_string()),
+            )
+        }
+        _ => (authority.to_string(), None),
+    }
+}
+
+/// Host name without IPv6 brackets, lowercased, for comparison only.
+fn bare_host(name: &str) -> String {
+    name.trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase()
+}
+
+/// `scheme://host[:port][/rest]` → (lowercase scheme, lowercase authority).
+fn split_url(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    (!authority.is_empty()).then(|| (scheme, authority.to_ascii_lowercase()))
+}
+
+/// `https://host[:port]/rest` → `host[:port]`, lowercased.
+pub fn url_host(url: &str) -> Option<String> {
+    let (_, authority) = split_url(url)?;
+    let (name, port) = split_authority(&authority);
+    Some(match port {
+        Some(port) => format!("{name}:{port}"),
+        None => name,
+    })
+}
+
+fn default_port(scheme: &str) -> u16 {
+    if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        443
+    }
+}
+
+/// What a user typed to bind an access point, resolved.
+///
+/// `scheme` is what the discovery request goes to, and therefore what a typed
+/// host without a port stands for; `host` is the authority for display and URL
+/// building (`host[:port]`, IPv6 bracketed); `url` is the discovery URL.
+pub struct DomainTarget {
+    pub scheme: String,
+    pub host: String,
+    pub url: String,
+}
+
+/// Does this published HTTP entry URL front the host the user typed?
+///
+/// Names compare case-insensitively; ports compare after filling in the default
+/// port of the scheme the user typed. So `http://access.example` (80) matches an
+/// entry published as `http://access.example`, and a bare `localhost` (http, 80)
+/// matches `http://localhost`, while `https://access.example` (443) does not.
+/// An explicit port still has to match exactly.
+pub fn url_matches_host(url: &str, target: &DomainTarget) -> bool {
+    let Some((url_scheme, url_authority)) = split_url(url) else {
+        return false;
+    };
+    let (url_name, url_port) = split_authority(&url_authority);
+    let (host_name, host_port) = split_authority(&target.host);
+    if bare_host(&host_name) != bare_host(&url_name) {
+        return false;
+    }
+    let port = |explicit: Option<String>, scheme: &str| match explicit {
+        Some(port) => port.parse::<u16>().unwrap_or(0),
+        None => default_port(scheme),
+    };
+    port(host_port, &target.scheme) == port(url_port, &url_scheme)
+}
+
+/// Normalise what a user typed into a [`DomainTarget`].
+///
+/// Accepts `home-lab.aoao.app`, `https://home-lab.aoao.app`,
+/// `home-lab.aoao.app:8443`, `http://localhost:8080` and `127.0.0.1:8080`.
+/// Bare names default to https, loopback addresses to http; paths, queries and
+/// trailing slashes are dropped. Anything that is not an ASCII host is refused
+/// with the message the onboarding form shows.
+pub fn normalise_domain(input: &str) -> Result<DomainTarget, String> {
+    const HINT: &str = "请填写英文域名，例如 home-lab.aoao.app";
+    let raw = input.trim();
+    if raw.is_empty() || !raw.is_ascii() || raw.contains(char::is_whitespace) {
+        return Err(HINT.into());
+    }
+    let (explicit_scheme, authority) = match raw.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                return Err(HINT.into());
+            }
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            (Some(scheme), rest[..end].to_ascii_lowercase())
+        }
+        None => {
+            let end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+            (None, raw[..end].to_ascii_lowercase())
+        }
+    };
+    if authority.is_empty() {
+        return Err(HINT.into());
+    }
+    let (name, port) = split_authority(&authority);
+    let bare = bare_host(&name);
+    // A bare `::1` is not a valid URL host; carry it bracketed from here on so
+    // the fetch URL and the displayed host are both well formed.
+    let name = if bare.contains(':') && !name.starts_with('[') {
+        format!("[{name}]")
+    } else {
+        name
+    };
+    let valid = if bare.contains(':') {
+        bare == "::1" || bare == "::"
+    } else {
+        !bare.is_empty()
+            && bare
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    if !valid {
+        return Err(HINT.into());
+    }
+    if let Some(port) = &port {
+        match port.parse::<u16>() {
+            Ok(0) | Err(_) => return Err(HINT.into()),
+            Ok(_) => {}
+        }
+    }
+    let local = matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1" | "::");
+    let scheme = explicit_scheme.unwrap_or_else(|| if local { "http" } else { "https" }.into());
+    let host = match &port {
+        Some(port) => format!("{name}:{port}"),
+        None => name,
+    };
+    let url = format!("{scheme}://{host}{AP_HINT_PATH}");
+    Ok(DomainTarget { scheme, host, url })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn target(input: &str) -> DomainTarget {
+        normalise_domain(input).unwrap_or_else(|e| panic!("{input:?} refused: {e}"))
+    }
+
+    #[test]
+    fn normalise_domain_accepts_the_five_documented_forms() {
+        let bare = target("home-lab.aoao.app");
+        assert_eq!(bare.scheme, "https", "a bare public name is https");
+        assert_eq!(bare.host, "home-lab.aoao.app");
+        assert_eq!(
+            bare.url,
+            "https://home-lab.aoao.app/.well-known/aoao/ap-hint"
+        );
+
+        let scheme = target("https://home-lab.aoao.app");
+        assert_eq!(scheme.scheme, "https");
+        assert_eq!(scheme.host, "home-lab.aoao.app");
+
+        let port = target("home-lab.aoao.app:8443");
+        assert_eq!(port.scheme, "https");
+        assert_eq!(port.host, "home-lab.aoao.app:8443");
+        assert_eq!(
+            port.url,
+            "https://home-lab.aoao.app:8443/.well-known/aoao/ap-hint"
+        );
+
+        let local = target("http://localhost:8080");
+        assert_eq!(local.scheme, "http");
+        assert_eq!(local.host, "localhost:8080");
+        assert_eq!(local.url, "http://localhost:8080/.well-known/aoao/ap-hint");
+
+        let loopback = target("127.0.0.1:8080");
+        assert_eq!(loopback.scheme, "http", "loopback defaults to http");
+        assert_eq!(loopback.host, "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn typed_host_defaults_follow_the_typed_scheme() {
+        // No port means the typed scheme's default port.
+        assert!(url_matches_host(
+            "http://access.example",
+            &target("http://access.example")
+        ));
+        assert!(url_matches_host(
+            "https://access.example",
+            &target("access.example")
+        ));
+        // Cross-scheme default ports are different ports.
+        assert!(!url_matches_host(
+            "https://access.example",
+            &target("http://access.example")
+        ));
+        assert!(!url_matches_host(
+            "http://access.example",
+            &target("https://access.example")
+        ));
+        // Loopback defaults to http, so a bare `localhost` matches an http entry.
+        assert!(url_matches_host("http://localhost", &target("localhost")));
+        assert!(url_matches_host(
+            "http://127.0.0.1:8080",
+            &target("127.0.0.1:8080")
+        ));
+        // An explicit port still has to agree.
+        assert!(url_matches_host(
+            "https://access.example:8443",
+            &target("access.example:8443")
+        ));
+        assert!(!url_matches_host(
+            "https://access.example",
+            &target("access.example:8443")
+        ));
+        // A published entry may carry a path; it is not part of the authority.
+        assert!(url_matches_host(
+            "https://access.example/ao",
+            &target("https://access.example")
+        ));
+        // Names compare case-insensitively.
+        assert!(url_matches_host(
+            "https://Access.Example",
+            &target("access.example")
+        ));
+        // A different host never matches.
+        assert!(!url_matches_host(
+            "https://other.example",
+            &target("access.example")
+        ));
+    }
+
+    #[test]
+    fn ipv6_authorities_keep_their_brackets() {
+        let bracketed = target("http://[::1]:8080");
+        assert_eq!(bracketed.host, "[::1]:8080");
+        assert_eq!(bracketed.url, "http://[::1]:8080/.well-known/aoao/ap-hint");
+        assert_eq!(url_host(&bracketed.url).as_deref(), Some("[::1]:8080"));
+
+        // A bare `::1` must gain brackets before it is put in a URL.
+        let bare = target("::1");
+        assert_eq!(bare.scheme, "http");
+        assert_eq!(bare.host, "[::1]");
+        assert_eq!(bare.url, "http://[::1]/.well-known/aoao/ap-hint");
+        assert!(url_matches_host("http://[::1]", &bare));
+    }
+
+    #[test]
+    fn illegal_input_is_refused() {
+        for bad in [
+            "",
+            "   ",
+            "ftp://access.example",
+            "access example",
+            "access.example:0",
+            "access.example:99999",
+            "http://",
+            "/",
+            "не.example",
+            "http://access.example:70000",
+        ] {
+            assert!(normalise_domain(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
     use super::*;
     use ed25519_dalek::SigningKey;
 
