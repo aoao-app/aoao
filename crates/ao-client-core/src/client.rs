@@ -2214,10 +2214,17 @@ impl Client {
             .credential(&ep, &cert, &cred)
             .map_err(|e| ClientError::Transport(format!("{}: {e}", ep.label())))?;
         let mut aps = self.home_aps()?;
-        if !aps.iter().any(|h| h.as_slice() == hint) {
-            aps.push(hint.to_vec());
-            self.set_home_aps(&aps)?;
+        // Deduplicate by the access point's identity, not by hint bytes: a
+        // discovery response is re-signed per request, so binding the same
+        // domain twice yields the same `ap_id` under a different `issued_at`.
+        // Keep one row and refresh it, otherwise the stored hint ages out while
+        // a duplicate row keeps pointing at the same AP.
+        let existing = aps.iter().position(|h| hint_id(h).ok() == Some(ap_id));
+        match existing {
+            Some(index) => aps[index] = hint.to_vec(),
+            None => aps.push(hint.to_vec()),
         }
+        self.set_home_aps(&aps)?;
         Ok(reply.expires_at)
     }
 
@@ -2240,9 +2247,13 @@ impl Client {
     /// (best effort — the reason for moving may be that it is down), drop it
     /// from `home_aps`, and announce the final set.
     pub fn finish_rotation(&mut self, old_hint: &[u8], now: u64) -> Result<Rotation> {
+        let old_ap = hint_id(old_hint)?;
         let mut aps = self.home_aps()?;
         let before = aps.len();
-        aps.retain(|h| h.as_slice() != old_hint);
+        // Match by access point identity, not by hint bytes: re-binding the
+        // same AP stores a freshly signed hint, so the bytes the caller held
+        // when it started the rotation are no longer what `home_aps` carries.
+        aps.retain(|h| hint_id(h).ok() != Some(old_ap));
         if aps.is_empty() || aps.len() == before {
             return Err(protocol("not a current home access point"));
         }
@@ -2599,25 +2610,22 @@ impl Client {
             .ok_or_else(|| protocol("peer has no home AP"))?;
 
         // Fixed set: both anchors and one neutral AP, filled from advertised
-        // addresses when the caller did not name one.
+        // addresses when the caller did not name one. One entry per access
+        // point identity, not per hint: the same AP reaches us under different
+        // bytes (each discovery response is re-signed, and our stored copy and
+        // the peer's card carry different signatures), so byte dedup would let
+        // a "three access point" set hold fewer than three distinct APs.
         let mut ap_set: Vec<Vec<u8>> = Vec::new();
-        for hint in [my_anchor, peer_anchor] {
-            if !ap_set.contains(&hint) {
-                ap_set.push(hint);
-            }
-        }
+        push_unique_ap(&mut ap_set, &my_anchor)?;
+        push_unique_ap(&mut ap_set, &peer_anchor)?;
         if let Some(n) = neutral {
-            if !ap_set.iter().any(|h| h.as_slice() == n) {
-                ap_set.push(n.to_vec());
-            }
+            push_unique_ap(&mut ap_set, n)?;
         }
         for hint in card.home_ap_endpoints.iter().chain(mine.iter()) {
             if ap_set.len() == 3 {
                 break;
             }
-            if !ap_set.contains(hint) {
-                ap_set.push(hint.clone());
-            }
+            push_unique_ap(&mut ap_set, hint)?;
         }
         if ap_set.len() != 3 {
             return Err(protocol("cannot form a three-access-point set"));
@@ -3283,6 +3291,17 @@ fn hint_id(hint: &[u8]) -> Result<host::Key32> {
     ao_core::hint::EndpointHint::from_bytes(hint)
         .map(|h| h.id)
         .map_err(protocol)
+}
+
+/// Append `hint` unless `set` already carries that access point. Hints for one
+/// AP differ in their signature and `issued_at`, so identity, not bytes,
+/// decides membership (a session set needs three distinct APs).
+fn push_unique_ap(set: &mut Vec<Vec<u8>>, hint: &[u8]) -> Result<()> {
+    let id = hint_id(hint)?;
+    if !set.iter().any(|h| hint_id(h).ok() == Some(id)) {
+        set.push(hint.to_vec());
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

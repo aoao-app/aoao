@@ -561,19 +561,75 @@ fn ap_id_of(hint: &[u8]) -> [u8; 32] {
 /// A signed, parseable endpoint hint: the rotation and negotiation paths read
 /// the AP id out of the hint, so bare byte tags are not enough there.
 fn hint_for(seed: u8) -> Vec<u8> {
+    hint_for_at(seed, NOW)
+}
+
+/// Same access point, different signing time: what a per-request discovery
+/// response looks like, same `ap_id`, different hint bytes.
+fn hint_for_at(seed: u8, issued_at: u64) -> Vec<u8> {
     let key = SigningKey::from_bytes(&[seed; 32]);
     let mut h = EndpointHint {
         version: 0,
         id: key.verifying_key().to_bytes(),
         addrs: Vec::new(),
         http: Vec::new(),
-        issued_at: NOW,
-        expires_at: NOW + 365 * 86_400,
+        issued_at,
+        expires_at: issued_at + 365 * 86_400,
         retention: None,
         sig: [0; 64],
     };
     h.sign(&key).unwrap();
     h.to_bytes().unwrap()
+}
+
+#[test]
+fn rebinding_the_same_access_point_refreshes_one_row() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 46);
+    let first = hint_for_at(7, NOW);
+    let second = hint_for_at(7, NOW + 600);
+    assert_eq!(ap_id_of(&first), ap_id_of(&second), "same access point");
+    assert_ne!(first, second, "a fresh signature is a different hint");
+
+    a.attach_home_ap(&first, NOW).unwrap();
+    assert_eq!(a.home_aps().unwrap(), vec![first.clone()]);
+
+    // Re-binding the same AP keeps one row and stores the newer hint, so the
+    // stored address does not age out while a duplicate row points at it.
+    a.attach_home_ap(&second, NOW + 601).unwrap();
+    assert_eq!(a.home_aps().unwrap(), vec![second.clone()]);
+
+    // A different access point is still appended.
+    let other = hint_for_at(8, NOW);
+    a.attach_home_ap(&other, NOW + 602).unwrap();
+    assert_eq!(a.home_aps().unwrap(), vec![second, other]);
+}
+
+#[test]
+fn finish_rotation_matches_the_access_point_by_id() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 47);
+    let stale = hint_for_at(7, NOW);
+    let refreshed = hint_for_at(7, NOW + 600);
+    let other = hint_for_at(8, NOW);
+    assert_eq!(ap_id_of(&stale), ap_id_of(&refreshed), "same access point");
+    assert_ne!(stale, refreshed, "a fresh signature is a different hint");
+
+    // Bind the same AP twice: the second attach refreshes the stored bytes.
+    a.attach_home_ap(&stale, NOW).unwrap();
+    a.attach_home_ap(&refreshed, NOW + 601).unwrap();
+    a.attach_home_ap(&other, NOW + 602).unwrap();
+    assert_eq!(
+        a.home_aps().unwrap(),
+        vec![refreshed.clone(), other.clone()]
+    );
+
+    // The caller still holds the bytes it used the first time. Rotation must
+    // end the stored row for that access point even though its bytes changed,
+    // and leave the other AP alone.
+    let done = a.finish_rotation(&stale, NOW + 603).unwrap();
+    assert_eq!(done.home_aps, vec![other.clone()]);
+    assert_eq!(a.home_aps().unwrap(), vec![other]);
 }
 
 #[test]
