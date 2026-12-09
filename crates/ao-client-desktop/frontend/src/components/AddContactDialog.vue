@@ -13,8 +13,10 @@ async function submit() {
   try {
     await addContact(cardHex.value);
     closeDialog();
-  } catch (e) {
-    error.value = `名片无效：${e}`;
+  } catch {
+    // The pasted text is usually what is wrong (truncated, wrong card), not the
+    // transport. Give the user one clear action instead of the shell's error.
+    error.value = "名片无法识别，请确认复制完整后重试";
   } finally {
     busy.value = false;
   }

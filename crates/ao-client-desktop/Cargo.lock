@@ -99,6 +99,7 @@ dependencies = [
  "ao-client-core",
  "ao-client-native",
  "ao-core",
+ "ao-runtime",
  "serde",
  "serde_json",
  "tauri",

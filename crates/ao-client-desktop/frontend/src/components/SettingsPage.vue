@@ -9,12 +9,11 @@ import {
   copy,
   exportHistory,
   loadDevices,
-  loadServiceNodes,
+  loadHomeAps,
   myCard,
   openMenu,
   prefs,
   roomName,
-  savePrefs,
   saveProfile,
   stamp,
   state,
@@ -47,7 +46,7 @@ const devices = ref([]);
 const devicesLoading = ref(false);
 const backupPath = ref("");
 const backupError = ref("");
-const nodeHint = ref("");
+const nodeDomain = ref("");
 const nodesLoaded = ref(false);
 const nodesBusy = ref(false);
 const syncBusy = ref(false);
@@ -56,7 +55,6 @@ const exportPath = ref("");
 const exportError = ref("");
 
 const me = computed(() => state.identity || {});
-const hidePreview = computed(() => prefs.hidePreview);
 const lastSyncLabel = computed(() =>
   prefs.lastSyncAt ? stamp(prefs.lastSyncAt / 1000) : "尚未同步",
 );
@@ -132,7 +130,7 @@ async function loadNodes() {
   if (nodesBusy.value) return;
   nodesBusy.value = true;
   try {
-    await loadServiceNodes();
+    await loadHomeAps();
     nodesLoaded.value = true;
   } catch {
     /* the section shows the empty state */
@@ -150,14 +148,19 @@ async function loadBackup() {
   }
 }
 
+function nodeAddress(node) {
+  return node?.host || node?.urls?.[0] || "";
+}
+
 async function registerNode() {
-  if (!nodeHint.value.trim() || nodesBusy.value) return;
+  const value = nodeDomain.value.trim();
+  if (!value || nodesBusy.value) return;
   nodesBusy.value = true;
   try {
-    await attachServiceNode(nodeHint.value);
-    nodeHint.value = "";
+    await attachServiceNode(value);
+    nodeDomain.value = "";
   } catch (e) {
-    toast(`登记失败：${e}`, "error");
+    toast(`添加失败：${e}`, "error");
   } finally {
     nodesBusy.value = false;
   }
@@ -184,11 +187,6 @@ async function runExport() {
   } catch (e) {
     exportError.value = String(e);
   }
-}
-
-function setHidePreview(event) {
-  prefs.hidePreview = event.target.checked;
-  savePrefs();
 }
 
 function setMute(roomId) {
@@ -238,10 +236,7 @@ watch(
           <div class="profile-head">
             <Avatar :name="profile.name || '我'" :seed="me.address || 'me'" :size="76" />
             <div class="profile-avatar-actions">
-              <button class="ghost small" disabled aria-label="上传头像（暂未开放）">上传头像</button>
-              <span class="muted small">
-                {{ me.avatar ? "已设置头像，当前仍显示昵称首字母。" : "未设置头像，暂时显示昵称首字母。" }}
-              </span>
+              <span class="muted small">头像暂未开放，先用昵称首字母。</span>
             </div>
           </div>
 
@@ -310,19 +305,9 @@ watch(
 
         <section v-else-if="state.settingsSection === 'notifications'" class="settings-card">
           <h2>{{ T.sectionNotifications }}</h2>
-          <label class="switch-row">
-            <span>
-              <span class="switch-title">隐藏消息内容</span>
-              <span class="muted small">通知默认只提示「有新消息」，不显示正文。</span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              :checked="hidePreview"
-              aria-label="通知中隐藏消息内容"
-              @change="setHidePreview"
-            />
-          </label>
+          <p class="muted">
+            系统通知只显示「有新消息」，不显示正文或地址。
+          </p>
 
           <h3 class="subhead">房间静音</h3>
           <p v-if="!state.rooms.length" class="muted small">还没有房间。</p>
@@ -336,7 +321,6 @@ watch(
               @change="setMute(room.room_id)"
             />
           </label>
-          <p class="muted small">桌面通知尚未接入系统托盘，此偏好会保存在本机。</p>
         </section>
 
         <section v-else-if="state.settingsSection === 'backup'" class="settings-card">
@@ -375,18 +359,28 @@ watch(
 
           <h3 class="subhead">{{ T.serviceNodes }}</h3>
           <p class="muted small">消息通过这里列出的服务节点投递。地址只在本页显示。</p>
-          <ul v-if="state.serviceNodes.length" class="node-list">
-            <li v-for="node in state.serviceNodes" :key="node.hint" class="node-row">
-              <code>{{ node.hint }}</code>
-              <button class="ghost small" @click="copy(node.hint, '服务节点地址已复制')">
+          <ul v-if="state.homeAps.length" class="node-list">
+            <li v-for="node in state.homeAps" :key="node.ap_id" class="node-row">
+              <code>{{ nodeAddress(node) }}</code>
+              <button
+                class="ghost small"
+                :disabled="!nodeAddress(node)"
+                @click="copy(nodeAddress(node), '服务地址已复制')"
+              >
                 {{ T.copy }}
               </button>
             </li>
           </ul>
-          <p v-else-if="nodesLoaded" class="muted small">还没有登记服务节点。</p>
+          <p v-else-if="nodesLoaded" class="muted small">{{ T.apEmpty }}</p>
           <form class="inline-form" @submit.prevent="registerNode">
-            <input v-model="nodeHint" placeholder="服务节点地址" aria-label="服务节点地址" autocomplete="off" />
-            <button :disabled="!nodeHint.trim() || nodesBusy">登记</button>
+            <input
+              v-model="nodeDomain"
+              :placeholder="T.apPlaceholder"
+              aria-label="服务地址"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button :disabled="!nodeDomain.trim() || nodesBusy">{{ T.apAdd }}</button>
           </form>
 
           <h3 class="subhead">消息诊断</h3>

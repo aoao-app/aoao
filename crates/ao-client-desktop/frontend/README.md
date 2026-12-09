@@ -16,6 +16,16 @@ Opening `http://localhost:5173` in a plain browser without Tauri enables the
 dev-only IPC stub in `src/mock.js` (sample data, banner shown). It is excluded
 from production builds.
 
+## First run
+
+A new device has to bind a home access point before it can send or receive:
+the onboarding wizard blocks on a single domain field (`bind_home_ap`) and only
+then asks for a nickname. The shell resolves
+`https://<domain>/.well-known/aoao/ap-hint`, verifies the returned endpoint
+hint and stores it; the interface only ever shows the domain, never a hint or
+hex blob. Settings → advanced → 服务节点 repeats the same action. Preview the
+step with `?firstrun` (or `?empty` for the whole first-run flow).
+
 ## Layout
 
 Single page: session rail + message stream, with a right-side slide-over

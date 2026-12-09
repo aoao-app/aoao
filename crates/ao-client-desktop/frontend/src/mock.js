@@ -3,7 +3,8 @@
  * (`npm run dev` without Tauri). It exists so layout and keyboard work can be
  * reviewed without a Windows build and is never bundled into a release.
  *
- * Query flags: ?empty (fresh install), ?stall (snapshot never answers, to test
+ * Query flags: ?empty (fresh install), ?firstrun (first-run server step with a
+ * sample nickname), ?stall (snapshot never answers, to test
  * the timeout and connection indicator), ?offline (every call rejects),
  * ?slow=10000 (delay every call).
  */
@@ -29,9 +30,31 @@ const nameOf = (address) => people[address] || "成员";
 const roomOne = hex(11);
 const roomTwo = hex(12);
 const empty = new URL(location.href).searchParams.has("empty");
+// `?firstrun` previews the first-run server step while keeping the sample
+// nickname: the surface blocks on binding but not on naming.
+const firstrun =
+  empty || new URL(location.href).searchParams.has("firstrun");
 const stall = new URL(location.href).searchParams.has("stall");
 const offline = new URL(location.href).searchParams.has("offline");
 const slow = Number(new URL(location.href).searchParams.get("slow") || 0);
+
+/** Bound servers: `{hint, ap_id, host, urls}`; only host is rendered. */
+let mockHomeAps = firstrun
+  ? []
+  : [
+      {
+        hint: hex(71),
+        ap_id: hex(91),
+        host: "home-lab.aoao.app",
+        urls: ["https://home-lab.aoao.app"],
+      },
+      {
+        hint: hex(72),
+        ap_id: hex(92),
+        host: "relay.aoao.app",
+        urls: ["https://relay.aoao.app"],
+      },
+    ];
 
 const identity = {
   address: ME,
@@ -320,6 +343,14 @@ export function installMock() {
         switch (cmd) {
           case "identity_status":
             return { ...identity };
+          case "runtime_status":
+            // Preview data has no maintenance loop: report a fresh successful
+            // pass so the connection dot shows the same state as a live shell.
+            return {
+              online: true,
+              last_ok_at: Math.floor(Date.now() / 1000),
+              last_error: null,
+            };
           case "snapshot":
             return {
               identity: { ...identity },
@@ -364,7 +395,23 @@ export function installMock() {
             pending = pending.filter((r) => r.request_id !== args.requestId);
             return { accepted: 0, attempted: 1, rejected: [], state: "delivered" };
           case "home_ap_view":
-            return empty ? [] : [{ hint: hex(71), ap_id: hex(91) }, { hint: hex(72), ap_id: hex(92) }];
+            return mockHomeAps.slice();
+          case "bind_home_ap": {
+            const input = String(args.domain || "").trim();
+            if (!input || !/^[\x21-\x7e]+$/.test(input)) {
+              throw new Error("请填写英文域名，例如 home-lab.aoao.app");
+            }
+            const host = input
+              .replace(/^https?:\/\//, "")
+              .replace(/[/?#].*$/, "")
+              .toLowerCase();
+            if (!host) throw new Error("请填写英文域名，例如 home-lab.aoao.app");
+            const apId = hex(91);
+            mockHomeAps = [
+              { hint: hex(71), ap_id: apId, host, urls: [`https://${host}`] },
+            ];
+            return { host, ap_id: apId, expires_at: now() + 86400 * 30 };
+          }
           case "outbox_items":
             return outboxView();
           case "outbox_len":

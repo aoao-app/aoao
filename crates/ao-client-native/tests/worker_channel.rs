@@ -97,3 +97,42 @@ fn snapshot_reflects_a_completed_profile_change() {
     assert_eq!(err, "boom");
     assert_eq!(worker.snapshot().identity.display_name, "新名字");
 }
+
+/// `Client::pull` is `Ok` even when every home access point is unreachable; the
+/// only signal is `PullOutcome::sources == 0`. The desktop maintenance loop
+/// counts a pass as failed on exactly that value, so the semantics are pinned
+/// here: `Ok` alone is not "online".
+#[test]
+fn pull_with_every_access_point_down_reports_zero_sources() {
+    let transport = Arc::new(MemTransport::new());
+    let keystore = MemKeystore::new();
+    keystore.preload("identity", &[7u8; 32]);
+    keystore.preload("device", &[0x87u8; 32]);
+    let mut client = Client::open(Deps {
+        storage: Arc::new(MemStorage::new()),
+        keystore: Arc::new(keystore),
+        transport: transport.clone(),
+        clock: Arc::new(FixedClock::new(NOW)),
+        random: Arc::new(CounterRandom::new()),
+    })
+    .expect("client opens");
+
+    let locator = b"black-holed-access-point".to_vec();
+    client
+        .set_home_aps(std::slice::from_ref(&locator))
+        .expect("home APs");
+    transport.down(&locator);
+
+    let member = client.member();
+    let out = client
+        .pull(member, NOW)
+        .expect("an unreachable access point is not a pull error");
+    assert_eq!(out.sources, 0, "no access point answered this pass");
+    assert_eq!(out.applied, 0);
+
+    // Control: once the same access point answers, the pass counts it. The
+    // difference between the two calls is exactly the flag the shell reads.
+    transport.up(&locator);
+    let out = client.pull(member, NOW).expect("pull");
+    assert_eq!(out.sources, 1, "a reachable access point is counted");
+}

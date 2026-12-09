@@ -24,6 +24,9 @@ serde_json = "1"
 ao-client-core = { path = "../ao-client-core" }
 ao-client-native = { path = "../ao-client-native" }
 ao-core = { path = "../ao-core" }
+# `http::http_get` fetches the access point discovery document (§10.1); the
+# framed transport comes through `ao-client-native`.
+ao-runtime = { path = "../ao-runtime" }
 
 # WebView2 COM surface, used to switch off the browser affordances (context
 # menu, F5/Ctrl+R, Ctrl+wheel zoom, status bar, DevTools). These are the exact

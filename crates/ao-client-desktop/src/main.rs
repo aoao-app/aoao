@@ -27,8 +27,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ao_client_core::Client;
 use ao_client_native::worker::{Backoff, Maintenance, Worker};
@@ -38,8 +38,55 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
+/// Live connection state for the window.
+///
+/// Only the maintenance loop writes it, and it records what actually happened on
+/// the wire: a pass counts as success only when at least one access point
+/// answered (`PullOutcome::sources > 0`). Reading the local snapshot proves
+/// nothing about reachability — it is served from memory.
+#[derive(Clone, Debug, Default)]
+struct RuntimeStatus {
+    online: bool,
+    /// Local Unix seconds of the last pass that reached an access point; 0 means
+    /// "never since launch".
+    last_ok_at: u64,
+    last_error: Option<String>,
+}
+
+impl RuntimeStatus {
+    fn record(&mut self, ok: bool, error: Option<String>) {
+        self.online = ok;
+        if ok {
+            self.last_ok_at = unix_now();
+            self.last_error = None;
+        } else {
+            self.last_error = error;
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What `runtime_status` returns. `last_ok_at` is the local clock, not the
+/// protocol clock: the frontend compares it with `Date.now()`.
+#[derive(Serialize)]
+struct RuntimeStatusView {
+    online: bool,
+    last_ok_at: u64,
+    last_error: Option<String>,
+}
+
+/// Why a pass counts as failed even though `Client::pull` returned `Ok`.
+const NO_SOURCE_ERROR: &str = "没有服务节点应答";
+
 struct AppState {
     worker: Arc<Worker>,
+    runtime: Arc<Mutex<RuntimeStatus>>,
 }
 
 /// One command on the owner thread. Callers are Tauri commands running on the
@@ -220,8 +267,21 @@ struct OutboxView {
 
 #[derive(Serialize)]
 struct ApView {
+    /// Hex of the stored endpoint hint bytes; kept for diagnostics that
+    /// predate domain binding, never rendered.
     hint: String,
     ap_id: String,
+    /// `host[:port]` of the first HTTP entry this access point published.
+    host: String,
+    /// Every HTTP entry URL from the hint, in advertised order.
+    urls: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct BindView {
+    host: String,
+    ap_id: String,
+    expires_at: u64,
 }
 
 #[derive(Serialize)]
@@ -338,6 +398,67 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+const BIND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fetch the discovery document and turn it into a hint worth binding.
+///
+/// Every failure becomes a sentence the onboarding form can show: transport
+/// bytes, status lines and CBOR errors never reach the WebView.
+fn fetch_hint(target: &ao_runtime::http::DomainTarget) -> Result<Vec<u8>, String> {
+    const UNREADABLE: &str = "返回的接入信息无法识别";
+    let host = &target.host;
+    let (status, body) = ao_runtime::http::http_get(&target.url, BIND_TIMEOUT).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("连接 {host} 超时")
+        } else {
+            format!("无法连接 {host}，请检查域名或网络")
+        }
+    })?;
+    match status {
+        200 => {}
+        404 | 405 => return Err(format!("{host} 未开启域名发现，请升级接入点")),
+        _ => return Err(format!("{host} {UNREADABLE}")),
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|_| format!("{host} {UNREADABLE}"))?;
+    let hint_hex = doc
+        .get("hint")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{host} {UNREADABLE}"))?;
+    let ap_id = doc
+        .get("ap_id")
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .ok_or_else(|| format!("{host} {UNREADABLE}"))?;
+    let hint_bytes = unhex(hint_hex).map_err(|_| format!("{host} {UNREADABLE}"))?;
+    let hint = ao_core::hint::EndpointHint::from_bytes(&hint_bytes)
+        .map_err(|_| format!("{host} {UNREADABLE}"))?;
+
+    // Verify under the hint's own issued_at: the AP clock may differ from the
+    // local one, and a forged hint must not pass on a clock coincidence.
+    hint.verify(hint.issued_at)
+        .map_err(|_| format!("{host} {UNREADABLE}"))?;
+    if hex(&hint.id) != ap_id {
+        return Err(format!("{host} {UNREADABLE}"));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // One day of slack covers a skewed local clock without accepting a hint
+    // that really has lapsed.
+    if now > hint.expires_at.saturating_add(86_400) {
+        return Err(format!("{host} 返回的接入信息已过期，请升级接入点"));
+    }
+    if !hint
+        .http
+        .iter()
+        .any(|url| ao_runtime::http::url_matches_host(url, target))
+    {
+        return Err("这个域名不是该接入点的入口，请确认域名".into());
+    }
+    Ok(hint_bytes)
+}
+
 fn key32(hex_str: &str) -> Result<[u8; 32], String> {
     unhex(hex_str)?
         .try_into()
@@ -351,6 +472,24 @@ fn ap_id_of(hint: &[u8]) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------- commands
+
+/// Whether the client is actually reaching an access point.
+///
+/// Read-only and served from the runtime cell, never from the worker queue: a
+/// UI poll must not line up behind a network pass.
+#[tauri::command]
+async fn runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatusView, String> {
+    let status = state
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Ok(RuntimeStatusView {
+        online: status.online,
+        last_ok_at: status.last_ok_at,
+        last_error: status.last_error,
+    })
+}
 
 #[tauri::command]
 async fn identity_status(state: State<'_, AppState>) -> Result<Identity, String> {
@@ -414,7 +553,11 @@ async fn my_card(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command]
 async fn add_contact(state: State<'_, AppState>, card_hex: String) -> Result<String, String> {
-    let raw = unhex(&card_hex)?;
+    // Pasted card text arrives with whatever copying produced: line wraps,
+    // spaces, tabs. Hex is whitespace-insensitive, so strip it before decoding
+    // instead of rejecting a card the user can plainly see.
+    let cleaned: String = card_hex.split_whitespace().collect();
+    let raw = unhex(&cleaned)?;
     submit(state.worker.clone(), move |c| {
         let card = ao_core::session::ContactCard::from_bytes(&raw).map_err(|e| e.to_string())?;
         let now = c.now();
@@ -605,6 +748,35 @@ async fn attach_home_ap(state: State<'_, AppState>, hint: String) -> Result<u64,
         c.attach_home_ap(&raw, now).map_err(|e| e.to_string())
     })
     .await
+}
+
+/// First-run binding: the user types an access point's domain, the entry's
+/// discovery document supplies the hint, and only a verified hint is stored.
+#[tauri::command]
+async fn bind_home_ap(state: State<'_, AppState>, domain: String) -> Result<BindView, String> {
+    let target = ao_runtime::http::normalise_domain(&domain)?;
+    let host = target.host.clone();
+    let hint_bytes = tauri::async_runtime::spawn_blocking(move || fetch_hint(&target))
+        .await
+        .map_err(|e| format!("无法连接 {host}，请检查域名或网络: {e}"))??;
+    let hint = ao_core::hint::EndpointHint::from_bytes(&hint_bytes)
+        .map_err(|_| format!("无法连接 {host}，请检查域名或网络"))?;
+    let ap_id = hex(&hint.id);
+    let expires_at = hint.expires_at;
+    // Persistence goes through the worker that owns the client; a failed
+    // attach leaves no row behind.
+    let attach_host = host.clone();
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        c.attach_home_ap(&hint_bytes, now)
+            .map_err(|_| format!("无法连接 {attach_host}，请检查域名或网络"))
+    })
+    .await?;
+    Ok(BindView {
+        host,
+        ap_id,
+        expires_at,
+    })
 }
 
 #[tauri::command]
@@ -1185,9 +1357,22 @@ async fn home_ap_view(state: State<'_, AppState>) -> Result<Vec<ApView>, String>
     Ok(snap
         .home_aps
         .into_iter()
-        .map(|hint| ApView {
-            ap_id: hex(&hint.ap_id.unwrap_or([0; 32])),
-            hint: hex(&hint.hint),
+        .map(|row| {
+            let hint = ao_core::hint::EndpointHint::from_bytes(&row.hint).ok();
+            let urls: Vec<String> = hint
+                .as_ref()
+                .map(|hint| hint.http.clone())
+                .unwrap_or_default();
+            let host = urls
+                .first()
+                .and_then(|url| ao_runtime::http::url_host(url))
+                .unwrap_or_default();
+            ApView {
+                ap_id: hex(&row.ap_id.unwrap_or([0; 32])),
+                hint: hex(&row.hint),
+                host,
+                urls,
+            }
         })
         .collect())
 }
@@ -1722,8 +1907,12 @@ fn main() {
 
             // One owner for the client; the window only ever sees the worker.
             let worker = Arc::new(Worker::spawn(client));
+            // Connection state lives beside the worker so `runtime_status` can
+            // answer without queueing behind a network pass.
+            let runtime = Arc::new(Mutex::new(RuntimeStatus::default()));
             app.manage(AppState {
                 worker: worker.clone(),
+                runtime: runtime.clone(),
             });
 
             // The window was created hidden so WebView2's white first paint
@@ -1759,6 +1948,7 @@ fn main() {
             // entered the slow phase (`outbox_failed`) or a message that finally
             // went out (`delivered`) is something the UI must be able to show.
             let handle = app.handle().clone();
+            let runtime_loop = runtime.clone();
             std::thread::spawn(move || {
                 let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(30));
                 let maintenance = Maintenance::new();
@@ -1773,17 +1963,30 @@ fn main() {
                         let now = c.now();
                         let member = c.member();
                         let events = c.tick(now).map_err(|e| e.to_string())?;
-                        let pulled = c.pull(member, now);
-                        Ok((events, pulled.is_ok()))
+                        let (pulled_ok, error) = match c.pull(member, now) {
+                            // `sources` counts access points that answered this
+                            // pass. `Client::pull` folds every carrier failure
+                            // into `sources == 0` and still returns `Ok`, so
+                            // treating that as success kept the UI "online" and
+                            // the retry loop at 2 s while every AP was down.
+                            Ok(out) if out.sources > 0 => (true, None),
+                            Ok(_) => (false, Some(NO_SOURCE_ERROR.to_string())),
+                            Err(e) => (false, Some(e.to_string())),
+                        };
+                        Ok((events, pulled_ok, error))
                     });
                     match pass {
-                        Ok(Some((events, pulled_ok))) => {
+                        Ok(Some((events, pulled_ok, error))) => {
                             for event in &events {
                                 let _ = handle.emit("aoao://core-event", core_event_json(event));
                                 if !catch_up {
                                     notify_inbound(&handle, &worker, event);
                                 }
                             }
+                            runtime_loop
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record(pulled_ok, error);
                             backoff.settle(pulled_ok);
                         }
                         Ok(None) => {}
@@ -1792,6 +1995,10 @@ fn main() {
                                 "aoao://core-event",
                                 serde_json::json!({"type": "maintenance_error", "error": e}),
                             );
+                            runtime_loop
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record(false, Some(e));
                             backoff.settle(false);
                         }
                     }
@@ -1801,6 +2008,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            runtime_status,
             identity_status,
             set_display_name,
             set_profile,
@@ -1816,6 +2024,7 @@ fn main() {
             join_room,
             grant_invite,
             attach_home_ap,
+            bind_home_ap,
             rotate_home_ap,
             finish_rotation,
             propose_session,

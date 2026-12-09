@@ -272,6 +272,32 @@ code,
 
 /* ---- app shell ------------------------------------------------------- */
 
+/* Boot error page: the shell answered nothing, so there is no chat to show. */
+.boot-error {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px;
+  text-align: center;
+  background: var(--bg);
+}
+
+.boot-error h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.boot-error p {
+  margin: 0;
+  max-width: 420px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
 .app {
   height: 100%;
   display: flex;

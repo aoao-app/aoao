@@ -13,7 +13,9 @@ import {
   openDialog,
   prefs,
   rejectJoin,
+  roomName,
   sendCard,
+  setRoomName,
   state,
   toast,
   toggleArchiveRoom,
@@ -22,10 +24,15 @@ import {
 
 const panelEl = ref(null);
 const closeEl = ref(null);
+const nameEl = ref(null);
 const inviteBusy = ref(false);
 const cardBusy = ref(false);
 const busyRequest = ref("");
 const confirmLeave = ref(false);
+// Inline rename of the local display name. The protocol carries no room name,
+// so this only changes what this device shows.
+const renaming = ref(false);
+const nameDraft = ref("");
 let lastFocus = null;
 
 const session = computed(() => activeSession.value);
@@ -110,6 +117,26 @@ function toggleMute() {
   toast(next ? "已静音" : "已取消静音");
 }
 
+function startRename() {
+  if (!session.value) return;
+  nameDraft.value = roomName(session.value.id);
+  renaming.value = true;
+  nextTick(() => nameEl.value?.focus());
+}
+
+function saveRename() {
+  const value = nameDraft.value.trim();
+  if (!value || !session.value) return;
+  setRoomName(session.value.id, value);
+  renaming.value = false;
+  toast("房间名称已更新");
+}
+
+function cancelRename() {
+  renaming.value = false;
+  nameDraft.value = "";
+}
+
 function toggleArchive() {
   const next = toggleArchiveRoom(session.value.id);
   toast(next ? "已归档" : "已取消归档");
@@ -164,6 +191,28 @@ async function doLeave() {
 
         <div class="drawer-body">
           <template v-if="session.kind === 'room'">
+            <section class="drawer-section">
+              <div class="section-head">
+                <h3>房间名称</h3>
+                <button v-if="!renaming" class="ghost small" @click="startRename">改名</button>
+              </div>
+              <div v-if="renaming" class="inline-form">
+                <input
+                  ref="nameEl"
+                  v-model="nameDraft"
+                  maxlength="48"
+                  aria-label="房间名称"
+                  autocomplete="off"
+                  @keydown.enter.prevent="saveRename"
+                  @keydown.esc.stop="cancelRename"
+                />
+                <button class="primary small" :disabled="!nameDraft.trim()" @click="saveRename">保存</button>
+                <button class="ghost small" @click="cancelRename">取消</button>
+              </div>
+              <p v-else class="muted small">{{ roomName(session.id) }}</p>
+              <p class="muted small">只改本机显示名，其他成员看到的名字由他们自己设置。</p>
+            </section>
+
             <section class="drawer-section">
               <h3>{{ T.members }}</h3>
               <p v-if="state.drawer.loading && !treaty" class="muted small">正在加载…</p>

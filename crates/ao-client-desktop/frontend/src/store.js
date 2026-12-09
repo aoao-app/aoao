@@ -37,7 +37,10 @@ export const prefs = reactive({
   mutedRooms: asObject(saved.mutedRooms),
   lastReadAt: asObject(saved.lastReadAt),
   archivedRooms: asObject(saved.archivedRooms),
-  hidePreview: saved.hidePreview !== false,
+  // Event ids the user hid on this device. They live in prefs because "delete"
+  // is a local-only action: the message still exists on the wire and at other
+  // members, it must just not come back after a restart.
+  hiddenEvents: asObject(saved.hiddenEvents),
   bio: typeof saved.bio === "string" ? saved.bio : "",
   lastSyncAt: Number(saved.lastSyncAt || 0),
 });
@@ -52,6 +55,9 @@ export function savePrefs() {
 
 export const state = reactive({
   ready: false,
+  // Set when `identity_status` could not be served at all: the surface then
+  // shows the boot error page instead of an empty chat pane.
+  bootError: "",
   identity: null,
   contacts: [],
   rooms: [],
@@ -61,7 +67,9 @@ export const state = reactive({
   sendResults: {},
   deliveredEvents: {},
   lastBySession: {},
-  hiddenEvents: {},
+  // Same object as `prefs.hiddenEvents`, so hiding a message is persisted by
+  // `savePrefs()` and restored on the next launch.
+  hiddenEvents: prefs.hiddenEvents,
   selection: { kind: null, id: null },
   messages: [],
   messagesFor: null,
@@ -79,13 +87,22 @@ export const state = reactive({
   roomTitles: {},
   // Links generated in this session; they are not persisted.
   sentInvites: [],
-  serviceNodes: [],
+  homeAps: [],
   previewMode: false,
+  // Connection is derived from the shell's runtime status (did a maintenance
+  // pass reach an access point?), never from a successful snapshot read.
   connection: "connecting",
+  lastOkAt: 0,
+  lastError: "",
   failStreak: 0,
   refreshing: false,
   toast: { text: "", kind: "info", at: 0 },
 });
+
+/// When this surface started. Before the first maintenance pass completes there
+/// is no runtime status at all, and the UI says "connecting" instead of
+/// claiming both reachability and failure.
+const bootAt = Math.floor(Date.now() / 1000);
 
 let toastTimer = 0;
 
@@ -323,9 +340,25 @@ export function stopCoreEvents() {
   unlistenCore = null;
 }
 
+const HIDDEN_LIMIT = 500;
+
+/// Hide one message on this device only.
+///
+/// The protocol has no per-member delete: the event stays in the log and at
+/// other members. The menu therefore says "仅在本机隐藏", and the decision is
+/// persisted so the message does not reappear after a restart.
 export function dismissMessage(message) {
   if (!message) return;
-  if (message.event_id) state.hiddenEvents[message.event_id] = true;
+  if (message.event_id) {
+    const hidden = prefs.hiddenEvents;
+    hidden[message.event_id] = true;
+    // Keep the map bounded: drop the oldest entries by insertion order.
+    const ids = Object.keys(hidden);
+    if (ids.length > HIDDEN_LIMIT) {
+      for (const id of ids.slice(0, ids.length - HIDDEN_LIMIT)) delete hidden[id];
+    }
+    savePrefs();
+  }
   if (message.local) {
     state.optimistic = state.optimistic.filter((m) => m !== message);
   }
@@ -336,24 +369,48 @@ function isUnknownCommand(error) {
 }
 
 export async function boot() {
+  state.bootError = "";
   if (!ipc()) {
     if (import.meta.env.DEV) {
       const { installMock } = await import("./mock.js");
       installMock();
       state.previewMode = true;
     } else {
-      toast("桌面后端不可用：请通过桌面应用启动", "error");
+      // Running outside the desktop shell: there is no backend to wait for, so
+      // this is the boot error page rather than a toast over an empty chat.
+      state.bootError = "桌面后端不可用（请用 Tauri 应用打开）";
       state.ready = true;
       return;
     }
   }
+
+  let identity;
   try {
-    state.identity = await call("identity_status");
-  } catch {
-    state.connection = "offline";
-  } finally {
+    identity = await call("identity_status");
+  } catch (error) {
+    // No identity means nothing can be rendered: not a chat pane and not the
+    // access-point onboarding either (that step needs an identity to attach
+    // to). The surface shows the boot error page; 「重试」re-runs this function.
+    state.bootError = String(error?.message || error || "桌面后端没有响应");
     state.ready = true;
+    return;
   }
+  state.identity = identity;
+
+  // Home access points decide whether first-run binding is needed. A failed
+  // read is not "no bindings" either: an already-bound user must not be pushed
+  // into onboarding by one bad read, so it goes to the boot error page and
+  // 「重试」re-runs this function. An older shell without `home_ap_view` reports
+  // an unknown command, which loadHomeAps treats as an empty list.
+  try {
+    await loadHomeAps();
+  } catch (error) {
+    state.bootError = String(error?.message || error || "桌面后端没有响应");
+    state.ready = true;
+    return;
+  }
+
+  state.ready = true;
   // Tell the shell the surface has painted so it can show the window. Older
   // hosts do not have this command: it must fail silently and never delay boot.
   void call("ui_ready").catch(() => {});
@@ -361,6 +418,15 @@ export async function boot() {
   if (state.previewMode) toast("预览数据：示例会话");
   await refresh();
   startLoop();
+}
+
+/// Boot failed once (backend missing or unresponsive); try the whole sequence
+/// again without reloading the WebView.
+export async function retryBoot() {
+  stopLoop();
+  state.bootError = "";
+  state.ready = false;
+  await boot();
 }
 
 /* ---- snapshot refresh ------------------------------------------------ */
@@ -422,13 +488,54 @@ async function readSnapshot() {
   applyLists({ contacts, rooms, outboxLen, outbox, recent });
 }
 
+const CONNECTION_FRESH_SECS = 15;
+const BOOT_GRACE_SECS = 10;
+
+let runtimeSupported = true;
+
+/// The shell's maintenance-loop status: did the last pass reach an access point?
+/// Never touches the client, so it cannot queue behind a pull.
+async function readRuntimeStatus() {
+  if (!runtimeSupported) return null;
+  try {
+    const status = await call("runtime_status");
+    return status && typeof status === "object" ? status : null;
+  } catch (error) {
+    // A shell older than this surface has no such command; a timeout only means
+    // the answer has not arrived yet.
+    if (!error?.timeout && isUnknownCommand(error)) runtimeSupported = false;
+    return null;
+  }
+}
+
+/// Online needs evidence from the wire: a maintenance pass that reached at
+/// least one access point within the last 15 seconds. A successful snapshot
+/// read is served from local memory and proves nothing about reachability.
+function applyConnection(status) {
+  const now = Math.floor(Date.now() / 1000);
+  if (status) {
+    const lastOk = Number(status.last_ok_at) || 0;
+    state.lastOkAt = lastOk;
+    state.lastError = status.last_error ? String(status.last_error) : "";
+    if (lastOk && now - lastOk <= CONNECTION_FRESH_SECS) state.connection = "online";
+    else if (!lastOk && now - bootAt <= BOOT_GRACE_SECS) state.connection = "connecting";
+    else state.connection = "offline";
+    return;
+  }
+  // No status at all: none produced yet (still starting) or the shell has no
+  // runtime channel. Both are "not proven online".
+  state.connection = now - bootAt <= BOOT_GRACE_SECS ? "connecting" : "offline";
+}
+
 export async function refresh() {
   if (refreshInFlight) return;
   refreshInFlight = true;
   state.refreshing = true;
+  // The status call is independent of the snapshot: a slow local read must not
+  // delay it, and a failed status read must not fail the refresh.
+  const status = await readRuntimeStatus();
   try {
     await readSnapshot();
-    state.connection = "online";
     state.failStreak = 0;
     if (!recentPrimed) void refreshRecent();
     if (state.outboxLen > 0 && state.outbox.length !== state.outboxLen) {
@@ -438,7 +545,6 @@ export async function refresh() {
     if (state.selection.kind) void loadMessages();
   } catch (error) {
     state.failStreak += 1;
-    state.connection = error.timeout ? "connecting" : "offline";
     if (state.failStreak === 1) {
       toast(error.timeout ? "连接中…稍后自动重试" : "暂时无法同步，稍后自动重试", "error");
     }
@@ -446,6 +552,7 @@ export async function refresh() {
     refreshInFlight = false;
     state.refreshing = false;
   }
+  applyConnection(status);
 }
 
 function nextDelay() {
@@ -659,8 +766,14 @@ export const activeSession = computed(() => {
   return null;
 });
 
+export const needsApBinding = computed(
+  () => Boolean(state.identity) && state.homeAps.length === 0,
+);
+
 export const needsOnboarding = computed(
-  () => Boolean(state.identity) && !String(state.identity.display_name || "").trim(),
+  () =>
+    Boolean(state.identity) &&
+    (needsApBinding.value || !String(state.identity.display_name || "").trim()),
 );
 
 /* ---- message helpers ------------------------------------------------- */
@@ -964,7 +1077,10 @@ export async function sendCard(to) {
 }
 
 export async function addContact(cardHex) {
-  const address = await call("add_contact", { cardHex: String(cardHex).trim() });
+  // Copied card text often carries line wraps; hex is whitespace-insensitive.
+  // The shell strips it again on its side, so either path survives a paste.
+  const cleaned = String(cardHex || "").replace(/\s+/g, "");
+  const address = await call("add_contact", { cardHex: cleaned });
   void refresh();
   toast("联系人已添加");
   return address;
@@ -1052,18 +1168,39 @@ export function toggleArchiveRoom(roomId) {
 
 /* ---- settings data --------------------------------------------------- */
 
-export async function loadServiceNodes() {
-  const nodes = await call("home_ap_view");
-  state.serviceNodes = Array.isArray(nodes) ? nodes : [];
-  return state.serviceNodes;
+/// Access points this client is bound to. Shape: `{hint, ap_id, host, urls}`;
+/// only `host` (or the first URL) is ever rendered.
+export async function loadHomeAps() {
+  try {
+    const nodes = await call("home_ap_view");
+    state.homeAps = Array.isArray(nodes) ? nodes : [];
+  } catch (error) {
+    // An older shell without `home_ap_view` genuinely has no bindings to show.
+    // Anything else (timeout, backend error) must not be read as "no bindings":
+    // a bound user would land in first-run onboarding again. Rethrow and let
+    // boot route it to the boot error page.
+    if (!isUnknownCommand(error)) throw error;
+    state.homeAps = [];
+  }
+  return state.homeAps;
 }
 
-export async function attachServiceNode(hint) {
-  const value = String(hint || "").trim();
-  if (!value) throw new Error("请输入服务节点地址");
-  await call("attach_home_ap", { hint: value });
-  await loadServiceNodes();
-  toast("服务节点已登记");
+/// Bind a home access point by domain: the shell resolves
+/// /.well-known/aoao/ap-hint on that host, verifies the hint and stores it.
+export async function bindHomeAp(domain) {
+  const value = String(domain || "").trim();
+  if (!value) throw new Error(T.apAddressInvalid);
+  const out = await call("bind_home_ap", { domain: value });
+  await loadHomeAps();
+  void refresh();
+  return out;
+}
+
+/// Settings keeps the same action under its older name.
+export async function attachServiceNode(domain) {
+  const out = await bindHomeAp(domain);
+  toast("服务地址已添加");
+  return out;
 }
 
 export async function loadDevices() {

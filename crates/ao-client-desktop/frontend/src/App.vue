@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import AddContactDialog from "./components/AddContactDialog.vue";
 import ChatPane from "./components/ChatPane.vue";
 import ContextMenu from "./components/ContextMenu.vue";
@@ -30,6 +30,7 @@ import {
   closeSettings,
   needsOnboarding,
   openQuick,
+  retryBoot,
   state,
   stopCoreEvents,
   stopLoop,
@@ -37,6 +38,19 @@ import {
 } from "./store.js";
 
 const session = computed(() => activeSession.value);
+
+// Kept while a retry is in flight so the error page does not flash back to an
+// empty chat shell between the click and the new identity_status answer.
+const retrying = ref(false);
+
+async function retry() {
+  retrying.value = true;
+  try {
+    await retryBoot();
+  } finally {
+    retrying.value = false;
+  }
+}
 
 /*
  * The surface is an application, not a page: reload, print, save, caret
@@ -120,7 +134,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app">
+  <div v-if="(state.ready && state.bootError) || retrying" class="boot-error" role="alert">
+    <template v-if="state.bootError">
+      <h1>暂时无法启动</h1>
+      <p>桌面后端没有响应，请重试。</p>
+    </template>
+    <p v-else class="muted">正在重试…</p>
+    <button class="primary" :disabled="retrying" @click="retry">重试</button>
+  </div>
+
+  <div v-else class="app">
     <SessionList />
 
     <main class="main">

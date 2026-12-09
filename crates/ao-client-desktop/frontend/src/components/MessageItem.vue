@@ -43,7 +43,7 @@ function menuEntries() {
     if (status.value === "failed") {
       rows.push({ label: T.retryFailed, run: () => retryMessage(props.message) });
     }
-    rows.push({ label: T.delete, danger: true, run: () => dismissMessage(props.message) });
+    rows.push({ label: T.hideLocal, danger: true, run: () => dismissMessage(props.message) });
   }
   return rows;
 }

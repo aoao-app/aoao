@@ -22,11 +22,16 @@ const menuEl = ref(null);
 const searchEl = ref(null);
 
 const meName = computed(() => state.identity?.display_name || "我");
-const visible = computed(() =>
-  state.folder === "unread" ? sessions.value.filter((row) => row.unread > 0) : sessions.value,
-);
+// 「全部」 means the conversations actually in use: archived ones live only in
+// their own segment. 「未读」 keeps the old rule (unread count, archived or not).
+const visible = computed(() => {
+  if (state.folder === "unread") return sessions.value.filter((row) => row.unread > 0);
+  if (state.folder === "archived") return sessions.value.filter((row) => row.archived);
+  return sessions.value.filter((row) => !row.archived);
+});
 const searching = computed(() => Boolean(state.search.trim()));
 const hasAny = computed(() => state.rooms.length > 0 || state.contacts.length > 0);
+const hasArchived = computed(() => sessions.value.some((row) => row.archived));
 
 const connectionText = computed(() => {
   if (state.connection === "connecting") return T.connectionConnecting;
@@ -152,6 +157,15 @@ onBeforeUnmount(() => {
           {{ T.folderUnread }}
           <span v-if="unreadTotal > 0" class="folder-count">{{ unreadTotal > 99 ? "99+" : unreadTotal }}</span>
         </button>
+        <button
+          class="folder"
+          :class="{ active: state.folder === 'archived' }"
+          role="tab"
+          :aria-selected="state.folder === 'archived'"
+          @click="state.folder = 'archived'"
+        >
+          {{ T.folderArchived }}
+        </button>
       </div>
     </div>
 
@@ -163,6 +177,12 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="state.folder === 'unread'">
           <p>没有未读消息。</p>
+        </template>
+        <template v-else-if="state.folder === 'archived'">
+          <p>没有已归档的会话。</p>
+        </template>
+        <template v-else-if="hasArchived">
+          <p>没有进行中的会话，已归档的会话在「归档」里。</p>
         </template>
         <template v-else>
           <p>{{ hasAny ? "还没有会话。" : "还没有会话，先添加联系人或创建房间。" }}</p>
