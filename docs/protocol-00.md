@@ -1509,8 +1509,10 @@
   G6  邀请入口的可达性
       链接里的 ap_endpoint 是 32 字节 id，不是地址；纯 UDP 部署的 AP 只能靠
       http_hint 被引导。带 http_hint 的链接超过 280 字符目标。方向：明确「至少一个
-      入口地址」约束与长度预算（§10.1 已写）。状态：规范已澄清，Invite 注释已
-      对齐「32 字节 endpoint id」；入口可达性实测仍待做。
+      入口地址」约束与长度预算（§10.1 已写）。状态：规范已澄清，invite_link 只写
+      32 字节 id + http_hint（实测 211 字符）；入口可达性已实测：经
+      https://home-lab.aoao.app 出示 JOIN 得 pending、owner 查询并 approve 后再
+      出示得 approved + policy_chain 验签，CREDENTIAL 提交亦成功。
 
   G7  joint 生效点与回滚
       换届的 joint→switch 由本地 72 小时计时回滚，不是日志事件推进；不同节点的

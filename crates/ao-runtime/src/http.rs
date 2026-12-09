@@ -39,8 +39,9 @@ use crate::wire::{
 
 /// One POST is bounded by this many seconds (§2.4). The HTTP client has no
 /// per-request deadline of its own, and a black-holed connection otherwise
-/// holds the caller indefinitely.
-pub const HTTP_TIMEOUT_SECS: u64 = 2;
+/// holds the caller indefinitely. 5s covers the two round trips (challenge,
+/// proof) behind an edge proxy; a dead path still gives up quickly.
+pub const HTTP_TIMEOUT_SECS: u64 = 5;
 /// DNS/TCP/TLS establishment bound; separate from the per-request deadline.
 pub const CONNECT_TIMEOUT_SECS: u64 = 3;
 
@@ -155,6 +156,11 @@ impl HttpWire {
         Ok(Self {
             rt: tokio::runtime::Runtime::new()?,
             client: hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+                // No idle pooling: behind an edge proxy (Cloudflare, nginx) the
+                // pooled connection is often closed between our challenge POST
+                // and the proof POST, and a stale write hangs until the request
+                // timeout. A fresh connection per POST is cheap at this rate.
+                .pool_max_idle_per_host(0)
                 .build(connector),
             device: device.clone(),
             ticket: Mutex::new(None),

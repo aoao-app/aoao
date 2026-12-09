@@ -189,6 +189,8 @@ pub struct RoomCreated {
     pub delivered: bool,
     pub accepted: usize,
     pub attempted: usize,
+    /// Per-access-point carrier errors, so a room that reached nobody says why.
+    pub errors: Vec<String>,
 }
 
 /// One room message as a UI should render it: sealed payloads opened, with the
@@ -338,6 +340,8 @@ pub struct GrantSent {
     pub attempted: usize,
     /// Per-event reject codes from the access points.
     pub rejected: Vec<u64>,
+    /// Carrier failures, so a grant that reached nobody says why.
+    pub errors: Vec<String>,
 }
 
 /// Result of presenting one invite token (§10.4). Approving still happens in
@@ -1102,6 +1106,7 @@ impl Client {
             delivered: false,
             accepted: 0,
             attempted: ap_endpoints.len(),
+            errors: Vec::new(),
         };
         for target in ap_endpoints {
             let ep = Endpoint::from_hint(target);
@@ -1110,11 +1115,18 @@ impl Client {
                 treaty: Some(raw.clone()),
                 events: Vec::new(),
             };
-            if let Ok(ack) = self.transport.room_push(&ep, &cert, &push) {
-                if ack.rejected.is_empty() {
-                    created.accepted += 1;
-                    created.delivered = true;
+            match self.transport.room_push(&ep, &cert, &push) {
+                Ok(ack) => {
+                    if ack.rejected.is_empty() {
+                        created.accepted += 1;
+                        created.delivered = true;
+                    } else {
+                        created
+                            .errors
+                            .push(format!("{} rejected {:?}", ep.label(), ack.rejected));
+                    }
                 }
+                Err(e) => created.errors.push(format!("{}: {e}", ep.label())),
             }
         }
         // Hand each new member its welcome over the direct channel; it carries
@@ -1159,6 +1171,7 @@ impl Client {
             delivered: false,
             accepted: 0,
             attempted: ap_endpoints.len(),
+            errors: Vec::new(),
         };
         for target in ap_endpoints {
             let ep = Endpoint::from_hint(target);
@@ -1238,6 +1251,7 @@ impl Client {
         let mut accepted = 0usize;
         let mut attempted = 0usize;
         let mut rejected = Vec::new();
+        let mut errors = Vec::new();
         for target in &targets {
             let ep = Endpoint::from_hint(target);
             attempted += 1;
@@ -1246,12 +1260,15 @@ impl Client {
                 treaty: None,
                 events: vec![raw.clone()],
             };
-            if let Ok(ack) = self.transport.room_push(&ep, &cert, &push) {
-                if ack.rejected.is_empty() {
-                    accepted += 1;
-                } else {
-                    rejected.extend(ack.rejected);
+            match self.transport.room_push(&ep, &cert, &push) {
+                Ok(ack) => {
+                    if ack.rejected.is_empty() {
+                        accepted += 1;
+                    } else {
+                        rejected.extend(ack.rejected);
+                    }
                 }
+                Err(e) => errors.push(format!("{}: {e}", ep.label())),
             }
         }
         if accepted > 0 {
@@ -1508,6 +1525,7 @@ impl Client {
         let mut accepted = 0usize;
         let mut attempted = 0usize;
         let mut rejected = Vec::new();
+        let mut errors = Vec::new();
         for target in &targets {
             let ep = Endpoint::from_hint(target);
             attempted += 1;
@@ -1516,12 +1534,15 @@ impl Client {
                 treaty: None,
                 events: vec![raw.clone()],
             };
-            if let Ok(ack) = self.transport.room_push(&ep, &cert, &push) {
-                if ack.rejected.is_empty() {
-                    accepted += 1;
-                } else {
-                    rejected.extend(ack.rejected);
+            match self.transport.room_push(&ep, &cert, &push) {
+                Ok(ack) => {
+                    if ack.rejected.is_empty() {
+                        accepted += 1;
+                    } else {
+                        rejected.extend(ack.rejected);
+                    }
                 }
+                Err(e) => errors.push(format!("{}: {e}", ep.label())),
             }
         }
         if accepted == 0 {
@@ -2521,6 +2542,7 @@ impl Client {
         let mut accepted = 0usize;
         let mut attempted = 0usize;
         let mut rejected = Vec::new();
+        let mut errors = Vec::new();
         for target in &targets {
             let ep = Endpoint::from_hint(target);
             attempted += 1;
@@ -2529,12 +2551,15 @@ impl Client {
                 treaty: None,
                 events: vec![raw.clone()],
             };
-            if let Ok(ack) = self.transport.room_push(&ep, &cert, &push) {
-                if ack.rejected.is_empty() {
-                    accepted += 1;
-                } else {
-                    rejected.extend(ack.rejected);
+            match self.transport.room_push(&ep, &cert, &push) {
+                Ok(ack) => {
+                    if ack.rejected.is_empty() {
+                        accepted += 1;
+                    } else {
+                        rejected.extend(ack.rejected);
+                    }
                 }
+                Err(e) => errors.push(format!("{}: {e}", ep.label())),
             }
         }
         if accepted == 0 {
@@ -2547,6 +2572,7 @@ impl Client {
             accepted,
             attempted,
             rejected,
+            errors,
         })
     }
 

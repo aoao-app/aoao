@@ -65,6 +65,7 @@ impl NativeTransport {
             return Err(TransportError::Unreachable);
         }
         let mut errors: Vec<String> = Vec::new();
+        let mut fatal: Option<TransportError> = None;
         for carrier in carriers {
             // Pin the expected AP identity for HTTP carriers before the first
             // request, so CHALLENGE is verified instead of trusted (§16 G12).
@@ -74,14 +75,21 @@ impl NativeTransport {
             match f(&carrier) {
                 Ok(value) => return Ok(value),
                 Err(e) => {
-                    // A malformed reply will not be fixed by the other carrier.
+                    // A failed carrier does not condemn the others: a hint with
+                    // only an id often cannot dial QUIC (no direct addresses),
+                    // while its HTTP entry works. Record the error and keep
+                    // trying; a malformed reply from one carrier is still worth
+                    // reporting if every carrier fails.
                     errors.push(format!("{}: {e}", String::from_utf8_lossy(&carrier)));
                     let classified = classify(e);
-                    if matches!(&classified, TransportError::Fatal(_)) {
-                        return Err(classified);
+                    if matches!(classified, TransportError::Fatal(_)) && fatal.is_none() {
+                        fatal = Some(classified);
                     }
                 }
             }
+        }
+        if let Some(fatal) = fatal {
+            return Err(fatal);
         }
         // Name every carrier that failed: "unreachable" alone cannot tell a
         // dead QUIC path from a TLS or proxy problem on the HTTP one.

@@ -33,6 +33,7 @@ fn run() -> Result<(), String> {
     let cmd = ctx.rest.first().cloned().unwrap_or_default();
     match cmd.as_str() {
         "address" => cmd_address(&client),
+        "profile" => cmd_profile(&mut client, &ctx.rest[1..]),
         "card" => cmd_card(&mut client),
         "card-send" => cmd_card_send(&mut client, &ctx.rest[1..]),
         "ap" => cmd_ap(&mut client, &ctx.rest[1..]),
@@ -78,16 +79,51 @@ fn usage(cmd: &str) -> String {
     format!(
         "unknown command '{cmd}'\n\
          usage: ao-client [--db PATH] [--keys DIR] COMMAND\n\
-         commands: address | card | ap add|list [HEX..] | contact add HEX|list |
+         commands: address | profile set NAME|show | card | ap add|list [HEX..] | contact add HEX|list |
                    attachment-file PATH AP_HEX |\n\
                    send ADDRESS TEXT [--ap HEX] | pull | tick | outbox |\n\
                    room create NAME ADDRESS.. [--ap HEX] | room ls |
                    room show ROOM | room import TREATY --ap HEX.. |\n\
-                   room send ROOM TID | room pull ROOM |\n\
+                   room send ROOM TID | room pull ROOM | room pending [ROOM] |\n\
+                   room approve|reject ROOM REQUEST |\n\
          invite contact|room|one-time [ROOM] [--ap HEX..] | invite accept LINK |\n\
          home ls | home attach HINT | home rotate HINT | home finish HINT |\n\
          session propose ADDRESS [--neutral HINT] | session show ADDRESS"
     )
+}
+
+/// Set the display name this client presents in profiles and join requests
+/// (§3.5). Joining a room needs a self-signed profile; without one the access
+/// point would refuse the presentation.
+fn cmd_profile(client: &mut Client, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("set") => {
+            let name = args.get(1).ok_or("profile set needs NAME")?;
+            client.set_profile(name, None).map_err(err)?;
+            let card = client.my_contact_card(client.now()).map_err(err)?;
+            println!(
+                "profile set: {} card {} bytes",
+                name,
+                card.to_bytes().map_err(err)?.len()
+            );
+            Ok(())
+        }
+        Some("show") | None => match client.profile().map_err(err)? {
+            Some(p) => {
+                println!(
+                    "name {} member {}",
+                    p.display_name,
+                    ao_core::identity::address(&p.member)
+                );
+                Ok(())
+            }
+            None => {
+                println!("no profile");
+                Ok(())
+            }
+        },
+        Some(other) => Err(format!("profile {other}: expected set|show")),
+    }
 }
 
 fn cmd_address(client: &Client) -> Result<(), String> {
@@ -323,6 +359,9 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
                 created.accepted,
                 created.attempted
             );
+            for e in &created.errors {
+                println!("error {e}");
+            }
             Ok(())
         }
         Some("show") => {
@@ -413,6 +452,46 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
                 .remove_member(room, member, client.now())
                 .map_err(err)?;
             report_send(&out);
+            Ok(())
+        }
+        Some("pending") => {
+            // Owner view of the access points' pending join presentations
+            // (§10.4); one room when given, every room otherwise.
+            match args.get(1) {
+                Some(raw) => {
+                    let room: [u8; 32] = unhex(raw)?
+                        .try_into()
+                        .map_err(|_| "room id must be 32 bytes")?;
+                    for row in client.pending_joins(room, client.now()).map_err(err)? {
+                        print_pending(&row);
+                    }
+                }
+                None => {
+                    for row in client.pending_joins_all(client.now()).map_err(err)? {
+                        print_pending(&row);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some("approve") | Some("reject") => {
+            let approve = args.first().map(String::as_str) == Some("approve");
+            let room: [u8; 32] = unhex(args.get(1).ok_or("room approve|reject needs ROOM")?)?
+                .try_into()
+                .map_err(|_| "room id must be 32 bytes")?;
+            let request: [u8; 32] = unhex(args.get(2).ok_or("room approve|reject needs REQUEST")?)?
+                .try_into()
+                .map_err(|_| "request id must be 32 bytes")?;
+            let out = if approve {
+                client.approve_join(room, request, client.now())
+            } else {
+                client.reject_join(room, request, client.now())
+            }
+            .map_err(err)?;
+            println!(
+                "state {} accepted={}/{} rejected={:?}",
+                out.state, out.accepted, out.attempted, out.rejected
+            );
             Ok(())
         }
         Some("pull") => {
@@ -533,6 +612,9 @@ fn cmd_invite(client: &mut Client, args: &[String]) -> Result<(), String> {
             out.attempted,
             out.rejected
         );
+        for e in &out.errors {
+            println!("error {e}");
+        }
         return Ok(());
     }
     let kind = match args.first().map(String::as_str) {
@@ -599,6 +681,17 @@ fn cmd_home(client: &mut Client, args: &[String]) -> Result<(), String> {
         }
         _ => Err("home needs ls|attach|rotate|finish".into()),
     }
+}
+
+fn print_pending(row: &ao_client_core::client::PendingJoin) {
+    println!(
+        "request {} state {} requester {} name {:?} seen {}",
+        hex(&row.request_id),
+        row.state,
+        ao_core::identity::address(&row.requester),
+        row.display_name,
+        row.created_at
+    );
 }
 
 fn print_rotation(r: &ao_client_core::Rotation) {
