@@ -1,0 +1,124 @@
+name: 构建 Windows 客户端
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: windows-client-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建客户端
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/ao-client-desktop/frontend/package-lock.json
+
+      # tauri 的 beforeBuildCommand 也会构建一次，这里先跑是为了让后面的产物
+      # 校验能对比「本次前端产物」而不是上一次留下的 dist。
+      - name: 前端依赖
+        working-directory: crates/ao-client-desktop/frontend
+        run: npm ci
+
+      - name: 前端构建
+        working-directory: crates/ao-client-desktop/frontend
+        run: npm run build
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          # 桌面壳被 workspace exclude，缓存要指向 crate 自己的 target 目录。
+          workspaces: crates/ao-client-desktop -> target
+
+      # tauri/tao/webview2 用动态 UCRT；根 .cargo/config.toml 给 CLI/AP 设了
+      # +crt-static，这里必须覆盖，否则链接期缺 libcmt 的 round/floor/strlen。
+      - name: 构建
+        working-directory: crates/ao-client-desktop
+        env:
+          RUSTFLAGS: -C target-feature=-crt-static
+        run: cargo build --release --locked --features tauri/custom-protocol
+
+      - name: 校验产物
+        working-directory: crates/ao-client-desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/release/ao-client-desktop.exe'
+          if (-not (Test-Path $exe)) { throw "缺少产物 $exe" }
+          $item = Get-Item $exe
+          if ($item.Length -lt 20MB) { throw "产物过小：$($item.Length) 字节" }
+
+          # 生产构建必须内嵌前端资源（cargo:dev=false）；dev 模式会在运行时去找
+          # localhost:5173，exe 看起来正常但打开是空白。
+          $run = Get-ChildItem 'target/release/build/tauri/*/run/stdout'
+          if (-not (Select-String -Path $run -Pattern 'cargo:dev=false' -Quiet)) {
+            throw 'tauri 构建处于 dev 模式（缺 cargo:dev=false）'
+          }
+
+          # 前端产物必须是本次 npm build 生成的那一份，而不是仓库里遗留的 dist。
+          $asset = (Get-ChildItem 'frontend/dist/assets/index-*.js' | Select-Object -First 1).Name
+          if (-not $asset) { throw '前端 dist 里没有 index-*.js' }
+          if (-not (Select-String -Path 'target/release/ao-client-desktop.d' -Pattern $asset -Quiet)) {
+            throw "exe 未内嵌本次前端产物 $asset"
+          }
+
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $lines = @(
+            "commit=${{ github.sha }}"
+            "ref=${{ github.ref_name }}"
+            "built_at=$($item.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+            "exe=$($item.Name)"
+            "size=$($item.Length)"
+            "sha256=$hash"
+            "frontend_asset=$asset"
+          )
+          Set-Content -Path 'build-info.txt' -Value $lines -Encoding utf8
+          Get-Content 'build-info.txt'
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: aoao-client-desktop-${{ github.sha }}
+          path: |
+            crates/ao-client-desktop/target/release/ao-client-desktop.exe
+            crates/ao-client-desktop/build-info.txt
+          retention-days: 14
+
+  release:
+    name: 发布到 Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 取产物
+        uses: actions/download-artifact@v4
+        with:
+          name: aoao-client-desktop-${{ github.sha }}
+          path: dist
+
+      - name: 命名
+        run: mv dist/ao-client-desktop.exe "dist/aoao-client-${GITHUB_REF_NAME}.exe"
+
+      - name: 上传到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/aoao-client-*.exe
