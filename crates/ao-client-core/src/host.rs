@@ -78,6 +78,23 @@ pub struct RoomRow {
     pub archived: Option<u64>,
 }
 
+/// One row of a room's member→devices table (§5.2 kind 24, §16 G3), written
+/// when a verified announcement enters the room log and read when a UI asks
+/// for the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomDeviceRow {
+    pub room: Key32,
+    /// Identity the device belongs to.
+    pub member: Key32,
+    pub device: Key32,
+    pub hint: Option<Vec<u8>>,
+    /// MLS KeyPackage carried by the announcement.
+    pub key_package: Option<Vec<u8>>,
+    /// Seq of the announcing event: a later announcement of the same device
+    /// replaces the row, an older one never rolls it back.
+    pub seq: u64,
+}
+
 /// One queued outbound event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxRow {
@@ -140,13 +157,25 @@ pub trait Storage: Send + Sync {
 
     /// Every event of one room log in (writer, seq) order, uncapped.
     ///
-    /// Display ordering (§16 G10) and the device table (§16 G3) need the whole
-    /// causal set: a `limit` that cuts parents out changes the order a viewer
-    /// sees, so these paths ask for the log instead of a page of it.
+    /// Display ordering (§16 G10) needs the whole causal set: a `limit` that
+    /// cuts parents out changes the order a viewer sees, so this path asks for
+    /// the log instead of a page of it. The device table (§16 G3) reads its own
+    /// rows and only replays the log once, to backfill a store written before
+    /// that table existed.
     fn room_log(&self, room_id: &Key32) -> Result<Vec<EventRow>>;
 
     /// Per-writer next seq within one room log.
     fn room_writers(&self, room_id: &Key32) -> Result<Vec<(Key32, u64)>>;
+
+    // ---- room device table (§16 G3) -------------------------------------
+
+    /// Store one verified announcement. A row for the same (room, device) with
+    /// a higher seq replaces it; an older announcement is ignored, so a
+    /// re-delivered log cannot roll a device's KeyPackage back.
+    fn put_room_device(&self, row: &RoomDeviceRow) -> Result<()>;
+
+    /// Every device row of one room, ordered by (member, device).
+    fn room_device_rows(&self, room_id: &Key32) -> Result<Vec<RoomDeviceRow>>;
 
     // ---- outbox --------------------------------------------------------
 

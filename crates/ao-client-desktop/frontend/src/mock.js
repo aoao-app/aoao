@@ -297,6 +297,8 @@ function sendView(ok = true, event = hex(160 + sentEvents.size)) {
 }
 
 function roomDevices(roomId) {
+  // The settings page keeps only the `is_current` row: this machine names
+  // itself, not an identity-wide device list.
   const members = new Set(roomMembers[roomId] || []);
   return devices
     .filter((d) => members.has(d.member))
@@ -343,6 +345,24 @@ export function installMock() {
         switch (cmd) {
           case "identity_status":
             return { ...identity };
+          case "import_identity": {
+            // Same normalisation and refusal as the shell: whitespace, case and
+            // an optional `aoao:` prefix, then a strict 64-hex check; only a
+            // store with no data may import. `?empty` is that store.
+            const code = String(args.recovery || "")
+              .split(/\s+/)
+              .join("")
+              .replace(/^aoao:/i, "")
+              .toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(code)) {
+              throw new Error("恢复码应为 64 位十六进制");
+            }
+            if (!empty) throw new Error("这台设备已有身份数据，不能导入恢复码");
+            identity.member = code;
+            identity.display_name = "";
+            identity.avatar = null;
+            return { ...identity };
+          }
           case "runtime_status":
             // Preview data has no maintenance loop: report a fresh successful
             // pass so the connection dot shows the same state as a live shell.

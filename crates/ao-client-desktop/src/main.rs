@@ -363,6 +363,7 @@ fn send_view(out: &ao_client_core::SendOutcome) -> SendView {
         state: match out.state {
             ao_client_core::SendState::Delivered => "delivered",
             ao_client_core::SendState::Queued => "queued",
+            ao_client_core::SendState::Failed => "failed",
         },
         accepted: out.accepted,
         attempted: out.attempted,
@@ -399,6 +400,25 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
 }
 
 const BIND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A recovery code carries the identity seed as hex. Copying produces spaces,
+/// line wraps and capitals, and the UI writes an `aoao:` prefix, so normalise
+/// all three before the strict length check.
+const RECOVERY_INVALID: &str = "恢复码应为 64 位十六进制";
+
+fn recovery_seed(code: &str) -> Result<[u8; 32], String> {
+    let cleaned: String = code
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("")
+        .to_ascii_lowercase();
+    let body = cleaned.strip_prefix("aoao:").unwrap_or(cleaned.as_str());
+    if body.len() != 64 {
+        return Err(RECOVERY_INVALID.into());
+    }
+    let raw = unhex(body).map_err(|_| RECOVERY_INVALID.to_string())?;
+    raw.try_into().map_err(|_| RECOVERY_INVALID.to_string())
+}
 
 /// Fetch the discovery document and turn it into a hint worth binding.
 ///
@@ -780,6 +800,31 @@ async fn bind_home_ap(state: State<'_, AppState>, domain: String) -> Result<Bind
 }
 
 #[tauri::command]
+async fn import_identity(state: State<'_, AppState>, recovery: String) -> Result<Identity, String> {
+    let seed = recovery_seed(&recovery)?;
+    submit(state.worker.clone(), move |c| {
+        c.import_identity_seed(seed).map_err(|e| e.to_string())?;
+        // Declare this device in whatever rooms this store already knows. Only
+        // an empty store may import, so today this is a no-op; it is called
+        // here so the "rooms first" case cannot forget it.
+        let now = c.now();
+        c.announce_all_rooms(now).map_err(|e| e.to_string())?;
+        let profile = c.profile().map_err(|e| e.to_string())?;
+        Ok(Identity {
+            address: c.address(),
+            member: hex(&c.member()),
+            device: hex(&c.device_id()),
+            display_name: profile
+                .as_ref()
+                .map(|p| p.display_name.clone())
+                .unwrap_or_else(|| c.display_name().to_owned()),
+            avatar: avatar_view(profile.as_ref().and_then(|p| p.avatar.as_ref())),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 async fn rotate_home_ap(state: State<'_, AppState>, hint: String) -> Result<RotationView, String> {
     let raw = unhex(&hint)?;
     submit(state.worker.clone(), move |c| {
@@ -1066,6 +1111,7 @@ async fn room_send(
             state: match out.state {
                 ao_client_core::SendState::Delivered => "delivered",
                 ao_client_core::SendState::Queued => "queued",
+                ao_client_core::SendState::Failed => "failed",
             },
             accepted: out.accepted,
             attempted: out.attempted,
@@ -2025,6 +2071,7 @@ fn main() {
             grant_invite,
             attach_home_ap,
             bind_home_ap,
+            import_identity,
             rotate_home_ap,
             finish_rotation,
             propose_session,

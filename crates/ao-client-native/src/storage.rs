@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ao_client_core::host::{
-    Append, ContactRow, Error, EventRow, OutboxRow, Result, RoomRow, Storage,
+    Append, ContactRow, Error, EventRow, OutboxRow, Result, RoomDeviceRow, RoomRow, Storage,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -69,6 +69,18 @@ const MIGRATIONS: &[&str] = &[
         raw        BLOB NOT NULL,
         expires_at INTEGER NOT NULL,
         PRIMARY KEY(kind, member)
+    );
+    "#,
+    // v2
+    r#"
+    CREATE TABLE room_devices(
+        room        BLOB    NOT NULL,
+        member      BLOB    NOT NULL,
+        device      BLOB    NOT NULL,
+        hint        BLOB,
+        key_package BLOB,
+        seq         INTEGER NOT NULL,
+        PRIMARY KEY(room, device)
     );
     "#,
 ];
@@ -419,6 +431,55 @@ impl Storage for SqliteClientStorage {
                 let w: Vec<u8> = r.get(0)?;
                 let max: i64 = r.get(1)?;
                 Ok((fixed32(&w)?, max as u64 + 1))
+            })
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn put_room_device(&self, row: &RoomDeviceRow) -> Result<()> {
+        // A re-delivered or older announcement must not roll the row back: the
+        // KeyPackage a device published last is the one an owner can add.
+        self.lock()
+            .execute(
+                "INSERT INTO room_devices(room, member, device, hint, key_package, seq)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(room, device) DO UPDATE SET
+                   member = excluded.member,
+                   hint = excluded.hint,
+                   key_package = excluded.key_package,
+                   seq = excluded.seq
+                 WHERE excluded.seq >= room_devices.seq",
+                params![
+                    row.room.as_slice(),
+                    row.member.as_slice(),
+                    row.device.as_slice(),
+                    row.hint,
+                    row.key_package,
+                    row.seq as i64
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn room_device_rows(&self, room_id: &Key32) -> Result<Vec<RoomDeviceRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT room, member, device, hint, key_package, seq
+                 FROM room_devices WHERE room = ?1 ORDER BY member, device",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![room_id.as_slice()], |r| {
+                Ok(RoomDeviceRow {
+                    room: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+                    member: fixed32(&r.get::<_, Vec<u8>>(1)?)?,
+                    device: fixed32(&r.get::<_, Vec<u8>>(2)?)?,
+                    hint: r.get(3)?,
+                    key_package: r.get(4)?,
+                    seq: r.get::<_, i64>(5)? as u64,
+                })
             })
             .map_err(db)?;
         collect(rows)

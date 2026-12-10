@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use ao_client_core::host::{
     Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, OutboxRow, PushReply, Random,
-    RoomAck, RoomRow, Storage, Transport, TransportError, TransportResult,
+    RoomAck, RoomDeviceRow, RoomRow, Storage, Transport, TransportError, TransportResult,
 };
 use ao_core::event;
 use ao_core::identity::DeviceCert;
@@ -31,6 +31,9 @@ struct State {
     contacts: HashMap<Key32, ContactRow>,
     sessions: HashMap<Key32, (Vec<Vec<u8>>, u64)>,
     rooms: HashMap<Key32, RoomRow>,
+    /// (room, device) → row, so a re-announcement replaces and an older one
+    /// cannot roll the KeyPackage back.
+    room_devices: HashMap<(Key32, Key32), RoomDeviceRow>,
     outbox: HashMap<u64, OutboxRow>,
     next_outbox: u64,
     credentials: HashMap<(String, Key32), (Vec<u8>, u64)>,
@@ -197,6 +200,30 @@ impl Storage for MemStorage {
         }
         let mut out: Vec<(Key32, u64)> = map.into_iter().collect();
         out.sort_by_key(|a| a.0);
+        Ok(out)
+    }
+
+    fn put_room_device(&self, row: &RoomDeviceRow) -> Result<(), Error> {
+        let mut s = self.lock();
+        let slot = s
+            .room_devices
+            .entry((row.room, row.device))
+            .or_insert_with(|| row.clone());
+        if row.seq > slot.seq {
+            *slot = row.clone();
+        }
+        Ok(())
+    }
+
+    fn room_device_rows(&self, room_id: &Key32) -> Result<Vec<RoomDeviceRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<RoomDeviceRow> = s
+            .room_devices
+            .values()
+            .filter(|r| &r.room == room_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.member.cmp(&b.member).then(a.device.cmp(&b.device)));
         Ok(out)
     }
 

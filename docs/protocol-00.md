@@ -183,6 +183,11 @@
   HTTP 承载没有 endpoint id：第 3 条由 §2.2.1 的 PROOF 替代，PROOF 的签名公钥必须等于
   device_pub。QUIC 承载不变。
 
+  证书只做「绑定 + 验签」，不是设备注册表：它证明的是「device_pub 由 identity_pub
+  签发」，除此之外不携带设备清单、设备状态或账号级索引。设备枚举的作用域是房间
+  ——某身份在某房间里有哪些设备，只由该房间日志的 kind=24 device_add 给出（§5.2），
+  跨房间合并成列表不属协议能力。
+
 ### 3.3 轮换
 
   rotation = {
@@ -357,12 +362,19 @@
                         ap_set, created_at}；reason 0=ok 1=无可达对 2=未含我方锚点 3=与既有会话冲突
   24  device_add        设备加入声明（identity 签名，进房间日志）：{device_pub,
                         device_cert, hint?, key_package?}；条约成员不变，用于枚举该身份的
-                        全部设备与覆盖式移除（§16 G3）
+                        设备（限本房间，见下方硬约束）与覆盖式移除（§16 G3）
   30  sealed            房间密文事件：payload 为 MLS PrivateMessage，明文是内层信封
                         {kind, body}，外层 kind 隐去真实类型（§8）
   31  commit            房间 MLS commit：现有成员拉取后合并，跟随 epoch 变更（§8.3）
 
   未知 kind MUST 被存储并转发（前向兼容），但 MUST NOT 被应用层解释。
+
+  kind 24 的硬约束：它只用于「该身份在本房间的 leaf 公告与移除枚举」，不是设备目录。
+  实现 MUST NOT 据此提供跨房间设备枚举接口或账号级设备列表——设备行的作用域永远等于
+  单个 room_id，没有「把各房间 device_add 合并成账号设备表」这种协议能力（客户端把多个
+  房间的结果并列展示是允许的，但每行的权威来源仍是某一 room_id 的 kind 24 行）。设备行
+  由日志重建或落库缓存都可以，语义以日志为准：kind 24 事件是唯一权威，缓存行在日志缺失
+  或验签失败时必须作废或重建。
 
 ### 5.3 日志
 
@@ -1498,8 +1510,24 @@
       现有实现每台设备各自生成独立 identity，装第二台等于新增成员；remove_member
       需要移除该身份下所有 leaf，但 owner 无从枚举。影响：多设备不可用，成员移除
       不彻底。方向：对标 Matrix /devices + /keys/query 或 Signal Sesame 的每设备
-      子流。状态：kind=24 device_add、客户端设备表与全 leaf 移除已落地；第二设备
-      bootstrap（identity seed 导入）仍待做。
+      子流。
+      状态（2026-12-10）：已落地 —— kind=24 device_add（identity 签名、进房间日志，
+      可携带 hint 与 KeyPackage）；客户端按房间维护 member→devices 设备表，落
+      ao-client-native storage（kind=24 验签通过后写入，seq 不回退；老库首次读时
+      从日志回填一次，回填不完整——sealed 打不开——时不落标记，下次读重试；语义仍
+      以日志为准）；remove_identity 从该表枚举该身份的全部 leaf，一次 commit 覆盖；
+      add_device 自助——已公告设备由其身份本人加进 MLS 组即可，无需房主，加他人
+      设备仍限群主，条约成员不变。
+      第二设备 bootstrap 已落地 —— 恢复码（identity seed 的 64 位 hex）导入空库设备：
+      device seed 留本机，因此第二台是同一身份的不同设备；导入后按房间发出 kind=24
+      公告，由该身份已有设备加进各房间 MLS 组，历史按 join_cursors 拉差集。
+      未做 —— 设备移除 UI（设备列表只读）；二维码 / pairing；cross-signing。
+      明确不做 —— 账号级 /devices 目录：设备枚举的作用域是房间，见 §3.2 与 §5.2
+      的硬约束。
+      定向代价 —— 设备行按房间重复（同一身份在 N 个房间就有 N 份设备表）；撤销按
+      房间逐个 commit，每个房间一次 MLS 变更；恢复码把主身份种子复制到第二台设备，
+      「主密钥离线保管」只对未导入的设备成立，配对方案（旧设备签新证书、只搬差集）
+      仍未做。
 
   G4  同步域与 checkpoint 作用域
       设备级 seq 跨房间与单聊共享，但房间日志按 (room_id, writer, seq) 存储；

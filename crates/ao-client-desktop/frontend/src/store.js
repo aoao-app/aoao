@@ -1204,34 +1204,46 @@ export async function attachServiceNode(domain) {
 }
 
 export async function loadDevices() {
+  // The settings page names this machine and nothing else: an identity's other
+  // devices are announced per room, so an identity-wide list would claim more
+  // than this client knows. Rows from the rooms are filtered to `is_current`.
   const rooms = state.rooms.map((room) => room.room_id);
   const results = await Promise.all(
     rooms.map((roomId) => call("room_devices", { roomId }).catch(() => [])),
   );
-  const map = new Map();
-  results.forEach((rows, index) => {
-    for (const row of rows || []) {
-      const key = row.device || `${row.member}-${index}`;
-      const entry = map.get(key) || {
-        device: key,
-        name: row.display_name || displayNameOf(row.member),
-        is_current: Boolean(row.is_current),
-        rooms: [],
-      };
-      if (row.is_current) entry.is_current = true;
-      if (!entry.rooms.includes(rooms[index])) entry.rooms.push(rooms[index]);
-      map.set(key, entry);
-    }
-  });
-  if (map.size === 0 && state.identity?.device) {
-    map.set(state.identity.device, {
+  const current = results
+    .flat()
+    .find((row) => row && row.is_current && row.device);
+  if (current) {
+    return [
+      {
+        device: current.device,
+        name: current.display_name || state.identity?.display_name || "我",
+        is_current: true,
+      },
+    ];
+  }
+  if (!state.identity?.device) return [];
+  return [
+    {
       device: state.identity.device,
       name: state.identity.display_name || "我",
       is_current: true,
-      rooms: [],
-    });
-  }
-  return Array.from(map.values());
+    },
+  ];
+}
+
+/// Sign in on a fresh device with a recovery code: the shell imports the
+/// identity seed and this machine keeps its own device seed. The returned
+/// identity replaces the local one before the wizard continues, so the surface
+/// moves straight to binding and naming the imported identity.
+export async function importIdentity(recovery) {
+  const code = String(recovery || "").trim();
+  if (!code) throw new Error(T.recoveryInvalid);
+  const identity = await call("import_identity", { recovery: code });
+  if (identity && typeof identity === "object") state.identity = identity;
+  await refresh();
+  return identity;
 }
 
 export async function exportHistory(roomId) {

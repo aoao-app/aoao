@@ -50,6 +50,21 @@ export const T = {
   apAdd: "添加",
   apEmpty: "还没有添加服务地址，添加后才能收发消息。",
   apAddressInvalid: "请填写英文域名，例如 home-lab.aoao.app",
+  // Onboarding: an identity that already exists elsewhere arrives as a code,
+  // so a second device never starts by inventing a new identity.
+  recoveryEntry: "已有身份？用恢复码登录",
+  recoveryLabel: "恢复码",
+  recoveryPlaceholder: "粘贴 64 位恢复码",
+  recoveryConnect: "登录",
+  recoveryConnecting: "正在登录…",
+  recoveryInvalid: "恢复码应为 64 位十六进制",
+  recoveryDone: "身份已导入，继续完成设置。",
+  // Settings → devices: this machine only. Other devices of the identity are
+  // added per room and are not managed here.
+  deviceIntro: "这里只显示这台设备。身份下的其他设备加入房间时会自动登记，不在本页管理。",
+  deviceThis: "这台设备",
+  deviceId: "设备标识",
+  deviceEmpty: "还没有可显示的设备。",
   retrying: (n) => `网络不稳定，正在重试 ${n} 条`,
   statusSending: "发送中",
   statusDelivered: "已送达",

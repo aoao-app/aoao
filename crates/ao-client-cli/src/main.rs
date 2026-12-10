@@ -33,6 +33,7 @@ fn run() -> Result<(), String> {
     let cmd = ctx.rest.first().cloned().unwrap_or_default();
     match cmd.as_str() {
         "address" => cmd_address(&client),
+        "identity" => cmd_identity(&mut client, &ctx.rest[1..]),
         "profile" => cmd_profile(&mut client, &ctx.rest[1..]),
         "card" => cmd_card(&mut client),
         "card-send" => cmd_card_send(&mut client, &ctx.rest[1..]),
@@ -79,7 +80,7 @@ fn usage(cmd: &str) -> String {
     format!(
         "unknown command '{cmd}'\n\
          usage: ao-client [--db PATH] [--keys DIR] COMMAND\n\
-         commands: address | profile set NAME|show | card | ap add|list [HEX..] | contact add HEX|list |
+         commands: address | identity import --recovery HEX | profile set NAME|show | card | ap add|list [HEX..] | contact add HEX|list |
                    attachment-file PATH AP_HEX |\n\
                    send ADDRESS TEXT [--ap HEX] | pull | tick | outbox |\n\
                    room create NAME ADDRESS.. [--ap HEX] | room ls |
@@ -131,6 +132,60 @@ fn cmd_address(client: &Client) -> Result<(), String> {
     println!("member   {}", hex(&client.member()));
     println!("device   {}", hex(&client.device_id()));
     Ok(())
+}
+
+/// `identity import --recovery HEX`: put an imported identity seed on this
+/// device. Only an empty store may import; the device seed stays local, so the
+/// identity ends up with a device of its own rather than a copy of another.
+fn cmd_identity(client: &mut Client, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("import") => {
+            let mut recovery = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--recovery" => {
+                        i += 1;
+                        recovery = Some(args.get(i).ok_or("--recovery needs a value")?.to_owned());
+                    }
+                    other => return Err(format!("identity import: unknown argument '{other}'")),
+                }
+                i += 1;
+            }
+            let code = recovery.ok_or("identity import needs --recovery HEX")?;
+            client
+                .import_identity_seed(recovery_seed(&code)?)
+                .map_err(err)?;
+            let now = client.now();
+            for (room, out) in client.announce_all_rooms(now).map_err(err)? {
+                println!("announced in room {}", hex(&room));
+                report_send(&out);
+            }
+            println!("identity imported");
+            cmd_address(client)
+        }
+        other => Err(format!(
+            "identity {}: expected import --recovery HEX",
+            other.unwrap_or("")
+        )),
+    }
+}
+
+/// A recovery code is the identity seed as hex. Whitespace (line wraps, spaces)
+/// and case are ignored, and the UI's `aoao:` prefix is optional on input.
+fn recovery_seed(code: &str) -> Result<[u8; 32], String> {
+    let cleaned: String = code
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("")
+        .to_ascii_lowercase();
+    let body = cleaned.strip_prefix("aoao:").unwrap_or(cleaned.as_str());
+    if body.len() != 64 {
+        return Err("恢复码应为 64 位十六进制".into());
+    }
+    let raw = unhex(body).map_err(|_| "恢复码应为 64 位十六进制".to_string())?;
+    raw.try_into()
+        .map_err(|_| "恢复码应为 64 位十六进制".to_string())
 }
 
 fn cmd_card(client: &mut Client) -> Result<(), String> {

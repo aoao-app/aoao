@@ -283,7 +283,7 @@ watch(
 
         <section v-else-if="state.settingsSection === 'devices'" class="settings-card">
           <h2>{{ T.sectionDevices }}</h2>
-          <p class="muted">已在这个身份下登记的设备。新设备加入房间后会自动出现在这里。</p>
+          <p class="muted">{{ T.deviceIntro }}</p>
           <p v-if="devicesLoading" class="muted small">正在加载…</p>
           <ul v-else-if="devices.length" class="device-list">
             <li v-for="device in devices" :key="device.device" class="device-row">
@@ -291,16 +291,19 @@ watch(
               <div class="device-meta">
                 <span class="device-name">
                   {{ device.name }}
-                  <span v-if="device.is_current" class="tag">本机</span>
+                  <span class="tag">{{ T.meTag }}</span>
                 </span>
-                <span class="muted small">
-                  {{ device.is_current ? "本机设备" : "已登记设备" }} ·
-                  {{ device.rooms.length ? `在 ${device.rooms.length} 个房间中` : "尚未加入房间" }}
-                </span>
+                <span class="muted small">{{ T.deviceThis }}</span>
+                <details class="fold device-id">
+                  <summary>{{ T.deviceId }}</summary>
+                  <code class="addr-text selectable" @contextmenu="onTextMenu($event, device.device)">
+                    {{ device.device }}
+                  </code>
+                </details>
               </div>
             </li>
           </ul>
-          <p v-else class="muted small">还没有可显示的设备。</p>
+          <p v-else class="muted small">{{ T.deviceEmpty }}</p>
         </section>
 
         <section v-else-if="state.settingsSection === 'notifications'" class="settings-card">

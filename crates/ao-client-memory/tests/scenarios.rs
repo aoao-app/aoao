@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use ao_client_core::client::{KIND_DEVICE_ADD, KIND_ROOM_WELCOME};
 use ao_client_core::host::{Clock, Endpoint, Storage, Transport};
-use ao_client_core::{Client, ClientError, CoreEvent, Deps, JoinState, SendState, SessionState};
+use ao_client_core::{
+    Client, ClientError, CoreEvent, Deps, JoinState, Keystore, SendState, SessionState,
+};
 use ao_client_memory::{
     set_peer, CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport,
 };
@@ -1716,4 +1718,436 @@ fn join_presentation_reaches_the_entry_ap_and_persists_the_state() {
         )
         .unwrap();
     assert!(b.request_join(&ungranted, &[], NOW + 7).is_err());
+}
+
+// ---- §16 G3: the device table is storage, not a log replay --------------
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn client_with_storage(
+    rig: &Rig,
+    identity_tag: u8,
+    device_tag: u8,
+    storage: Arc<MemStorage>,
+) -> Client {
+    let ks = MemKeystore::new();
+    ks.preload("identity", &[identity_tag; 32]);
+    ks.preload("device", &[device_tag; 32]);
+    Client::open(Deps {
+        storage,
+        keystore: Arc::new(ks),
+        transport: rig.transport.clone(),
+        clock: rig.clock.clone(),
+        random: Arc::new(CounterRandom::new()),
+    })
+    .unwrap()
+}
+
+/// A store written before the device table existed: the room row and its log
+/// are there, no device rows and no backfill marker.
+fn legacy_store(from: &MemStorage, room_id: &[u8; 32]) -> Arc<MemStorage> {
+    let legacy = Arc::new(MemStorage::new());
+    legacy
+        .put_room(&from.room(room_id).unwrap().unwrap())
+        .unwrap();
+    for row in from.room_log(room_id).unwrap() {
+        legacy.put_event(&row).unwrap();
+    }
+    legacy
+}
+
+#[test]
+fn room_devices_backfills_once_then_reads_the_table() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 74);
+    let (mut b, _) = new_client(&rig, 75);
+    let (mut b2, _) = new_client_with_device(&rig, 75, 0x5a);
+    for client in [&mut a, &mut b, &mut b2] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xc4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    // b2 joins out of band (no group yet) and announces itself in plaintext;
+    // b announces from the group, so its body is sealed.
+    let signed = Treaty::from_bytes(&astore.room(&room_id).unwrap().unwrap().treaty_raw).unwrap();
+    b2.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    b2.announce_device(room_id, NOW + 1).unwrap();
+    b.announce_device(room_id, NOW + 2).unwrap();
+    assert_eq!(a.room_pull(room_id, NOW + 3).unwrap().applied, 2);
+
+    // Reading a legacy store replays the log once: the plaintext announcement
+    // lands in the table, the sealed one needs the group and is skipped here.
+    let legacy = legacy_store(&astore, &room_id);
+    assert!(legacy.room_device_rows(&room_id).unwrap().is_empty());
+    let marker = format!("devices.backfill.{}", hex(&room_id));
+    assert!(legacy.meta(&marker).unwrap().is_none());
+    let mut observer = client_with_storage(&rig, 74, 0xca, legacy.clone());
+    let first: Vec<[u8; 32]> = observer
+        .room_devices(room_id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.device)
+        .collect();
+    assert_eq!(
+        first,
+        vec![b2.device_id()],
+        "the replayed log fills the table"
+    );
+    // b's announcement is sealed and this observer holds no group for the room,
+    // so the replay is incomplete and the room stays unmarked; the marker only
+    // lands once the body can be opened (see sealed_backfill_is_retried...).
+    assert!(legacy.meta(&marker).unwrap().is_none());
+    assert_eq!(legacy.room_device_rows(&room_id).unwrap().len(), 1);
+    // Model that finished state to keep exercising the table-scan path below.
+    legacy.set_meta(&marker, &[1]).unwrap();
+
+    // A read is a table scan: a row written straight into storage shows up even
+    // though the log holds nothing else, and the marker keeps the log untouched.
+    legacy
+        .put_room_device(&ao_client_core::host::RoomDeviceRow {
+            room: room_id,
+            member: b2.member(),
+            device: b2.device_id(),
+            hint: Some(b"ap9".to_vec()),
+            key_package: Some(b"kp9".to_vec()),
+            seq: 99,
+        })
+        .unwrap();
+    let again = observer.room_devices(room_id).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].hint.as_deref(), Some(&b"ap9"[..]));
+    assert_eq!(again[0].key_package.as_deref(), Some(&b"kp9"[..]));
+
+    // Reopening a store that already has the marker and the rows — and no log
+    // at all — returns the same table: the read path no longer needs the log.
+    let reopened = Arc::new(MemStorage::new());
+    reopened
+        .put_room(&legacy.room(&room_id).unwrap().unwrap())
+        .unwrap();
+    for row in legacy.room_device_rows(&room_id).unwrap() {
+        reopened.put_room_device(&row).unwrap();
+    }
+    reopened.set_meta(&marker, &[1]).unwrap();
+    assert!(reopened.room_log(&room_id).unwrap().is_empty());
+    let mut after_reopen = client_with_storage(&rig, 74, 0xca, reopened.clone());
+    let reopened_rows = after_reopen.room_devices(room_id).unwrap();
+    assert_eq!(reopened_rows, again, "same rows without replaying anything");
+    assert_eq!(reopened.room_device_rows(&room_id).unwrap().len(), 1);
+}
+
+/// The backfill trigger is the missing marker, not an empty table: an upgraded
+/// store that took a fresh announcement first (its table is non-empty) must
+/// still recover the rows written before the table existed.
+#[test]
+fn backfill_runs_on_a_non_empty_table_when_the_marker_is_missing() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 86);
+    let (mut b, _) = new_client(&rig, 87);
+    for client in [&mut a, &mut b] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xd4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    let signed = Treaty::from_bytes(&astore.room(&room_id).unwrap().unwrap().treaty_raw).unwrap();
+
+    // A second device of b learns the room out of band and announces itself in
+    // plaintext: this is the pre-upgrade row the table has to recover.
+    let (mut old_device, _) = new_client_with_device(&rig, 87, 0x5a);
+    old_device.set_home_aps(&[AP1.to_vec()]).unwrap();
+    old_device.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    old_device.announce_device(room_id, NOW + 1).unwrap();
+    assert_eq!(a.room_pull(room_id, NOW + 2).unwrap().applied, 1);
+
+    // What a build without the table would have left behind: room row and log,
+    // no device rows, no marker. The access-point list comes along, so the copy
+    // can pull — that is how the pre-upgrade store takes a fresh announcement.
+    let old = legacy_store(&astore, &room_id);
+    let aps_key = format!("room.aps.{}", hex(&room_id));
+    old.set_meta(&aps_key, &astore.meta(&aps_key).unwrap().unwrap())
+        .unwrap();
+    let marker = format!("devices.backfill.{}", hex(&room_id));
+    assert!(old.room_device_rows(&room_id).unwrap().is_empty());
+    assert!(old.meta(&marker).unwrap().is_none());
+
+    // A fresh announcement (the owner's second device) reaches the store before
+    // anything reads the table, so absorbing it fills the table while the
+    // pre-upgrade row is still missing.
+    let (mut new_device, _) = new_client_with_device(&rig, 86, 0x66);
+    new_device.set_home_aps(&[AP1.to_vec()]).unwrap();
+    new_device.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    new_device.announce_device(room_id, NOW + 3).unwrap();
+    let mut upgraded = client_with_storage(&rig, 86, 0xca, old.clone());
+    assert_eq!(upgraded.room_pull(room_id, NOW + 4).unwrap().applied, 1);
+    assert_eq!(
+        old.room_device_rows(&room_id).unwrap().len(),
+        1,
+        "the new announcement is the only row the table holds"
+    );
+    assert!(old.meta(&marker).unwrap().is_none());
+
+    // The missing marker still triggers the replay, and `put_room_device`'s seq
+    // guard keeps the row that was already there: old and new devices both show.
+    let mut devices: Vec<[u8; 32]> = upgraded
+        .room_devices(room_id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.device)
+        .collect();
+    devices.sort();
+    let mut expected = vec![new_device.device_id(), old_device.device_id()];
+    expected.sort();
+    assert_eq!(devices, expected, "pre-upgrade and new rows together");
+    assert_eq!(old.meta(&marker).unwrap().unwrap(), vec![1]);
+    assert_eq!(old.room_device_rows(&room_id).unwrap().len(), 2);
+
+    // Reading again is a table scan: the marker keeps the log out of the path.
+    assert_eq!(upgraded.room_devices(room_id).unwrap().len(), 2);
+}
+
+/// A sealed announcement that cannot be opened yet leaves the replay partial:
+/// no marker, so the next read retries and completes once the group is there.
+#[test]
+fn sealed_backfill_is_retried_until_the_body_opens() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 88);
+    let (mut b, _) = new_client(&rig, 89);
+    let (mut b2, _) = new_client_with_device(&rig, 89, 0x5a);
+    for client in [&mut a, &mut b, &mut b2] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xe4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    let signed = Treaty::from_bytes(&astore.room(&room_id).unwrap().unwrap().treaty_raw).unwrap();
+
+    // b2 announces in plaintext (no group yet), b announces from the group, so
+    // its body is sealed. Keep a's MLS state from before it opens anything: a
+    // body decrypts once, so a post-decrypt snapshot could not open it again.
+    let snapshot_before = astore.meta("mls.snapshot").unwrap().unwrap();
+    b2.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    b2.announce_device(room_id, NOW + 1).unwrap();
+    b.announce_device(room_id, NOW + 2).unwrap();
+    assert_eq!(a.room_pull(room_id, NOW + 3).unwrap().applied, 2);
+
+    let legacy = legacy_store(&astore, &room_id);
+    let marker = format!("devices.backfill.{}", hex(&room_id));
+    assert!(legacy.meta(&marker).unwrap().is_none());
+
+    // An observer of the same identity without the room's MLS state cannot open
+    // the sealed announcement: the plaintext row lands, the marker does not.
+    let mut without_group = client_with_storage(&rig, 88, 0xca, legacy.clone());
+    assert!(!without_group.has_group(&room_id));
+    let partial: Vec<[u8; 32]> = without_group
+        .room_devices(room_id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.device)
+        .collect();
+    assert_eq!(partial, vec![b2.device_id()]);
+    assert!(
+        legacy.meta(&marker).unwrap().is_none(),
+        "an unopenable sealed row keeps the room unmarked"
+    );
+    assert_eq!(legacy.room_device_rows(&room_id).unwrap().len(), 1);
+
+    // The group arrives (the MLS snapshot of the device that owns the room): the
+    // next read retries, opens the sealed announcement and completes the replay.
+    legacy.set_meta("mls.snapshot", &snapshot_before).unwrap();
+    let mut with_group = client_with_storage(&rig, 88, 0xd8, legacy.clone());
+    assert!(with_group.has_group(&room_id));
+    let mut complete: Vec<[u8; 32]> = with_group
+        .room_devices(room_id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.device)
+        .collect();
+    complete.sort();
+    let mut expected = vec![b2.device_id(), b.device_id()];
+    expected.sort();
+    assert_eq!(complete, expected, "the retry fills both rows");
+    assert_eq!(legacy.meta(&marker).unwrap().unwrap(), vec![1]);
+    assert_eq!(legacy.room_device_rows(&room_id).unwrap().len(), 2);
+}
+
+#[test]
+fn non_owner_adds_own_device_and_is_refused_for_someone_elses() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 70);
+    let (mut b, _) = new_client(&rig, 71);
+    let (mut b2, _) = new_client_with_device(&rig, 71, 0x55);
+    let (mut a2, _) = new_client_with_device(&rig, 70, 0xaa);
+    for client in [&mut a, &mut b, &mut b2, &mut a2] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert!(b.has_group(&room_id));
+
+    // Both second devices learn the room out of band and declare themselves.
+    let signed = Treaty::from_bytes(&astore.room(&room_id).unwrap().unwrap().treaty_raw).unwrap();
+    for second in [&mut b2, &mut a2] {
+        second.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    }
+    b2.announce_device(room_id, NOW + 1).unwrap();
+    a2.announce_device(room_id, NOW + 2).unwrap();
+    assert_eq!(a.room_pull(room_id, NOW + 3).unwrap().applied, 2);
+    assert_eq!(b.room_pull(room_id, NOW + 3).unwrap().applied, 2);
+
+    // b is a plain member: adding its own second device needs no owner.
+    let added = b.add_device(room_id, b2.device_id(), NOW + 4).unwrap();
+    assert_eq!(added.state, SendState::Delivered);
+    assert!(b2.pull(b.member(), NOW + 4).unwrap().applied >= 1);
+    assert!(b2.has_group(&room_id));
+
+    // Someone else's device stays owner-only.
+    match b.add_device(room_id, a2.device_id(), NOW + 5) {
+        Err(ClientError::Protocol(what)) => assert_eq!(what, "只有群主可以添加他人设备"),
+        other => panic!("expected owner-only refusal, got {other:?}"),
+    }
+
+    // The owner may still add any announced device.
+    let owner_added = a.add_device(room_id, a2.device_id(), NOW + 6).unwrap();
+    assert_eq!(owner_added.state, SendState::Delivered);
+    assert!(a2.pull(a.member(), NOW + 6).unwrap().applied >= 1);
+    assert!(a2.has_group(&room_id));
+}
+
+// ---- recovery-code import: a second device joins the same identity ------
+
+fn client_with_keystore(
+    rig: &Rig,
+    identity_tag: u8,
+    device_tag: u8,
+) -> (Client, Arc<MemStorage>, Arc<MemKeystore>) {
+    let storage = Arc::new(MemStorage::new());
+    let ks = Arc::new(MemKeystore::new());
+    ks.preload("identity", &[identity_tag; 32]);
+    ks.preload("device", &[device_tag; 32]);
+    let client = Client::open(Deps {
+        storage: storage.clone(),
+        keystore: ks.clone(),
+        transport: rig.transport.clone(),
+        clock: rig.clock.clone(),
+        random: Arc::new(CounterRandom::new()),
+    })
+    .unwrap();
+    (client, storage, ks)
+}
+
+#[test]
+fn recovery_code_imports_identity_and_announces_in_existing_rooms() {
+    let rig = Rig::new();
+    let (mut a, astore) = new_client(&rig, 80);
+    let (mut b, _) = new_client(&rig, 81);
+    // The second device starts with an identity of its own and no data at all.
+    let (mut b2, _, ks2) = client_with_keystore(&rig, 82, 0xd2);
+    assert_ne!(b2.member(), b.member());
+    for client in [&mut a, &mut b, &mut b2] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xd4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert!(b.has_group(&room_id));
+
+    // The recovery code is the identity seed; the device seed this machine
+    // generated must survive the import, or both devices would be one device.
+    let own_device = b2.device_id();
+    assert!(b2.announce_all_rooms(NOW).unwrap().is_empty());
+    b2.import_identity_seed([81; 32]).unwrap();
+    assert_eq!(b2.member(), b.member(), "same identity as the first device");
+    assert_eq!(
+        b2.device_id(),
+        own_device,
+        "device seed stays this machine's"
+    );
+    assert_eq!(b2.address(), b.address());
+    assert_eq!(ks2.load("identity").unwrap().unwrap(), vec![81; 32]);
+    assert_eq!(ks2.load("device").unwrap().unwrap(), vec![0xd2; 32]);
+    assert!(!b2.has_group(&room_id), "an empty store cannot hold groups");
+
+    // The room is learned out of band (the welcome only arrives after the
+    // existing device adds this one), then this device declares itself in it.
+    let signed = Treaty::from_bytes(&astore.room(&room_id).unwrap().unwrap().treaty_raw).unwrap();
+    b2.register_room(&signed, &[AP1.to_vec()]).unwrap();
+    let announced = b2.announce_all_rooms(NOW + 1).unwrap();
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].0, room_id);
+    assert_eq!(announced[0].1.state, SendState::Delivered);
+    assert_eq!(a.room_pull(room_id, NOW + 2).unwrap().applied, 1);
+
+    // The announcement reached the room's device table, so the owner can add
+    // this device through the KeyPackage it carried; the welcome lands in the
+    // identity's inbox and this device joins with it.
+    let rows: Vec<[u8; 32]> = a
+        .room_devices(room_id)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.device == own_device)
+        .map(|d| d.device)
+        .collect();
+    assert_eq!(rows, vec![own_device]);
+    assert_eq!(
+        a.add_device(room_id, own_device, NOW + 3).unwrap().state,
+        SendState::Delivered
+    );
+    assert!(b2.pull(a.member(), NOW + 3).unwrap().applied >= 1);
+    assert!(b2.has_group(&room_id), "joined through the welcome");
+
+    // And it reads the room: a message sealed in the new epoch decrypts here.
+    assert_eq!(
+        a.room_send(room_id, 0, b"second device sees this".to_vec(), NOW + 4)
+            .unwrap()
+            .state,
+        SendState::Delivered
+    );
+    assert_eq!(b2.room_pull(room_id, NOW + 5).unwrap().decrypted, 1);
+    let msgs = b2.room_messages(room_id, 10).unwrap();
+    assert_eq!(msgs.last().unwrap().body, b"second device sees this");
+}
+
+#[test]
+fn recovery_import_refuses_a_device_that_already_has_identity_data() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 83);
+    let (mut b, _) = new_client(&rig, 84);
+    for client in [&mut a, &mut b] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+    let treaty = treaty_for(a.member(), b.member(), [0xe4; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert!(b.has_group(&room_id));
+
+    let before = (b.member(), b.device_id());
+    match b.import_identity_seed([83; 32]) {
+        Err(ClientError::Protocol(what)) => {
+            assert_eq!(what, "这台设备已有身份数据，不能导入恢复码")
+        }
+        other => panic!("expected the empty-store refusal, got {other:?}"),
+    }
+    // The refusal must not have touched the identity in use.
+    assert_eq!((b.member(), b.device_id()), before);
+    assert_eq!(b.room_pull(room_id, NOW + 1).unwrap().applied, 0);
 }

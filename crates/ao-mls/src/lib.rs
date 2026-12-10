@@ -183,6 +183,11 @@ impl Group {
 
     /// Join from a welcome (§8.3). The ratchet tree travels in the welcome's
     /// extension because the group is created with `use_ratchet_tree_extension`.
+    ///
+    /// The join config repeats that flag: the flag becomes part of the joined
+    /// member's group configuration, and a commit it later sends carries the
+    /// tree only if it is set. `MlsGroupJoinConfig::default()` has it off, which
+    /// would make a welcome from a non-owner unjoinable.
     pub fn join(provider: &Provider, identity: &Identity, welcome: &[u8]) -> Result<Self> {
         identity.register(provider)?;
         let mut cursor = welcome;
@@ -191,13 +196,11 @@ impl Group {
             MlsMessageBodyIn::Welcome(w) => w,
             _ => return Err(Error::new("not a welcome")),
         };
-        let staged = StagedWelcome::new_from_welcome(
-            provider.inner(),
-            &MlsGroupJoinConfig::default(),
-            welcome,
-            None,
-        )
-        .map_err(Error::new)?;
+        let join_config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged = StagedWelcome::new_from_welcome(provider.inner(), &join_config, welcome, None)
+            .map_err(Error::new)?;
         let inner = staged.into_group(provider.inner()).map_err(Error::new)?;
         Ok(Self { inner })
     }

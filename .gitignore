@@ -55,3 +55,5 @@ test-vectors/local/
 # Helm chart 的 vendored 依赖（CI 用 helm dependency build 拉取，不入库）
 charts/*/charts/
 
+# kanban worker 的 git worktree（每张卡一个，构建产物也在里面）
+.worktrees/

@@ -1,8 +1,16 @@
 //! Contract tests for the client SQLite store: append-only semantics, gaps,
 //! forks, idempotency, outbox and rooms.
 
-use ao_client_core::host::{Append, EventRow, RoomRow, Storage};
+use ao_client_core::host::{Append, EventRow, RoomDeviceRow, RoomRow, Storage};
 use ao_client_native::SqliteClientStorage;
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
 
 fn row(writer: u8, seq: u64, id: u8, room: Option<[u8; 32]>) -> EventRow {
     EventRow {
@@ -17,9 +25,9 @@ fn row(writer: u8, seq: u64, id: u8, room: Option<[u8; 32]>) -> EventRow {
 }
 
 #[test]
-fn schema_version_is_one() {
+fn schema_version_is_two() {
     let s = SqliteClientStorage::open_memory().unwrap();
-    assert_eq!(s.schema_version().unwrap(), 1);
+    assert_eq!(s.schema_version().unwrap(), 2);
 }
 
 #[test]
@@ -158,4 +166,64 @@ fn file_backed_store_survives_reopen() {
     let s = SqliteClientStorage::open(&path).unwrap();
     assert_eq!(s.head(&[7; 32]).unwrap(), 1);
     assert_eq!(s.meta("own.aps").unwrap().unwrap(), b"value");
+}
+
+#[test]
+fn device_rows_survive_reopen_and_never_step_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.db");
+    let room = [0x3c; 32];
+    let device = [0x21; 32];
+    let marker = format!("devices.backfill.{}", hex(&room));
+    {
+        let s = SqliteClientStorage::open(&path).unwrap();
+        s.put_room_device(&RoomDeviceRow {
+            room,
+            member: [0x11; 32],
+            device,
+            hint: Some(b"ap1".to_vec()),
+            key_package: Some(b"kp".to_vec()),
+            seq: 9,
+        })
+        .unwrap();
+        // An older announcement of the same device must not roll the row back.
+        s.put_room_device(&RoomDeviceRow {
+            room,
+            member: [0x11; 32],
+            device,
+            hint: Some(b"stale".to_vec()),
+            key_package: None,
+            seq: 4,
+        })
+        .unwrap();
+        s.set_meta(&marker, &[1]).unwrap();
+    }
+
+    // Reopening the file keeps both the row and the backfill marker.
+    let s = SqliteClientStorage::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 2);
+    assert_eq!(s.meta(&marker).unwrap().unwrap(), vec![1]);
+    let rows = s.room_device_rows(&room).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].seq, 9, "an older announcement cannot roll seq back");
+    assert_eq!(rows[0].member, [0x11; 32]);
+    assert_eq!(rows[0].hint.as_deref(), Some(&b"ap1"[..]));
+    assert_eq!(rows[0].key_package.as_deref(), Some(&b"kp"[..]));
+
+    // A later announcement replaces the row; the table is per room.
+    s.put_room_device(&RoomDeviceRow {
+        room,
+        member: [0x11; 32],
+        device,
+        hint: None,
+        key_package: Some(b"kp2".to_vec()),
+        seq: 12,
+    })
+    .unwrap();
+    let rows = s.room_device_rows(&room).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].seq, 12);
+    assert_eq!(rows[0].hint, None);
+    assert_eq!(rows[0].key_package.as_deref(), Some(&b"kp2"[..]));
+    assert!(s.room_device_rows(&[0x3d; 32]).unwrap().is_empty());
 }

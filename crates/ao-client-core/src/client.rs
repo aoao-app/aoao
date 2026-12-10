@@ -159,6 +159,10 @@ pub enum SendState {
     Delivered,
     /// Stored locally and queued; `tick` keeps retrying.
     Queued,
+    /// Nothing reached the wire and nothing was queued: the event could not be
+    /// built (e.g. a room whose MLS state is gone). Only multi-room drivers
+    /// report this, so one broken room does not hide the others.
+    Failed,
 }
 
 #[derive(Clone, Debug)]
@@ -212,8 +216,8 @@ pub struct RoomMessage {
 }
 
 /// One device registered in a room by a kind 24 `device_add` (§5.2, §16 G3).
-/// The table is rebuilt from the room log on demand; there is no device table
-/// in storage.
+/// Rows live in the per-room device table; the log is replayed only once, to
+/// backfill a store written before that table existed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomDevice {
     /// Identity the device belongs to.
@@ -472,8 +476,8 @@ struct MlsState {
 
 pub struct Client {
     storage: Arc<dyn Storage>,
-    /// Kept for device/identity rotation (M4); opening only reads from it.
-    #[allow(dead_code)]
+    /// Seeds live here, never in the storage rows: opening reads them and a
+    /// recovery-code import writes the imported identity seed.
     keystore: Arc<dyn Keystore>,
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
@@ -490,8 +494,8 @@ pub struct Client {
 impl Client {
     /// Open a client, creating the identity and device seeds on first run.
     pub fn open(deps: Deps) -> Result<Self> {
-        let identity_seed = load_or_create(&deps, IDENTITY_SEED)?;
-        let device_seed = load_or_create(&deps, DEVICE_SEED)?;
+        let identity_seed = load_or_create(&*deps.keystore, &*deps.random, IDENTITY_SEED)?;
+        let device_seed = load_or_create(&*deps.keystore, &*deps.random, DEVICE_SEED)?;
         let identity = SigningKey::from_bytes(&identity_seed);
         let device = SigningKey::from_bytes(&device_seed);
         let member = identity.verifying_key().to_bytes();
@@ -534,6 +538,74 @@ impl Client {
             display_name,
             mls,
         })
+    }
+
+    // ---- identity import (recovery code) --------------------------------
+
+    /// Import an identity seed from a recovery code into this empty device.
+    ///
+    /// A second device is the same identity with a device seed of its own: only
+    /// `identity` is replaced, `device` stays whatever this machine created at
+    /// first open, and MLS is rebuilt from the pair so the certificate this
+    /// device signs still binds it to the identity. Only an empty store may
+    /// import: a device that already holds rooms, contacts, events or queued
+    /// events has rows written under its own identity, and replacing the seed
+    /// would orphan every one of them.
+    pub fn import_identity_seed(&mut self, seed: [u8; 32]) -> Result<()> {
+        if !self.storage.rooms()?.is_empty()
+            || !self.storage.contacts()?.is_empty()
+            || !self.storage.writers()?.is_empty()
+            || self.storage.head(&self.member)? != 0
+            || self.storage.head(&self.device_id)? != 0
+            || self.storage.outbox_len()? != 0
+        {
+            return Err(protocol("这台设备已有身份数据，不能导入恢复码"));
+        }
+        self.keystore.store(IDENTITY_SEED, &seed)?;
+        let identity = SigningKey::from_bytes(&seed);
+        let member = identity.verifying_key().to_bytes();
+        let device_seed = load_or_create(&*self.keystore, &*self.random, DEVICE_SEED)?;
+        let device = SigningKey::from_bytes(&device_seed);
+        self.device_id = device.verifying_key().to_bytes();
+        // Groups stay empty: the precondition guarantees no room, and a group
+        // opened under the previous identity would not belong to this one.
+        self.mls.groups.clear();
+        self.mls.identity = ao_mls::Identity::from_seed(member, device_seed).map_err(protocol)?;
+        self.identity = identity;
+        self.device = device;
+        self.member = member;
+        Ok(())
+    }
+
+    /// Announce this device in every joined room (§5.2 / §16 G3).
+    ///
+    /// Importing a recovery code is the caller: a second device that already
+    /// knows its rooms declares itself in each one, which is what lets the
+    /// identity's existing device add it to the MLS groups. One room failing
+    /// does not stop the rest — the other rooms still need the announcement —
+    /// and the failure is reported as a `SendState::Failed` row. With no rooms
+    /// the call is a no-op; the shape is kept for the "rooms first, recovery
+    /// code later" evolution.
+    pub fn announce_all_rooms(&mut self, now: u64) -> Result<Vec<(host::Key32, SendOutcome)>> {
+        let mut outcomes = Vec::new();
+        for room in self.storage.rooms()? {
+            match self.announce_device(room.room_id, now) {
+                Ok(outcome) => outcomes.push((room.room_id, outcome)),
+                Err(e) => outcomes.push((
+                    room.room_id,
+                    SendOutcome {
+                        event_id: [0u8; 32],
+                        local_id: None,
+                        state: SendState::Failed,
+                        accepted: 0,
+                        attempted: 0,
+                        rejected: Vec::new(),
+                        errors: vec![e.to_string()],
+                    },
+                )),
+            }
+        }
+        Ok(outcomes)
     }
 
     // ---- MLS -------------------------------------------------------------
@@ -1247,6 +1319,18 @@ impl Client {
             &format!("inner.{}", hex(&decoded.id)),
             &inner_envelope(kind, &payload),
         );
+        // §16 G3: our own announcement never comes back through `room_pull`, so
+        // the device table is written here where the plaintext is still known.
+        if kind == KIND_DEVICE_ADD {
+            self.record_device_add(
+                room_id,
+                decoded.author,
+                decoded.event.seq,
+                decoded.event.writer,
+                kind,
+                &payload,
+            )?;
+        }
         let cert = self.device_cert(now)?;
         let mut accepted = 0usize;
         let mut attempted = 0usize;
@@ -1377,6 +1461,19 @@ impl Client {
                 if let Some((inner_kind, body)) = self.open_inner(room_id, &d.event, d.id) {
                     if d.event.kind == KIND_SEALED && applied {
                         out.decrypted += 1;
+                    }
+                    // §16 G3: a sealed announcement's body only exists once
+                    // opened, so its device row is written here; a plaintext one
+                    // was already written by `absorb`.
+                    if d.event.kind == KIND_SEALED {
+                        self.record_device_add(
+                            room_id,
+                            d.author,
+                            d.event.seq,
+                            d.event.writer,
+                            inner_kind,
+                            &body,
+                        )?;
                     }
                     if inner_kind == KIND_CONTACT_CARD {
                         if let Ok(card) = ContactCard::from_bytes(&body) {
@@ -1832,11 +1929,11 @@ impl Client {
     /// Remove one identity and report what the device table and MLS covered
     /// (§16 G3). `remove_member` is the send-outcome view of the same call.
     ///
-    /// Devices are enumerated from the room log's kind 24 rows; because an MLS
-    /// credential carries the identity, one `Group::remove` drops a leaf per
-    /// device in a single commit. An identity with no kind 24 rows takes the
-    /// pre-G3 single-device path: presence is checked in the group and removed
-    /// the same way.
+    /// Devices are enumerated from the room's device table (§16 G3), written
+    /// from the log's kind 24 rows; because an MLS credential carries the
+    /// identity, one `Group::remove` drops a leaf per device in a single
+    /// commit. An identity with no kind 24 rows takes the pre-G3 single-device
+    /// path: presence is checked in the group and removed the same way.
     pub fn remove_identity(
         &mut self,
         room_id: host::Key32,
@@ -2031,45 +2128,121 @@ impl Client {
         Ok(out)
     }
 
-    /// The member→devices table of one room, rebuilt from kind 24 events in the
-    /// room log (§16 G3). No separate storage table exists: the log is the
-    /// source, so a device list heals as soon as the log does.
+    /// The member→devices table of one room (§16 G3), read from storage.
+    ///
+    /// Rows are written when a verified kind 24 announcement enters the log
+    /// (see [`Client::record_device_add`]), so a read is a table scan instead of
+    /// a replay of the room log.
+    ///
+    /// The trigger is the missing `devices.backfill.<room>` marker, not an empty
+    /// table: a store written before the table existed can take a fresh
+    /// announcement first (rows non-empty) and still needs its pre-upgrade rows,
+    /// so the replay runs once whenever the marker is absent — a room with no
+    /// announcements at all is marked too, and never rescanned. `put_room_device`
+    /// keeps the larger seq, so replaying over rows that already exist is
+    /// idempotent. The marker is written only by a complete replay (see
+    /// [`Client::backfill_room_devices`]).
     ///
     /// Only announcements whose embedded certificate binds `device_pub` to the
     /// event's author are kept; a forged row is ignored, not surfaced.
     pub fn room_devices(&mut self, room_id: host::Key32) -> Result<Vec<RoomDevice>> {
-        let entries = self.room_log_entries(room_id)?;
-        let mut table: HashMap<(host::Key32, host::Key32), RoomDevice> = HashMap::new();
-        for entry in &entries {
-            let (Some(decoded), Some((KIND_DEVICE_ADD, body))) = (&entry.decoded, &entry.inner)
-            else {
-                continue;
-            };
-            let Ok(add) = DeviceAdd::from_bytes(body) else {
-                continue;
-            };
-            let Ok(cert) = DeviceCert::from_bytes(&add.device_cert) else {
-                continue;
-            };
-            if cert.verify_signature().is_err()
-                || cert.device_pub != add.device_pub
-                || add.device_pub != decoded.event.writer
-                || cert.identity_pub != decoded.author
-            {
-                continue;
-            }
-            table
-                .entry((decoded.author, add.device_pub))
-                .or_insert(RoomDevice {
-                    member: decoded.author,
-                    device: add.device_pub,
-                    hint: add.hint,
-                    key_package: add.key_package,
-                });
+        if self
+            .storage
+            .meta(&devices_backfill_key(&room_id))?
+            .is_none()
+        {
+            self.backfill_room_devices(room_id)?;
         }
-        let mut out: Vec<RoomDevice> = table.into_values().collect();
+        let rows = self.storage.room_device_rows(&room_id)?;
+        let mut out: Vec<RoomDevice> = rows
+            .into_iter()
+            .map(|row| RoomDevice {
+                member: row.member,
+                device: row.device,
+                hint: row.hint,
+                key_package: row.key_package,
+            })
+            .collect();
         out.sort_by(|a, b| a.member.cmp(&b.member).then(a.device.cmp(&b.device)));
         Ok(out)
+    }
+
+    /// Replay a room log into the device table once, then mark the room done.
+    /// The marker is written only after a complete replay: a sealed event whose
+    /// body cannot be opened yet (the MLS group is missing, or the room was
+    /// joined after it landed) may itself be a kind 24 announcement, so the
+    /// replay is incomplete and the room stays unmarked for the next read to
+    /// retry. Rows that cannot be interpreted — a forged announcement, a
+    /// non-kind-24 payload, an undecodeable DeviceAdd — are skipped silently and
+    /// do not hold the marker back.
+    fn backfill_room_devices(&mut self, room_id: host::Key32) -> Result<()> {
+        let entries = self.room_log_entries(room_id)?;
+        let mut complete = true;
+        for entry in &entries {
+            let Some(decoded) = &entry.decoded else {
+                continue;
+            };
+            let Some(inner) = &entry.inner else {
+                complete = false;
+                continue;
+            };
+            self.record_device_add(
+                room_id,
+                decoded.author,
+                decoded.event.seq,
+                decoded.event.writer,
+                inner.0,
+                &inner.1,
+            )?;
+        }
+        if complete {
+            self.storage
+                .set_meta(&devices_backfill_key(&room_id), &[1])?;
+        }
+        Ok(())
+    }
+
+    /// Write one announcement into the room device table (§16 G3). `inner` is
+    /// the opened payload — a plaintext event's own body, or the decrypted
+    /// inner envelope of a sealed one. A row is written only when the
+    /// announcement's certificate binds this device to the authoring identity
+    /// and the author is the event's writer, so a forged announcement is
+    /// skipped silently rather than surfaced as a device.
+    fn record_device_add(
+        &self,
+        room_id: host::Key32,
+        author: host::Key32,
+        seq: u64,
+        writer: host::Key32,
+        inner_kind: u64,
+        body: &[u8],
+    ) -> Result<()> {
+        if inner_kind != KIND_DEVICE_ADD {
+            return Ok(());
+        }
+        let Ok(add) = DeviceAdd::from_bytes(body) else {
+            return Ok(());
+        };
+        let Ok(cert) = DeviceCert::from_bytes(&add.device_cert) else {
+            return Ok(());
+        };
+        if cert.verify_signature().is_err()
+            || cert.device_pub != add.device_pub
+            || add.device_pub != writer
+            || cert.identity_pub != author
+        {
+            return Ok(());
+        }
+        self.storage
+            .put_room_device(&host::RoomDeviceRow {
+                room: room_id,
+                member: author,
+                device: add.device_pub,
+                hint: add.hint,
+                key_package: add.key_package,
+                seq,
+            })
+            .map_err(|e| ClientError::Protocol(format!("device table: {e}")))
     }
 
     /// Declare this device in a room log (kind 24, §5.2 / §16 G3). Existing
@@ -2094,9 +2267,15 @@ impl Client {
         )
     }
 
-    /// Owner-side: add one announced device of an existing member to the room's
-    /// MLS group (§16 G3). Membership is unchanged — only a new leaf appears,
-    /// announced by kind 24 and added through the KeyPackage it carried.
+    /// Add one announced device of a member to the room's MLS group (§16 G3).
+    /// Membership is unchanged — only a new leaf appears, announced by kind 24
+    /// and added through the KeyPackage it carried.
+    ///
+    /// The owner may add any announced device. Anyone else may add only a
+    /// device whose announcement certifies it as their own identity, so signing
+    /// in on a second device does not need the owner once per room. `Group::add`
+    /// itself does not distinguish the owner (crates/ao-mls), so the commit is
+    /// valid whichever member of the group sends it.
     pub fn add_device(
         &mut self,
         room_id: host::Key32,
@@ -2108,14 +2287,14 @@ impl Client {
             .room(&room_id)?
             .ok_or(ClientError::NoRoom(room_id))?;
         let treaty = Treaty::from_bytes(&room.treaty_raw).map_err(protocol)?;
-        if treaty.owner != self.member {
-            return Err(protocol("only the room owner may add devices"));
-        }
         let announced = self
             .room_devices(room_id)?
             .into_iter()
             .find(|d| d.device == device_pub)
             .ok_or_else(|| protocol("device has not announced itself in this room"))?;
+        if treaty.owner != self.member && announced.member != self.member {
+            return Err(protocol("只有群主可以添加他人设备"));
+        }
         let key_package = announced
             .key_package
             .ok_or_else(|| protocol("device announcement has no key package"))?;
@@ -2840,6 +3019,15 @@ impl Client {
                 return Ok(aps);
             }
         }
+        // §16 G3: a welcome addressed to our own identity is delivered to our
+        // own inbox at our home access points; there is no contact or session
+        // row for ourselves to read it from.
+        if peer == &self.member {
+            let home = self.home_aps()?;
+            if !home.is_empty() {
+                return Ok(home);
+            }
+        }
         match self.storage.contact(peer)? {
             Some(row) => {
                 let card = ContactCard::from_bytes(&row.card_raw).map_err(protocol)?;
@@ -2974,7 +3162,24 @@ impl Client {
             raw: d.event.to_bytes().map_err(protocol)?,
             received_at: now,
         };
-        Ok(self.storage.put_event(&row)?)
+        let appended = self.storage.put_event(&row)?;
+        // §16 G3: a verified announcement updates the room's device table right
+        // where the event lands, so reads never replay the log. A sealed body is
+        // not readable here; `room_pull` and `room_send` record the same row as
+        // soon as they have opened it.
+        if let Some(room_id) = room {
+            if d.event.kind == KIND_DEVICE_ADD {
+                self.record_device_add(
+                    room_id,
+                    d.author,
+                    d.event.seq,
+                    d.event.writer,
+                    d.event.kind,
+                    &d.event.payload,
+                )?;
+            }
+        }
+        Ok(appended)
     }
 
     fn deliver(&self, to: &host::Key32, raw: &[u8], targets: &[Vec<u8>], now: u64) -> Delivery {
@@ -3087,16 +3292,16 @@ fn event_id_of(raw: &[u8]) -> Result<host::Key32> {
     Ok(event::decode_and_verify(raw).map_err(protocol)?.id)
 }
 
-fn load_or_create(deps: &Deps, name: &str) -> Result<[u8; 32]> {
-    if let Some(secret) = deps.keystore.load(name)? {
+fn load_or_create(keystore: &dyn Keystore, random: &dyn Random, name: &str) -> Result<[u8; 32]> {
+    if let Some(secret) = keystore.load(name)? {
         let bytes: [u8; 32] = secret
             .try_into()
             .map_err(|_| host::Error::Corrupt(format!("{name} seed")))?;
         return Ok(bytes);
     }
     let mut seed = [0u8; 32];
-    deps.random.fill(&mut seed);
-    deps.keystore.store(name, &seed)?;
+    random.fill(&mut seed);
+    keystore.store(name, &seed)?;
     Ok(seed)
 }
 
@@ -3183,6 +3388,13 @@ fn join_cursors_key(room_id: &host::Key32) -> String {
 
 fn policy_chain_key(room_id: &host::Key32) -> String {
     format!("{META_POLICY_CHAIN}{}", hex(room_id))
+}
+
+/// Whether a room's device table was already replayed from its log (§16 G3).
+/// The marker is what keeps `room_devices` from rescanning a log that holds no
+/// announcements at all.
+fn devices_backfill_key(room_id: &host::Key32) -> String {
+    format!("devices.backfill.{}", hex(room_id))
 }
 
 /// Local presentation state for one room (§10.4).
