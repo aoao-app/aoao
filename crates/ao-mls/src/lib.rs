@@ -329,6 +329,15 @@ impl Group {
         self.inner.epoch().as_u64()
     }
 
+    /// RFC 9420 exporter secret for this epoch (§9.2): media key wrapping uses
+    /// it so a per-object key only ever travels inside the room's ciphertext.
+    /// The label is fixed by the protocol (`aoao media key`).
+    pub fn exporter(&self, provider: &Provider, label: &str, len: usize) -> Result<Vec<u8>> {
+        self.inner
+            .export_secret(provider.inner().crypto(), label, &[], len)
+            .map_err(Error::new)
+    }
+
     /// Member identities currently in the group.
     pub fn members(&self) -> Vec<[u8; 32]> {
         self.inner
@@ -344,4 +353,34 @@ impl Group {
 
 fn identity_of(credential: &Credential) -> Option<[u8; 32]> {
     credential.serialized_content().try_into().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(member: u8, device: u8) -> Identity {
+        Identity::from_seed([member; 32], [device; 32]).unwrap()
+    }
+
+    #[test]
+    fn exporter_is_stable_within_an_epoch() {
+        let provider = Provider::new();
+        let me = identity(1, 2);
+        let group = Group::create(&provider, &me, &[7u8; 32]).unwrap();
+        let a = group.exporter(&provider, "aoao media key", 32).unwrap();
+        let b = group.exporter(&provider, "aoao media key", 32).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 32);
+        // A different label or length is a different secret.
+        let other = group.exporter(&provider, "other label", 32).unwrap();
+        assert_ne!(a, other);
+        assert_eq!(
+            group
+                .exporter(&provider, "aoao media key", 16)
+                .unwrap()
+                .len(),
+            16
+        );
+    }
 }

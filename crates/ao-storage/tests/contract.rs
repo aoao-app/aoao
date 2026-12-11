@@ -24,10 +24,10 @@ fn schema_is_versioned_and_reopen_is_a_no_op() {
     let path = dir.path().join("ap.db");
     {
         let store = SqliteStorage::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
     }
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn v1_database_is_upgraded_in_place() {
         conn.pragma_update(None, "user_version", 1).unwrap();
     }
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     let conn = rusqlite::Connection::open(&path).unwrap();
     for table in ["event_retired", "join_pending"] {
         let has: i64 = conn
@@ -74,7 +74,7 @@ fn v2_database_gains_the_join_pending_table() {
         conn.pragma_update(None, "user_version", 2).unwrap();
     }
     let store = SqliteStorage::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     // The new table is on a runnable code path after the upgrade.
     store
         .put_join_pending(&JoinPending {
@@ -91,6 +91,40 @@ fn v2_database_gains_the_join_pending_table() {
         store.join_pending(&key(4), &key(5)).unwrap().unwrap().state,
         0
     );
+}
+
+#[test]
+fn v3_database_gains_the_media_blob_table() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ap.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("../migrations/sqlite/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/sqlite/0002_event_retired.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/sqlite/0003_join_pending.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let store = SqliteStorage::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    store.put_blob(&key(9), b"opaque", 1).unwrap();
+    assert_eq!(store.blob(&key(9)).unwrap().unwrap(), b"opaque");
+}
+
+#[test]
+fn media_blobs_are_content_addressed_and_first_write_wins() {
+    let (_dir, store) = db();
+    let hash = key(3);
+    assert!(store.blob(&hash).unwrap().is_none());
+    store.put_blob(&hash, b"first", 10).unwrap();
+    // A second upload of the same address must not replace what readers hold.
+    store.put_blob(&hash, b"second", 11).unwrap();
+    assert_eq!(store.blob(&hash).unwrap().unwrap(), b"first");
+    // Different addresses are independent.
+    store.put_blob(&key(4), b"other", 12).unwrap();
+    assert_eq!(store.blob(&key(4)).unwrap().unwrap(), b"other");
 }
 
 #[test]

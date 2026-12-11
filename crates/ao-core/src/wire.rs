@@ -57,6 +57,13 @@ pub const ROOM_SYNC_REPLY: u64 = 29;
 /// idempotent: it reports the access point's cache, never decides anything.
 pub const PENDING_JOINS: u64 = 30;
 pub const PENDING_JOINS_REPLY: u64 = 31;
+/// Store one media object on an access point (§9.3). Body: [`BlobPut`];
+/// reply body: [`BlobReply`] with no data.
+pub const BLOB_PUT: u64 = 32;
+/// Fetch one media object by content address. Body: [`BlobGet`]; reply body:
+/// [`BlobReply`] with the stored bytes, or error `0x14` when unknown.
+pub const BLOB_GET: u64 = 33;
+pub const BLOB_REPLY: u64 = 34;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -1585,9 +1592,139 @@ impl Proof {
     }
 }
 
+/// Store one media object (§9.3): the content address plus the opaque bytes.
+/// The access point cannot verify the address — it is over the plaintext and
+/// the bytes are ciphertext — so a wrong object is caught by the reader's
+/// BLAKE3 check, never here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobPut {
+    pub object_hash: [u8; 32],
+    pub body: Vec<u8>,
+}
+
+impl BlobPut {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            BLOB_PUT,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.object_hash.to_vec())),
+                (1, Value::Bytes(self.body.clone())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        if f.kind != BLOB_PUT {
+            return Err(cbor::Error::UnsupportedType("blob_put.kind"));
+        }
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            object_hash: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("blob_put.object_hash"))?,
+            )?,
+            body: v
+                .get(1)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("blob_put.body"))?
+                .to_vec(),
+        })
+    }
+}
+
+/// Fetch one media object by content address (§9.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobGet {
+    pub object_hash: [u8; 32],
+}
+
+impl BlobGet {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            BLOB_GET,
+            Value::int_map(vec![(0, Value::Bytes(self.object_hash.to_vec()))]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        if f.kind != BLOB_GET {
+            return Err(cbor::Error::UnsupportedType("blob_get.kind"));
+        }
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            object_hash: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("blob_get.object_hash"))?,
+            )?,
+        })
+    }
+}
+
+/// Answer to both blob frames: the address and, for a GET, the stored bytes.
+/// A put acknowledgement carries an empty body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobReply {
+    pub object_hash: [u8; 32],
+    pub body: Vec<u8>,
+}
+
+impl BlobReply {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            BLOB_REPLY,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.object_hash.to_vec())),
+                (1, Value::Bytes(self.body.clone())),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        if f.kind != BLOB_REPLY {
+            return Err(cbor::Error::UnsupportedType("blob_reply.kind"));
+        }
+        let v = cbor::decode(&f.body)?;
+        Ok(Self {
+            object_hash: fixed32(
+                v.get(0)
+                    .ok_or(cbor::Error::UnsupportedType("blob_reply.object_hash"))?,
+            )?,
+            body: v
+                .get(1)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("blob_reply.body"))?
+                .to_vec(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_frames_roundtrip() {
+        let put = BlobPut {
+            object_hash: [7; 32],
+            body: vec![1, 2, 3],
+        };
+        let frame = BlobPut::from_frame(&put.to_frame().unwrap()).unwrap();
+        assert_eq!(frame, put);
+
+        let get = BlobGet {
+            object_hash: [8; 32],
+        };
+        assert_eq!(BlobGet::from_frame(&get.to_frame().unwrap()).unwrap(), get);
+
+        let reply = BlobReply {
+            object_hash: [7; 32],
+            body: vec![1, 2, 3],
+        };
+        assert_eq!(
+            BlobReply::from_frame(&reply.to_frame().unwrap()).unwrap(),
+            reply
+        );
+    }
 
     #[test]
     fn frame_roundtrip() {

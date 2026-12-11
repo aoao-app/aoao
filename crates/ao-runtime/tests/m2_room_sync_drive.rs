@@ -287,6 +287,24 @@ impl Wire for CountingWire {
     ) -> io::Result<ao_core::wire::JoinReply> {
         self.inner.join(endpoint, cert, join)
     }
+
+    fn blob_put(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        put: &ao_core::wire::BlobPut,
+    ) -> io::Result<()> {
+        self.inner.blob_put(endpoint, cert, put)
+    }
+
+    fn blob_get(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        get: &ao_core::wire::BlobGet,
+    ) -> io::Result<Vec<u8>> {
+        self.inner.blob_get(endpoint, cert, get)
+    }
 }
 
 #[test]

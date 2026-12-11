@@ -145,6 +145,20 @@
   每个 ALPN 上的帧为：u32 长度（网络字节序）+ CBOR 载荷。
   长度上限 8 MiB；超过即断开，不截断。
 
+  媒体对象帧（§9.3）：
+
+    32  BLOB_PUT    = { 0: hash32, 1: bstr }
+                      ; 对象地址 + 密文（nonce || ciphertext）
+    33  BLOB_GET    = { 0: hash32 }
+                      ; 按内容地址取回一个对象
+    34  BLOB_REPLY  = { 0: hash32, 1: bstr }
+                      ; GET：存储的密文；PUT：地址回显，1 为空
+
+  请求 GET 未知地址时接入点返回 0x14 BLOB_HASH_MISMATCH。PUT 同一地址不覆盖
+  已存字节（首个写入者胜）：地址是内容定义的，正在读取的成员不能被换掉。
+  接入点无法校验地址——地址是明文的 BLAKE3，存的是密文——校验只能由取数方做。
+  三个帧与普通帧一样走 §2.2 的 HTTP 入口，也走 ao/blob/0 的 QUIC 流。
+
 ---
 
 ## 3. 身份
@@ -331,7 +345,9 @@
 
 ### 5.2 kind
 
-  0   content          应用消息（payload 为 MLS PrivateMessage 或明文控制）
+  0   content          应用消息：payload 为 §9.1 的 content 结构
+                        {0: tstr 文本, 1: manifest, 2: key_blob}；缺 key 1 时是纯文本。
+                        媒体落地之前的旧事件 payload 是原始 UTF-8 文本，解码按文本处理。
   1   proposal         MLS Proposal
   2   commit           MLS Commit + 条约修订（绑定，见 6.4）
   3   policy           条约修订（owner 签名）
@@ -796,26 +812,53 @@
     0: hash32,        ; object_hash = BLAKE3(plaintext)
     1: uint,          ; size（明文字节数）
     2: tstr,          ; mime
-    3: hash32,        ; key_id（加密密钥的引用）
+    3: hash32,        ; key_id = BLAKE3("aoao media key id" || object_key)
     4: [* source],    ; 取数提示，按优先级
     5: uint,          ; nonce 长度（用于解密，当前固定 12）
   }
 
   source = {
     0: uint,          ; type：0=peer, 1=delegate, 2=oss
-    1: bstr,          ; addr（peer: endpoint_id；delegate: ap_id；oss: URL）
+    1: bstr,          ; addr：peer/delegate 为端点提示（EndpointHint 的 canonical
+                      ;      CBOR，字段见 §2.1：id/addrs/http/issued_at/…/sig），
+                      ;      oss 为 URL
     2: uint,          ; expires（0 = 不过期；oss 必须非 0）
   }
 
-  manifest 作为 kind=0 事件的 payload 附属字段传输（在 MLS 密文内）。
+  manifest 在 kind=0 payload 的 key 1 中传输（在 MLS 密文内）。payload 形态：
+
+    content = {
+      0: tstr,        ; 文本（可为空）
+      1: bstr,        ; manifest 的 canonical CBOR（可选）
+      2: bstr,        ; key_blob（仅当有 key 1）：epoch(8) || nonce(12) || 封装的对象密钥
+    }
+
+  没有 key 1 就是纯文本消息；媒体落地之前的旧事件 payload 是原始 UTF-8 文本，
+  解码时按文本处理。
+
+  对象密文本身按 `nonce || ciphertext` 组成（nonce 随对象走，存储方只见不透明
+  字节），用 BLOB_PUT 放到接入点，key 为 object_hash。
 
 ### 9.2 加密
 
   每对象一把随机 32 字节密钥，ChaCha20-Poly1305，随机 12 字节 nonce。
-  密钥用房间的 MLS exporter 封装后随 manifest 传输。封装 MUST 使用消息所在
-  epoch 的 exporter secret；接收方 MUST 保留该 epoch 的 exporter secret 至少到
-  该消息不再可读，否则历史附件无法解封。
-  存储方（含 OSS）只能看到密文与大小。
+  密钥用房间的 MLS exporter 封装后随 manifest 传输（payload key 2）。封装使用
+  exporter label 固定为 "aoao media key"：
+
+    key_blob = epoch(8, BE) || wrap_nonce(12) || AEAD(exporter_secret(epoch), object_key)
+
+  接收方按 key_blob 里的 epoch 取该 epoch 的 exporter secret 解封，MUST 保留该
+  epoch 的 exporter secret 至少到该消息不再可读，否则历史附件无法解封；实现可以
+  在每次持有该 epoch 时缓存它（不必等待接收方晚到时再回查）。
+  存储方（含 OSS）只能看到密文与大小——这一条只适用于有 MLS 组的房间；单聊与
+  无 MLS 的明文房间见下。
+
+  单聊没有 MLS 组：封装密钥由两名成员用各自身份确定性派生
+  （BLAKE3("aoao media key" || min(a,b) || max(a,b))），epoch 前缀为 0。
+  没有 MLS 组的房间（媒体落地前的明文房间）用 BLAKE3("aoao media key" || room_id)，
+  epoch 前缀同样为 0。这两类派生的输入（成员身份公钥、room_id）都是接入点可见的
+  公开值，接入点因此能推导封装密钥、解封对象密钥并解密密文；封装只挡住不知道这些
+  输入的第三方对象存储（OSS）。单聊消息本身是明文，这层封装不构成单聊的 E2EE。
 
   MUST NOT 用同一密钥加密两个对象。
   MUST NOT 把密钥写入 URL 或对象 key。
@@ -823,7 +866,9 @@
 ### 9.3 取数
 
   按 sources 顺序尝试：peer → delegate → oss。
-  成功后 MUST 做 BLAKE3 校验；失败即丢弃、拉黑该源、降级到下一个。
+  成功后 MUST 做 BLAKE3 校验；失败即丢弃、降级到下一个源。
+
+  取到并校验成功后 SHOULD 缓存明文；该对象之后 MUST 从本地缓存直接读，不再走网络。
 
   大于 media_threshold_bytes（默认 64 MiB）的对象 MUST NOT 有 oss 源。
 
@@ -1398,7 +1443,8 @@
   3. 不做动态剔除离线节点：那会降低 quorum，等于给攻击者降阈值的手段。
   4. token 泄露即可被使用。靠一次性、短期、recipient_pub 绑定与撤销控制。
   5. 无域名身份意味着跨组织只能靠邀请。TOFU 风险必须显示在客户端。
-  6. 媒体密钥只在 MLS 密文内传输；存储方只能看到密文。
+  6. MLS 房间的媒体密钥只在 MLS 密文内传输，存储方只能看到密文；单聊与无 MLS
+     的明文房间只有由公开输入派生的封装密钥（§9.2），接入点可解封，不构成 E2EE。
   7. 单聊无 finalize，因此没有跨设备的"确认顺序"，只能保证因果一致。
   8. 接入点零准入，因此「不可信」是默认假设，安全论证只能建立在「可替换」上。
      成员 SHOULD 归属至少两个不同运营方的接入点，并保留一个长期不变的锚点。
@@ -1463,7 +1509,8 @@
   创世条约（room_id 置零哈希）与条约结构校验、profile 与 org_attestation、
   receipt/typing、report、policy 与 commit 绑定成功/拒绝用例、房间状态机
   （policy 更新、非 owner 拒绝、commit 缺 policy、archived/frozen 闸门）、
-  finalize 盖章的证书→ap_id→条约三段绑定、媒体 manifest 与两条取数规则、
+  finalize 盖章的证书→ap_id→条约三段绑定、媒体 manifest 与 content payload、
+  对象加密与密钥封装（含篡改拒绝）、媒体帧 32–34、两条取数规则、
   归属表/可达性/迁移指针、换届阶段机（learner→joint→switch→超时回滚）、
   order 线性化（因果链/并发/缺父）、Negentropy 指纹、JOIN/ROOM_SYNC/RECONCILE 帧、
   challenge 签名、welcome join_cursors、finalize 批量（batch 字段）、rotation abort、

@@ -10,14 +10,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ao_client_core::host::{
-    Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, OutboxRow, PushReply, Random,
-    RoomAck, RoomDeviceRow, RoomRow, Storage, Transport, TransportError, TransportResult,
+    Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, MediaRow, Objects, OutboxRow,
+    PushReply, Random, RoomAck, RoomDeviceRow, RoomRow, Storage, Transport, TransportError,
+    TransportResult,
 };
 use ao_core::event;
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoinRow, PendingJoins,
-    PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoinRow,
+    PendingJoins, PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush,
 };
 
 pub type Key32 = [u8; 32];
@@ -37,6 +39,8 @@ struct State {
     outbox: HashMap<u64, OutboxRow>,
     next_outbox: u64,
     credentials: HashMap<(String, Key32), (Vec<u8>, u64)>,
+    /// object_hash → media row (§9).
+    media: HashMap<Key32, MediaRow>,
 }
 
 #[derive(Default)]
@@ -312,6 +316,71 @@ impl Storage for MemStorage {
             .get(&(kind.to_owned(), *member))
             .cloned())
     }
+
+    fn put_media(&self, row: &MediaRow) -> Result<(), Error> {
+        let mut s = self.lock();
+        let entry = s
+            .media
+            .entry(row.object_hash)
+            .or_insert_with(|| row.clone());
+        // Keep what makes the object usable: a later re-read of the same
+        // message must not drop a key or a fetched plaintext.
+        entry.size = row.size;
+        entry.mime = row.mime.clone();
+        entry.key_blob = row.key_blob.clone();
+        entry.manifest = row.manifest.clone();
+        if row.key.is_some() {
+            entry.key = row.key.clone();
+        }
+        Ok(())
+    }
+
+    fn media(&self, object_hash: &Key32) -> Result<Option<MediaRow>, Error> {
+        Ok(self.lock().media.get(object_hash).cloned())
+    }
+
+    fn set_media_path(&self, object_hash: &Key32, path: &str) -> Result<(), Error> {
+        if let Some(row) = self.lock().media.get_mut(object_hash) {
+            row.path = Some(path.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Plaintext objects in memory (§9): locators are `mem:<hex>` keys.
+#[derive(Default)]
+pub struct MemObjects {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl MemObjects {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Objects for MemObjects {
+    fn put(&self, object_hash: &Key32, plaintext: &[u8]) -> Result<String, Error> {
+        let locator = format!("mem:{}", hex(object_hash));
+        self.objects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(locator.clone(), plaintext.to_vec());
+        Ok(locator)
+    }
+
+    fn get(&self, locator: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .objects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(locator)
+            .cloned())
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---------------------------------------------------------------- keystore
@@ -439,6 +508,8 @@ struct Ap {
     /// token_hash -> the answer this access point gives to a JOIN (§10.4).
     /// Seeded through [`MemTransport::set_join_reply`].
     join_replies: HashMap<Key32, JoinReply>,
+    /// object_hash -> opaque body (§9.3), what BLOB_GET answers with.
+    blobs: HashMap<Key32, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -451,6 +522,9 @@ struct MemState {
     /// Last JOIN each endpoint received (§10.4), so tests can assert what the
     /// client actually presented.
     joins: HashMap<Vec<u8>, Join>,
+    /// BLOB_GET calls served, so a test can prove a cached object was not
+    /// fetched again.
+    blob_gets: usize,
 }
 
 #[derive(Default)]
@@ -561,6 +635,12 @@ impl MemTransport {
     /// profile, requester and token hash instead of trusting the caller.
     pub fn last_join(&self, endpoint: &[u8]) -> Option<Join> {
         self.lock().joins.get(endpoint).cloned()
+    }
+
+    /// BLOB_GET calls served so far. A second `fetch_media` that hits the local
+    /// cache must not move this number.
+    pub fn blob_gets(&self) -> usize {
+        self.lock().blob_gets
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
@@ -807,6 +887,45 @@ impl Transport for MemTransport {
             .and_then(|a| a.join_replies.get(&join.token_hash))
             .cloned()
             .ok_or(TransportError::Rejected(0x0e))
+    }
+
+    fn blob_put(&self, ep: &Endpoint, _cert: &DeviceCert, put: &BlobPut) -> TransportResult<()> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        // First write wins, like the real access point (§9.3).
+        s.aps
+            .entry(ep.bytes.clone())
+            .or_default()
+            .blobs
+            .entry(put.object_hash)
+            .or_insert_with(|| put.body.clone());
+        Ok(())
+    }
+
+    fn blob_get(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        get: &BlobGet,
+    ) -> TransportResult<Vec<u8>> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        s.blob_gets += 1;
+        s.aps
+            .get(&ep.bytes)
+            .and_then(|a| a.blobs.get(&get.object_hash))
+            .cloned()
+            .ok_or(TransportError::Rejected(0x14))
+    }
+
+    /// No HTTP client in tests: an `oss` source is simply unreachable, which is
+    /// what makes the peer → delegate → oss order observable.
+    fn fetch_url(&self, _url: &str) -> TransportResult<Vec<u8>> {
+        Err(TransportError::Unreachable)
     }
 }
 

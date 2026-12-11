@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ao_client_core::{Client, Deps};
-use ao_client_memory::{CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport};
+use ao_client_memory::{
+    CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
+};
 use ao_client_native::worker::Worker;
 
 const NOW: u64 = 1_700_000_000;
@@ -26,6 +28,7 @@ fn client() -> Client {
         transport: Arc::new(MemTransport::new()),
         clock: Arc::new(FixedClock::new(NOW)),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .expect("client opens")
 }
@@ -114,6 +117,7 @@ fn pull_with_every_access_point_down_reports_zero_sources() {
         transport: transport.clone(),
         clock: Arc::new(FixedClock::new(NOW)),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .expect("client opens");
 

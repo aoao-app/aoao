@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ao_client_core::host::{
-    Append, ContactRow, Error, EventRow, OutboxRow, Result, RoomDeviceRow, RoomRow, Storage,
+    Append, ContactRow, Error, EventRow, MediaRow, OutboxRow, Result, RoomDeviceRow, RoomRow,
+    Storage,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -81,6 +82,18 @@ const MIGRATIONS: &[&str] = &[
         key_package BLOB,
         seq         INTEGER NOT NULL,
         PRIMARY KEY(room, device)
+    );
+    "#,
+    // v3
+    r#"
+    CREATE TABLE media(
+        object_hash BLOB PRIMARY KEY,
+        size        INTEGER NOT NULL,
+        mime        TEXT    NOT NULL,
+        key_blob    BLOB    NOT NULL,
+        manifest    BLOB    NOT NULL,
+        key         BLOB,
+        path        TEXT
     );
     "#,
 ];
@@ -621,6 +634,66 @@ impl Storage for SqliteClientStorage {
             )
             .optional()
             .map_err(db)
+    }
+
+    fn put_media(&self, row: &MediaRow) -> Result<()> {
+        // A re-read of the same message must not drop a key or a fetched
+        // plaintext: those columns only ever get filled in, never cleared.
+        self.lock()
+            .execute(
+                "INSERT INTO media(object_hash, size, mime, key_blob, manifest, key, path)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(object_hash) DO UPDATE SET
+                   size = excluded.size,
+                   mime = excluded.mime,
+                   key_blob = excluded.key_blob,
+                   manifest = excluded.manifest,
+                   key = COALESCE(excluded.key, media.key),
+                   path = media.path",
+                params![
+                    row.object_hash.as_slice(),
+                    row.size as i64,
+                    row.mime,
+                    row.key_blob,
+                    row.manifest,
+                    row.key,
+                    row.path,
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn media(&self, object_hash: &Key32) -> Result<Option<MediaRow>> {
+        self.lock()
+            .query_row(
+                "SELECT object_hash, size, mime, key_blob, manifest, key, path
+                 FROM media WHERE object_hash = ?1",
+                params![object_hash.as_slice()],
+                |r| {
+                    Ok(MediaRow {
+                        object_hash: fixed32(&r.get::<_, Vec<u8>>(0)?)?,
+                        size: r.get::<_, i64>(1)? as u64,
+                        mime: r.get(2)?,
+                        key_blob: r.get(3)?,
+                        manifest: r.get(4)?,
+                        key: r.get(5)?,
+                        path: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    fn set_media_path(&self, object_hash: &Key32, path: &str) -> Result<()> {
+        self.lock()
+            .execute(
+                "UPDATE media SET path = ?2 WHERE object_hash = ?1",
+                params![object_hash.as_slice(), path],
+            )
+            .map_err(db)?;
+        Ok(())
     }
 }
 

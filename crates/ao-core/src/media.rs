@@ -7,6 +7,7 @@
 //! configured threshold may not advertise an OSS source at all.
 
 use crate::cbor::{self, Value};
+use chacha20poly1305::aead::Aead;
 
 pub const SOURCE_PEER: u64 = 0;
 pub const SOURCE_DELEGATE: u64 = 1;
@@ -28,6 +29,8 @@ pub enum Error {
     },
     BadSourceType(u64),
     BadNonceLength(u64),
+    /// AEAD failed: tampered ciphertext, wrong key, or a truncated blob.
+    Crypto(&'static str),
 }
 
 impl From<cbor::Error> for Error {
@@ -50,6 +53,7 @@ impl std::fmt::Display for Error {
             }
             Error::BadSourceType(t) => write!(f, "bad source type {t}"),
             Error::BadNonceLength(n) => write!(f, "nonce length {n}, expected {NONCE_LEN}"),
+            Error::Crypto(what) => write!(f, "media crypto: {what}"),
         }
     }
 }
@@ -198,6 +202,201 @@ impl Manifest {
     }
 }
 
+/// MLS exporter label for media key wrapping (§9.2). Room media derives its
+/// wrap key from `Group::exporter` with this label; sessions, which have no MLS
+/// group, derive one from the session's two identities (see
+/// [`session_media_key`]).
+pub const MEDIA_KEY_LABEL: &str = "aoao media key";
+
+/// kind=0 payload map keys (§9.1). An event without key 1 is a text message
+/// and byte-compatible with the pre-media format, whose payload was the raw
+/// UTF-8 text.
+pub const CONTENT_TEXT: u64 = 0;
+pub const CONTENT_MANIFEST: u64 = 1;
+pub const CONTENT_KEY_BLOB: u64 = 2;
+
+/// Epoch prefix of a wrapped object key, big endian seconds-free counter.
+const WRAP_EPOCH_LEN: usize = 8;
+/// epoch(8) + nonce(12) + AEAD(object key, tag included).
+const KEY_BLOB_LEN: usize = WRAP_EPOCH_LEN + NONCE_LEN as usize + 32 + 16;
+
+/// One message body: text, optionally a media manifest plus the wrapped
+/// object key that unwraps it. The manifest and key ride inside the MLS
+/// ciphertext, so only members learn what the message carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentPayload {
+    pub text: String,
+    pub manifest: Option<Manifest>,
+    /// Wrapped object key ([`wrap_object_key`]); present iff `manifest` is.
+    pub key_blob: Option<Vec<u8>>,
+}
+
+impl ContentPayload {
+    pub fn text(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            manifest: None,
+            key_blob: None,
+        }
+    }
+
+    pub fn with_media(text: &str, manifest: Manifest, key_blob: Vec<u8>) -> Self {
+        Self {
+            text: text.to_string(),
+            manifest: Some(manifest),
+            key_blob: Some(key_blob),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        let mut entries = vec![(CONTENT_TEXT, Value::Text(self.text.clone()))];
+        if let Some(manifest) = &self.manifest {
+            entries.push((CONTENT_MANIFEST, Value::Bytes(manifest.to_bytes()?)));
+            let key_blob = self
+                .key_blob
+                .as_ref()
+                .ok_or(Error::BadField("content.key_blob"))?;
+            entries.push((CONTENT_KEY_BLOB, Value::Bytes(key_blob.clone())));
+        }
+        Ok(cbor::to_bytes(&Value::int_map(entries))?)
+    }
+
+    /// Decode either form. A payload that is not a content map is an event
+    /// written before media existed: its bytes are the text.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        if let Ok(v) = cbor::decode(bytes) {
+            if let Some(text) = v.get(CONTENT_TEXT).and_then(Value::as_text) {
+                let manifest = v
+                    .get(CONTENT_MANIFEST)
+                    .and_then(Value::as_bytes)
+                    .and_then(|b| Manifest::from_bytes(b).ok());
+                let key_blob = v.get(CONTENT_KEY_BLOB).and_then(Value::as_bytes);
+                return Self {
+                    text: text.to_string(),
+                    manifest,
+                    key_blob: key_blob.map(<[u8]>::to_vec),
+                };
+            }
+        }
+        Self {
+            text: String::from_utf8_lossy(bytes).into_owned(),
+            manifest: None,
+            key_blob: None,
+        }
+    }
+}
+
+/// Text of a kind=0 payload in either form, for display paths that only need
+/// the message line.
+pub fn content_text(bytes: &[u8]) -> String {
+    ContentPayload::from_bytes(bytes).text
+}
+
+/// Encrypt one object with its per-object key: returns `nonce || ciphertext`.
+/// The nonce travels with the object so a storage provider only ever sees
+/// opaque bytes (§9.2).
+pub fn seal_object(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    nonce: &[u8; NONCE_LEN as usize],
+) -> Result<Vec<u8>, Error> {
+    let cipher = chacha(key);
+    let sealed = cipher
+        .encrypt(nonce.into(), plaintext)
+        .map_err(|_| Error::Crypto("object encryption failed"))?;
+    let mut out = Vec::with_capacity(nonce.len() + sealed.len());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Decrypt a `nonce || ciphertext` object; a tampered byte fails authentication.
+pub fn open_object(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, Error> {
+    let nonce_len = NONCE_LEN as usize;
+    if blob.len() <= nonce_len {
+        return Err(Error::Crypto("object blob shorter than nonce"));
+    }
+    let (nonce, sealed) = blob.split_at(nonce_len);
+    chacha(key)
+        .decrypt(nonce.into(), sealed)
+        .map_err(|_| Error::Crypto("object authentication failed"))
+}
+
+/// Wrap a per-object key with the scope's exporter secret (§9.2):
+/// `epoch || nonce || AEAD(object_key)`. The epoch prefix lets a receiver pick
+/// the exporter secret of the epoch the message was sent in, not the current
+/// one.
+pub fn wrap_object_key(
+    wrap_key: &[u8; 32],
+    epoch: u64,
+    object_key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN as usize],
+) -> Result<Vec<u8>, Error> {
+    let sealed = chacha(wrap_key)
+        .encrypt(nonce.into(), object_key.as_slice())
+        .map_err(|_| Error::Crypto("key wrapping failed"))?;
+    let mut out = Vec::with_capacity(KEY_BLOB_LEN);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// Undo [`wrap_object_key`]: returns the object key and the epoch it was
+/// wrapped in, so the caller can pick the matching exporter secret.
+pub fn unwrap_object_key(wrap_key: &[u8; 32], key_blob: &[u8]) -> Result<([u8; 32], u64), Error> {
+    if key_blob.len() != KEY_BLOB_LEN {
+        return Err(Error::Crypto("wrapped key has the wrong length"));
+    }
+    let (epoch, rest) = key_blob.split_at(WRAP_EPOCH_LEN);
+    let epoch = u64::from_be_bytes(epoch.try_into().expect("8 bytes"));
+    let (nonce, sealed) = rest.split_at(NONCE_LEN as usize);
+    let opened = chacha(wrap_key)
+        .decrypt(nonce.into(), sealed)
+        .map_err(|_| Error::Crypto("key unwrapping failed"))?;
+    let key: [u8; 32] = opened
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Crypto("unwrapped key has the wrong length"))?;
+    Ok((key, epoch))
+}
+
+/// Reference stored in the manifest: the hash of the object key, not the key.
+pub fn key_id(object_key: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aoao media key id");
+    hasher.update(object_key);
+    *hasher.finalize().as_bytes()
+}
+
+/// Wrap key for a direct session, which has no MLS group (§9.2). Both sides
+/// derive it from the session's two identities; a session's own messages are
+/// plaintext, so this only keeps blob stores from reading the object.
+pub fn session_media_key(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MEDIA_KEY_LABEL.as_bytes());
+    hasher.update(lo);
+    hasher.update(hi);
+    *hasher.finalize().as_bytes()
+}
+
+/// Wrap key for a room that has no MLS group (a plaintext room written before
+/// sealing, or a test room). Every member derives the same key from the room
+/// id; such a room's messages are plaintext anyway, so this only keeps blob
+/// stores from reading the object.
+pub fn room_media_key(room_id: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MEDIA_KEY_LABEL.as_bytes());
+    hasher.update(room_id);
+    *hasher.finalize().as_bytes()
+}
+
+fn chacha(key: &[u8; 32]) -> chacha20poly1305::ChaCha20Poly1305 {
+    use chacha20poly1305::KeyInit;
+    chacha20poly1305::ChaCha20Poly1305::new(key.into())
+}
+
 fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
     v.as_bytes()
         .ok_or(Error::BadField("32-byte value"))?
@@ -301,5 +500,79 @@ mod tests {
         let mut m = manifest(1, vec![]);
         m.nonce_len = 16;
         assert!(matches!(m.validate(1), Err(Error::BadNonceLength(16))));
+    }
+
+    #[test]
+    fn content_payload_roundtrips_text_and_media() {
+        let text_only = ContentPayload::text("hi");
+        let back = ContentPayload::from_bytes(&text_only.to_bytes().unwrap());
+        assert_eq!(back, text_only);
+        assert!(back.manifest.is_none());
+
+        let data = b"png bytes";
+        let mut m = manifest(data.len() as u64, vec![]);
+        m.object_hash = crate::object_hash(data);
+        let object_key = [9u8; 32];
+        let key_blob = wrap_object_key(&[7u8; 32], 3, &object_key, &[1u8; 12]).unwrap();
+        for text in ["", "caption"] {
+            let p = ContentPayload::with_media(text, m.clone(), key_blob.clone());
+            let back = ContentPayload::from_bytes(&p.to_bytes().unwrap());
+            assert_eq!(back, p);
+            assert_eq!(back.manifest.as_ref().unwrap().object_hash, m.object_hash);
+        }
+    }
+
+    #[test]
+    fn legacy_text_payload_decodes_unchanged() {
+        let bytes = "原始文本 hello".as_bytes();
+        let p = ContentPayload::from_bytes(bytes);
+        assert_eq!(p.text, "原始文本 hello");
+        assert!(p.manifest.is_none());
+        assert_eq!(content_text(bytes), "原始文本 hello");
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 12];
+        let mut sealed = seal_object(&key, b"hello world", &nonce).unwrap();
+        let last = sealed.len() - 1;
+        sealed[last] ^= 1;
+        assert!(matches!(open_object(&key, &sealed), Err(Error::Crypto(_))));
+        // Wrong key fails too, and a truncated blob never panics.
+        let mut good = seal_object(&key, b"hello world", &nonce).unwrap();
+        good.truncate(12);
+        assert!(matches!(open_object(&key, &good), Err(Error::Crypto(_))));
+        assert!(matches!(
+            open_object(&[5u8; 32], &sealed),
+            Err(Error::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn wrapped_key_roundtrips_with_epoch() {
+        let wrap_key = [6u8; 32];
+        let object_key = [8u8; 32];
+        let blob = wrap_object_key(&wrap_key, 42, &object_key, &[2u8; 12]).unwrap();
+        assert_eq!(blob.len(), KEY_BLOB_LEN);
+        let (back, epoch) = unwrap_object_key(&wrap_key, &blob).unwrap();
+        assert_eq!(back, object_key);
+        assert_eq!(epoch, 42);
+        let mut tampered = blob.clone();
+        tampered[KEY_BLOB_LEN - 1] ^= 1;
+        assert!(matches!(
+            unwrap_object_key(&wrap_key, &tampered),
+            Err(Error::Crypto(_))
+        ));
+        assert_eq!(key_id(&object_key), key_id(&object_key));
+        assert_ne!(key_id(&object_key), object_key);
+    }
+
+    #[test]
+    fn session_media_key_is_order_independent() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        assert_eq!(session_media_key(&a, &b), session_media_key(&b, &a));
+        assert_eq!(session_media_key(&a, &a), session_media_key(&a, &a));
     }
 }

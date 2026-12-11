@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 
 use ao_client_core::host::{Endpoint, PushReply, RoomAck, Transport, TransportResult};
 use ao_client_core::{Client, Deps};
-use ao_client_memory::{CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport};
+use ao_client_memory::{
+    CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
+};
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
     Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
@@ -161,6 +163,30 @@ impl Transport for StallingTransport {
     ) -> TransportResult<ao_core::wire::JoinReply> {
         self.inner.join(ep, cert, join)
     }
+
+    // Media paths (§9) are delegate-only here too: this diagnostic is about
+    // lock contention on the pull path.
+    fn blob_put(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        put: &ao_core::wire::BlobPut,
+    ) -> TransportResult<()> {
+        self.inner.blob_put(ep, cert, put)
+    }
+
+    fn blob_get(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        get: &ao_core::wire::BlobGet,
+    ) -> TransportResult<Vec<u8>> {
+        self.inner.blob_get(ep, cert, get)
+    }
+
+    fn fetch_url(&self, url: &str) -> TransportResult<Vec<u8>> {
+        self.inner.fetch_url(url)
+    }
 }
 
 /// A client with `ap_count` home access points and a stalling transport, plus
@@ -177,6 +203,7 @@ fn rig(stall: Duration, ap_count: usize) -> (Arc<Mutex<Client>>, Arc<StallingTra
         transport: transport.clone(),
         clock: Arc::new(FixedClock::new(NOW)),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .expect("client opens against the stalling transport");
 

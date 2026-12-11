@@ -12,9 +12,9 @@ use ao_core::identity::DeviceCert;
 
 use crate::net::{read_frame, write_frame};
 use crate::wire::{
-    self, Credential, CredentialReply, Frame, Hello, Join, JoinReply, PeerQuery, PendingJoins,
-    PendingJoinsReply, Pull, PullAck, Push, Reconcile, ReconcileReply, RoomHead, RoomHeadReply,
-    RoomPull, RoomPush, RoomSync, RoomSyncReply,
+    self, BlobGet, BlobPut, BlobReply, Credential, CredentialReply, Frame, Hello, Join, JoinReply,
+    PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push, Reconcile, ReconcileReply,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply,
 };
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
@@ -109,6 +109,13 @@ pub trait Wire: Send + Sync {
     /// `pending` (cached for an approver), `approved` (with the treaty chain,
     /// §8.3) or `rejected`; none of those makes the presenter a member.
     fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply>;
+
+    /// Store one media object on an access point (§9.3, frame 32).
+    fn blob_put(&self, endpoint: &[u8], cert: &DeviceCert, put: &BlobPut) -> io::Result<()>;
+
+    /// Fetch one media object by content address (§9.3, frame 33/34). An
+    /// access point that does not hold it answers `0x14`.
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>>;
 }
 
 /// TCP endpoint bytes are the `ip:port` text form used by the harness.
@@ -318,6 +325,30 @@ impl Wire for TcpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_join_reply(&reply)
     }
+
+    fn blob_put(&self, endpoint: &[u8], cert: &DeviceCert, put: &BlobPut) -> io::Result<()> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = put
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob put"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_blob_put_reply(&reply)
+    }
+
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = get
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob get"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_blob_reply(&reply)
+    }
 }
 
 /// One hello frame over an already-established stream.
@@ -486,6 +517,47 @@ pub fn parse_join_reply(reply: &Frame) -> io::Result<JoinReply> {
     }
     JoinReply::from_frame(reply)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "join reply"))
+}
+
+/// Turn an access point error frame into an `io::Error` that names the code.
+/// A media fetch answers `0x14` for an object it does not hold.
+pub fn error_code_of(reply: &Frame) -> Option<u64> {
+    if reply.kind != wire::ERROR {
+        return None;
+    }
+    wire::ErrorReply::from_frame(reply).ok().map(|e| e.code)
+}
+
+/// Blob put acknowledgement (§9.3, frame 34): the object address back, no body.
+pub fn parse_blob_put_reply(reply: &Frame) -> io::Result<()> {
+    if let Some(code) = error_code_of(reply) {
+        return Err(io::Error::other(format!("rejected 0x{code:02x}")));
+    }
+    if reply.kind != wire::BLOB_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    BlobReply::from_frame(reply)
+        .map(|_| ())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob put reply"))
+}
+
+/// Blob fetch reply (§9.3, frame 34): the stored bytes.
+pub fn parse_blob_reply(reply: &Frame) -> io::Result<Vec<u8>> {
+    if let Some(code) = error_code_of(reply) {
+        return Err(io::Error::other(format!("rejected 0x{code:02x}")));
+    }
+    if reply.kind != wire::BLOB_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected reply",
+        ));
+    }
+    BlobReply::from_frame(reply)
+        .map(|r| r.body)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob reply"))
 }
 
 fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {

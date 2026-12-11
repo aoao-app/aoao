@@ -1071,6 +1071,50 @@ fn media_vectors() {
             .map(|e| e.to_string())
             .unwrap_or_else(|| "accept".into())
     );
+
+    // §9.1 payload, §9.2 encryption and key wrapping.
+    let object_key = [0x51u8; 32];
+    let sealed = ao_core::media::seal_object(&object_key, data, &[0x61u8; 12]).unwrap();
+    println!("object_cipher = {}", hex(&sealed));
+    println!(
+        "object_opens = {}",
+        ao_core::media::open_object(&object_key, &sealed).is_ok()
+    );
+    let mut tampered = sealed.clone();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 1;
+    }
+    println!(
+        "tampered_opens = {}",
+        ao_core::media::open_object(&object_key, &tampered).is_ok()
+    );
+
+    let wrap_key = [0x71u8; 32];
+    let key_blob =
+        ao_core::media::wrap_object_key(&wrap_key, 7, &object_key, &[0x62u8; 12]).unwrap();
+    println!("key_blob = {}", hex(&key_blob));
+    println!("key_id = {}", hex(&ao_core::media::key_id(&object_key)));
+    let (back, epoch) = ao_core::media::unwrap_object_key(&wrap_key, &key_blob).unwrap();
+    println!("key_blob_opens = {} epoch = {epoch}", back == object_key);
+
+    use ao_core::media::ContentPayload;
+    let payload = ContentPayload::with_media("caption", m.clone(), key_blob)
+        .to_bytes()
+        .unwrap();
+    println!("content_payload = {}", hex(&payload));
+    let decoded = ContentPayload::from_bytes(&payload);
+    println!(
+        "content_decodes = {}",
+        decoded.text == "caption" && decoded.manifest.as_ref() == Some(&m)
+    );
+    println!(
+        "legacy_text = {}",
+        ContentPayload::from_bytes(b"legacy text").text
+    );
+    println!(
+        "session_key = {}",
+        hex(&ao_core::media::session_media_key(&[0x11; 32], &[0x22; 32]))
+    );
     println!();
 }
 

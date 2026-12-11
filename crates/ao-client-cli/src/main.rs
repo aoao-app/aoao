@@ -466,7 +466,9 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
                 .room_send(
                     room,
                     ao_client_core::client::KIND_MESSAGE,
-                    text.as_bytes().to_vec(),
+                    ao_core::media::ContentPayload::text(text)
+                        .to_bytes()
+                        .map_err(|e| e.to_string())?,
                     client.now(),
                 )
                 .map_err(err)?;
@@ -478,13 +480,23 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
             let room: [u8; 32] = room.try_into().map_err(|_| "room id must be 32 bytes")?;
             let limit = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(50);
             for m in client.room_messages(room, limit).map_err(err)? {
+                let text = if m.kind == ao_client_core::client::KIND_MESSAGE {
+                    let content = ao_core::media::ContentPayload::from_bytes(&m.body);
+                    if content.manifest.is_some() {
+                        "[media]".to_string()
+                    } else {
+                        content.text
+                    }
+                } else {
+                    String::from_utf8_lossy(&m.body).into_owned()
+                };
                 println!(
                     "{} seq={} kind={} opened={} body={}",
                     hex(&m.writer),
                     m.seq,
                     m.kind,
                     m.opened,
-                    String::from_utf8_lossy(&m.body)
+                    text
                 );
             }
             Ok(())

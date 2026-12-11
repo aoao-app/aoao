@@ -7,17 +7,22 @@
 //! adapter tries the QUIC form and the HTTP URLs explicitly.
 
 use std::io;
+use std::time::Duration;
 
 use ao_client_core::host::{
     Endpoint, PushReply, RoomAck, Transport, TransportError, TransportResult,
 };
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull,
-    PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins,
+    PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 use ao_runtime::{RoutingWire, Wire};
 use ed25519_dalek::SigningKey;
+
+/// Media objects are bulk transfers: one object fetch gets a wider deadline
+/// than a control frame, and the caller decides trust by hashing afterwards.
+const BLOB_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct NativeTransport {
     wire: RoutingWire,
@@ -183,5 +188,22 @@ impl Transport for NativeTransport {
 
     fn join(&self, ep: &Endpoint, cert: &DeviceCert, join: &Join) -> TransportResult<JoinReply> {
         self.with_carriers(ep, |bytes| self.wire.join(bytes, cert, join))
+    }
+
+    fn blob_put(&self, ep: &Endpoint, cert: &DeviceCert, put: &BlobPut) -> TransportResult<()> {
+        self.with_carriers(ep, |bytes| self.wire.blob_put(bytes, cert, put))
+    }
+
+    fn blob_get(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        get: &BlobGet,
+    ) -> TransportResult<Vec<u8>> {
+        self.with_carriers(ep, |bytes| self.wire.blob_get(bytes, cert, get))
+    }
+
+    fn fetch_url(&self, url: &str) -> TransportResult<Vec<u8>> {
+        self.wire.fetch_url(url, BLOB_TIMEOUT).map_err(classify)
     }
 }

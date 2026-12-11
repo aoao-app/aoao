@@ -12,6 +12,7 @@ use ao_core::credentials::Redirect;
 use ao_core::event::{self, Decoded, Event, EventRef};
 use ao_core::identity::{self, DeviceCert};
 use ao_core::join::{JoinApprove, KIND_JOIN_APPROVE, KIND_JOIN_REJECT};
+use ao_core::media::{self, ContentPayload, Manifest, Source, MEDIA_KEY_LABEL};
 use ao_core::profile::{Avatar, Profile};
 use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::session::{
@@ -19,12 +20,14 @@ use ao_core::session::{
     ANSWER_UNREACHABLE, KIND_SESSION_ANSWER, KIND_SESSION_OFFER,
 };
 use ao_core::treaty::{Treaty, ROLE_ADMIN, ROLE_OWNER};
-use ao_core::wire::{Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomPull, RoomPush};
+use ao_core::wire::{
+    BlobGet, BlobPut, Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomPull, RoomPush,
+};
 use ed25519_dalek::SigningKey;
 
 use crate::host::{
     self, decode_list, encode_list, Append, Clock, ContactRow, Endpoint, EventRow, Keystore,
-    OutboxRow, Random, RoomRow, Storage, Transport,
+    MediaRow, Objects, OutboxRow, Random, RoomRow, Storage, Transport,
 };
 
 pub const KIND_MESSAGE: u64 = 0;
@@ -77,6 +80,10 @@ const META_JOIN_CURSORS: &str = "room.join_cursors.";
 /// id: CBOR array of canonical signed treaty bytes, genesis first (§8.3,
 /// §16 G9). Absent means the access point could not prove its history.
 const META_POLICY_CHAIN: &str = "policy_chain.";
+/// MLS exporter secret per (room, epoch), hex room id and decimal epoch (§9.2):
+/// `mls.exporter.<hex>.<epoch>`. Written every time a group is stored, so a
+/// media key wrapped in an earlier epoch still unwraps after a commit.
+const META_EXPORTER: &str = "mls.exporter.";
 /// After this many fast attempts the outbox slows down to [`HOURLY_RETRY_SECS`]
 /// instead of dropping the event: an unreachable peer is a terminal state, but
 /// the user's message still belongs to them. Nothing is ever deleted here.
@@ -91,6 +98,10 @@ const PULL_BUDGET_SECS: u64 = 10;
 /// How many pending join rows one access point is asked for (§10.4). Bounded
 /// so an owner's approval panel cannot pull an unbounded queue.
 const PENDING_JOINS_FETCH: u64 = 200;
+/// Objects at or above this size may not advertise an OSS source (§9.3,
+/// default 64 MiB). Kept here so a client refuses to build such a manifest
+/// even when it never consults a treaty policy.
+const MEDIA_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Deps {
@@ -99,6 +110,9 @@ pub struct Deps {
     pub transport: Arc<dyn Transport>,
     pub clock: Arc<dyn Clock>,
     pub random: Arc<dyn Random>,
+    /// Plaintext media objects (§9). The core owns the policy; the host owns
+    /// where the bytes live.
+    pub objects: Arc<dyn Objects>,
 }
 
 #[derive(Debug)]
@@ -121,6 +135,12 @@ pub enum ClientError {
     WrongScope,
     /// Carrier failure for an operation whose outcome is not an event push.
     Transport(String),
+    /// No manifest for this address: the message that carried it was never
+    /// seen (or was written before media existed).
+    NoMedia(host::Key32),
+    /// Media handling failed: upload reached nobody, the key could not be
+    /// unwrapped, or every source failed its hash check.
+    Media(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -136,6 +156,8 @@ impl std::fmt::Display for ClientError {
             ClientError::OwnerRequired => write!(f, "only the room owner may do this"),
             ClientError::WrongScope => write!(f, "event scope mismatch"),
             ClientError::Transport(what) => write!(f, "transport: {what}"),
+            ClientError::NoMedia(id) => write!(f, "no media object {}", hex(id)),
+            ClientError::Media(what) => write!(f, "media: {what}"),
         }
     }
 }
@@ -153,6 +175,14 @@ fn protocol(e: impl std::fmt::Display) -> ClientError {
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
+
+/// Which log a media message belongs to (§9): a direct session or a room.
+/// The variant carries the peer identity or the room id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaTarget {
+    Peer(host::Key32),
+    Room(host::Key32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendState {
@@ -481,8 +511,8 @@ pub struct Client {
     keystore: Arc<dyn Keystore>,
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
-    #[allow(dead_code)]
     random: Arc<dyn Random>,
+    objects: Arc<dyn Objects>,
     identity: SigningKey,
     device: SigningKey,
     member: host::Key32,
@@ -531,6 +561,7 @@ impl Client {
             transport: deps.transport,
             clock: deps.clock,
             random: deps.random,
+            objects: deps.objects,
             identity,
             device,
             member,
@@ -636,6 +667,15 @@ impl Client {
     }
 
     fn group_put(&mut self, room_id: host::Key32, group: ao_mls::Group) -> Result<()> {
+        // §9.2: keep the epoch's exporter secret. A media key wrapped in this
+        // epoch must stay unwrappable after a later commit moves the group on;
+        // OpenMLS only exports the current epoch, so the secret is captured
+        // here, where every create/join/commit path lands.
+        let epoch = group.epoch();
+        if let Ok(secret) = group.exporter(&self.mls.provider, MEDIA_KEY_LABEL, 32) {
+            self.storage
+                .set_meta(&exporter_key(&room_id, epoch), &secret)?;
+        }
         self.mls.groups.insert(room_id, group);
         self.mls_save()
     }
@@ -962,8 +1002,291 @@ impl Client {
         }
     }
 
+    /// Send one media object (§9): encrypt it with a fresh per-object key,
+    /// upload the ciphertext to every access point the event will reach, and
+    /// publish a kind=0 message carrying the manifest.
+    ///
+    /// The blob upload happens before the event: a receiver that sees the
+    /// manifest must be able to fetch the object, and an event whose sources
+    /// hold nothing would be a dangling message. If no access point takes the
+    /// object, nothing is sent and the caller sees why.
+    pub fn send_media(
+        &mut self,
+        target: MediaTarget,
+        bytes: &[u8],
+        mime: &str,
+        now: u64,
+    ) -> Result<SendOutcome> {
+        let (targets, wrap_key, epoch) = match target {
+            MediaTarget::Peer(peer) => {
+                let targets = self.targets_for(&peer)?;
+                (
+                    targets,
+                    media::session_media_key(&self.member, &peer),
+                    // Sessions have no MLS group; the epoch prefix is unused.
+                    0u64,
+                )
+            }
+            MediaTarget::Room(room_id) => {
+                let targets = self.room_targets(&room_id)?;
+                let (key, epoch) = self.room_wrap_key(room_id)?;
+                (targets, key, epoch)
+            }
+        };
+
+        let object_hash = ao_core::object_hash(bytes);
+        let mut object_key = [0u8; 32];
+        self.random.fill(&mut object_key);
+        let mut nonce = [0u8; media::NONCE_LEN as usize];
+        self.random.fill(&mut nonce);
+        let ciphertext = media::seal_object(&object_key, bytes, &nonce).map_err(protocol)?;
+        let mut wrap_nonce = [0u8; media::NONCE_LEN as usize];
+        self.random.fill(&mut wrap_nonce);
+        let key_blob =
+            media::wrap_object_key(&wrap_key, epoch, &object_key, &wrap_nonce).map_err(protocol)?;
+
+        // Sources are the access points that will hold the object, in the
+        // order the event is pushed to them. Each carries the access point's
+        // endpoint hint, which is what the fetcher dials (the 32-byte id plus
+        // any direct addresses it advertised). Peer sources are not
+        // advertised: a client is not a server, so only delegates answer.
+        let sources: Vec<Source> = targets
+            .iter()
+            .map(|hint| Source {
+                kind: media::SOURCE_DELEGATE,
+                addr: hint.clone(),
+                expires: 0,
+            })
+            .collect();
+        let manifest = Manifest {
+            object_hash,
+            size: bytes.len() as u64,
+            mime: mime.to_string(),
+            key_id: media::key_id(&object_key),
+            sources,
+            nonce_len: media::NONCE_LEN,
+        };
+        manifest.validate(MEDIA_THRESHOLD_BYTES).map_err(protocol)?;
+
+        let cert = self.device_cert(now)?;
+        let mut stored = 0usize;
+        let mut errors = Vec::new();
+        for hint in &targets {
+            let ep = Endpoint::from_hint(hint);
+            match self.transport.blob_put(
+                &ep,
+                &cert,
+                &BlobPut {
+                    object_hash,
+                    body: ciphertext.clone(),
+                },
+            ) {
+                Ok(()) => stored += 1,
+                Err(e) => errors.push(format!("{}: {e}", ep.label())),
+            }
+        }
+        if stored == 0 {
+            return Err(ClientError::Media(format!(
+                "media upload reached no access point ({})",
+                errors.join("; ")
+            )));
+        }
+
+        // The sender keeps its own plaintext: no fetch needed, and the cached
+        // key lets it reopen the object after a restart.
+        let path = self.objects.put(&object_hash, bytes)?;
+        self.storage.put_media(&MediaRow {
+            object_hash,
+            size: bytes.len() as u64,
+            mime: mime.to_string(),
+            key_blob: key_blob.clone(),
+            manifest: manifest.to_bytes().map_err(protocol)?,
+            key: Some(object_key.to_vec()),
+            path: Some(path),
+        })?;
+
+        let payload = ContentPayload::with_media("", manifest, key_blob)
+            .to_bytes()
+            .map_err(protocol)?;
+        match target {
+            MediaTarget::Peer(peer) => self.send(peer, KIND_MESSAGE, payload, now),
+            MediaTarget::Room(room_id) => self.room_send(room_id, KIND_MESSAGE, payload, now),
+        }
+    }
+
+    /// Fetch one media object by hash and hand back its plaintext (§9.3).
+    ///
+    /// A local copy short-circuits everything: the second fetch never touches
+    /// the network. Otherwise the manifest's sources are tried in order
+    /// (peer → delegate → oss), every answer is decrypted and checked against
+    /// BLAKE3(plaintext), and a source that fails is dropped for the next one.
+    /// Nothing is trusted because an access point said so.
+    pub fn fetch_media(&mut self, object_hash: &host::Key32) -> Result<Vec<u8>> {
+        let row = self
+            .storage
+            .media(object_hash)?
+            .ok_or(ClientError::NoMedia(*object_hash))?;
+        if let Some(path) = &row.path {
+            if let Ok(Some(bytes)) = self.objects.get(path) {
+                if ao_core::object_hash(&bytes) == *object_hash {
+                    return Ok(bytes);
+                }
+                // A corrupt local copy is not a source: fall through to fetch.
+            }
+        }
+        let key: [u8; 32] = row
+            .key
+            .as_ref()
+            .and_then(|k| k.as_slice().try_into().ok())
+            .ok_or_else(|| {
+                ClientError::Media("object key is not available on this device".into())
+            })?;
+        let manifest = Manifest::from_bytes(&row.manifest).map_err(protocol)?;
+        let cert = self.device_cert(self.clock.now())?;
+        let mut errors: Vec<String> = Vec::new();
+        for source in manifest.fetch_order(self.clock.now()) {
+            let attempt = match source.kind {
+                media::SOURCE_PEER | media::SOURCE_DELEGATE => {
+                    // The source carries the access point's endpoint hint (the
+                    // 32-byte id and any direct addresses), which is exactly
+                    // what `Endpoint` knows how to dial.
+                    let ep = Endpoint::from_hint(&source.addr);
+                    self.transport.blob_get(
+                        &ep,
+                        &cert,
+                        &BlobGet {
+                            object_hash: *object_hash,
+                        },
+                    )
+                }
+                media::SOURCE_OSS => match std::str::from_utf8(&source.addr) {
+                    Ok(url) => self.transport.fetch_url(url),
+                    Err(_) => Err(host::TransportError::Fatal(
+                        "oss source is not a URL".into(),
+                    )),
+                },
+                other => {
+                    errors.push(format!("source type {other} skipped"));
+                    continue;
+                }
+            };
+            let ciphertext = match attempt {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    errors.push(format!("source {} : {e}", source.kind));
+                    continue;
+                }
+            };
+            let plaintext = match media::open_object(&key, &ciphertext) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(format!("source {} decrypt: {e}", source.kind));
+                    continue;
+                }
+            };
+            if plaintext.len() as u64 != manifest.size {
+                errors.push(format!(
+                    "source {} size {} != {}",
+                    source.kind,
+                    plaintext.len(),
+                    manifest.size
+                ));
+                continue;
+            }
+            if ao_core::object_hash(&plaintext) != *object_hash {
+                errors.push(format!("source {} hash mismatch", source.kind));
+                continue;
+            }
+            let path = self.objects.put(object_hash, &plaintext)?;
+            self.storage.set_media_path(object_hash, &path)?;
+            return Ok(plaintext);
+        }
+        Err(ClientError::Media(format!(
+            "no source produced object {} ({})",
+            hex(object_hash),
+            errors.join("; ")
+        )))
+    }
+
+    /// Wrap key for a room's current epoch, plus that epoch (§9.2). A room
+    /// without MLS state (legacy plaintext room) falls back to a key both
+    /// members derive from the room id, so the object stays opaque to the
+    /// access point even there.
+    fn room_wrap_key(&mut self, room_id: host::Key32) -> Result<([u8; 32], u64)> {
+        let group = match self.group_take(room_id) {
+            Ok(group) => group,
+            Err(_) => return Ok((media::room_media_key(&room_id), 0)),
+        };
+        let epoch = group.epoch();
+        let secret = group.exporter(&self.mls.provider, MEDIA_KEY_LABEL, 32);
+        self.group_put(room_id, group)?;
+        let secret = secret.map_err(protocol)?;
+        let key: [u8; 32] = secret
+            .try_into()
+            .map_err(|_| protocol("exporter returned the wrong length"))?;
+        Ok((key, epoch))
+    }
+
+    /// Exporter secret cached for one room epoch. `None` means this device
+    /// never held that epoch (it joined later, or the message predates media).
+    fn cached_exporter(&self, room_id: host::Key32, epoch: u64) -> Option<[u8; 32]> {
+        let raw = self
+            .storage
+            .meta(&exporter_key(&room_id, epoch))
+            .ok()
+            .flatten()?;
+        raw.try_into().ok()
+    }
+
+    /// Record the manifest and wrapped key of a kind=0 payload (§9). Called
+    /// wherever a message body becomes readable: send, room_send, pull and
+    /// room_pull. `room` selects the MLS exporter, `peer` the session key.
+    fn record_media_payload(
+        &mut self,
+        room: Option<host::Key32>,
+        peer: Option<host::Key32>,
+        payload: &[u8],
+    ) {
+        let content = ContentPayload::from_bytes(payload);
+        let (Some(manifest), Some(key_blob)) = (content.manifest, content.key_blob) else {
+            return;
+        };
+        let wrap_key = match room {
+            Some(room_id) => {
+                let epoch = key_blob
+                    .get(..8)
+                    .and_then(|b| b.try_into().ok())
+                    .map(|b: [u8; 8]| u64::from_be_bytes(b));
+                epoch.and_then(|epoch| {
+                    self.cached_exporter(room_id, epoch).or_else(|| {
+                        // epoch 0 with no exporter means the plaintext-room
+                        // fallback key (§9.2), which every member derives.
+                        (epoch == 0).then(|| media::room_media_key(&room_id))
+                    })
+                })
+            }
+            None => peer.map(|peer| media::session_media_key(&self.member, &peer)),
+        };
+        let key = wrap_key
+            .and_then(|k| media::unwrap_object_key(&k, &key_blob).ok())
+            .map(|(k, _)| k.to_vec());
+        let Ok(manifest_raw) = manifest.to_bytes() else {
+            return;
+        };
+        let _ = self.storage.put_media(&MediaRow {
+            object_hash: manifest.object_hash,
+            size: manifest.size,
+            mime: manifest.mime.clone(),
+            key_blob,
+            manifest: manifest_raw,
+            key,
+            path: None,
+        });
+    }
+
     pub fn send_text(&mut self, to: host::Key32, text: &str, now: u64) -> Result<SendOutcome> {
-        self.send(to, KIND_MESSAGE, text.as_bytes().to_vec(), now)
+        let payload = ContentPayload::text(text).to_bytes().map_err(protocol)?;
+        self.send(to, KIND_MESSAGE, payload, now)
     }
 
     /// Send this device's signed contact card (kind 20). The receiver verifies
@@ -1105,6 +1428,12 @@ impl Client {
                     }
                     if d.event.kind == KIND_SESSION_ANSWER {
                         let _ = self.handle_session_answer(&d.event.payload, now);
+                    }
+                    // §9: a direct message carrying a manifest gets its media
+                    // row now, while the session key is derivable.
+                    if d.event.kind == KIND_MESSAGE {
+                        let author = d.author;
+                        self.record_media_payload(None, Some(author), &d.event.payload);
                     }
                 }
             }
@@ -1311,6 +1640,12 @@ impl Client {
         } else {
             (kind, payload.clone())
         };
+        // §9: our own message never comes back through `room_pull` before a
+        // receiver would need it, so the media row is written here while the
+        // plaintext and the per-object key are still at hand.
+        if kind == KIND_MESSAGE {
+            self.record_media_payload(Some(room_id), None, &payload);
+        }
         let (raw, decoded) =
             self.make_event(outer_kind, outer_payload, room_id, Some(room_id), now)?;
         // Cache the outgoing plaintext: the sender reads its own history from
@@ -1479,6 +1814,12 @@ impl Client {
                         if let Ok(card) = ContactCard::from_bytes(&body) {
                             let _ = self.add_contact(&card, now);
                         }
+                    }
+                    // §9: a sealed media message's manifest is readable now;
+                    // its media row is written while the epoch exporter that
+                    // wrapped the object key is still cached.
+                    if inner_kind == KIND_MESSAGE {
+                        self.record_media_payload(Some(room_id), None, &body);
                     }
                 }
             }
@@ -3425,6 +3766,11 @@ fn join_cursors_key(room_id: &host::Key32) -> String {
 
 fn policy_chain_key(room_id: &host::Key32) -> String {
     format!("{META_POLICY_CHAIN}{}", hex(room_id))
+}
+
+/// Cache slot for one room epoch's MLS exporter secret (§9.2).
+fn exporter_key(room_id: &host::Key32, epoch: u64) -> String {
+    format!("{META_EXPORTER}{}.{epoch}", hex(room_id))
 }
 
 /// Whether a room's device table was already replayed from its log (§16 G3).

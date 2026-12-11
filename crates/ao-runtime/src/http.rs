@@ -29,16 +29,16 @@ use sha2::{Digest, Sha256};
 
 use crate::iroh::IrohAp;
 use crate::transport::{
-    hello_bytes, parse_credential_reply, parse_join_reply, parse_peer_reply,
-    parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_reconcile_reply, parse_room_ack, parse_room_head_reply, parse_room_sync_reply,
-    PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_blob_put_reply, parse_blob_reply, parse_credential_reply, parse_join_reply,
+    parse_peer_reply, parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply,
+    parse_push_reply, parse_reconcile_reply, parse_room_ack, parse_room_head_reply,
+    parse_room_sync_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    Challenge, Credential, CredentialReply, Frame, Join, JoinReply, PeerQuery, PendingJoins,
-    PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply, RoomHead,
-    RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket, CHALLENGE, REF_NONCE,
-    REF_TICKET, TICKET,
+    BlobGet, BlobPut, Challenge, Credential, CredentialReply, Frame, Join, JoinReply, PeerQuery,
+    PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket, CHALLENGE,
+    REF_NONCE, REF_TICKET, TICKET,
 };
 
 /// One POST is bounded by this many seconds (§2.4). The HTTP client has no
@@ -553,6 +553,20 @@ impl Wire for HttpWire {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "join"))?;
         parse_join_reply(&self.exchange(endpoint, cert, &frame)?)
     }
+
+    fn blob_put(&self, endpoint: &[u8], cert: &DeviceCert, put: &BlobPut) -> io::Result<()> {
+        let frame = put
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob put"))?;
+        parse_blob_put_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
+
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+        let frame = get
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob get"))?;
+        parse_blob_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
 }
 
 /// One bounded `GET` against any HTTP entry.
@@ -616,6 +630,17 @@ impl RoutingWire {
             iroh: crate::iroh::IrohWire::new(secret)?,
             http: HttpWire::new(secret)?,
         })
+    }
+
+    /// Fetch an arbitrary HTTP URL — the `oss` media source (§9.3). No aoao
+    /// frames and no identity: an object store only serves bytes. The caller
+    /// MUST verify the object hash before trusting the result.
+    pub fn fetch_url(&self, url: &str, timeout: Duration) -> io::Result<Vec<u8>> {
+        let (status, body) = http_get(url, timeout)?;
+        if !(200..300).contains(&status) {
+            return Err(io::Error::other(format!("oss status {status}")));
+        }
+        Ok(body)
     }
 
     fn is_http(endpoint: &[u8]) -> bool {
@@ -767,6 +792,22 @@ impl Wire for RoutingWire {
             self.http.join(endpoint, cert, join)
         } else {
             self.iroh.join(endpoint, cert, join)
+        }
+    }
+
+    fn blob_put(&self, endpoint: &[u8], cert: &DeviceCert, put: &BlobPut) -> io::Result<()> {
+        if Self::is_http(endpoint) {
+            self.http.blob_put(endpoint, cert, put)
+        } else {
+            self.iroh.blob_put(endpoint, cert, put)
+        }
+    }
+
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+        if Self::is_http(endpoint) {
+            self.http.blob_get(endpoint, cert, get)
+        } else {
+            self.iroh.blob_get(endpoint, cert, get)
         }
     }
 }

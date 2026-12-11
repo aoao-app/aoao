@@ -1,7 +1,7 @@
 //! Contract tests for the client SQLite store: append-only semantics, gaps,
 //! forks, idempotency, outbox and rooms.
 
-use ao_client_core::host::{Append, EventRow, RoomDeviceRow, RoomRow, Storage};
+use ao_client_core::host::{Append, EventRow, MediaRow, RoomDeviceRow, RoomRow, Storage};
 use ao_client_native::SqliteClientStorage;
 
 fn hex(bytes: &[u8]) -> String {
@@ -25,9 +25,9 @@ fn row(writer: u8, seq: u64, id: u8, room: Option<[u8; 32]>) -> EventRow {
 }
 
 #[test]
-fn schema_version_is_two() {
+fn schema_version_is_three() {
     let s = SqliteClientStorage::open_memory().unwrap();
-    assert_eq!(s.schema_version().unwrap(), 2);
+    assert_eq!(s.schema_version().unwrap(), 3);
 }
 
 #[test]
@@ -155,6 +155,61 @@ fn rooms_and_credentials_round_trip() {
 }
 
 #[test]
+fn media_rows_keep_key_and_path_across_rereads() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let hash = [0x42; 32];
+    let row = MediaRow {
+        object_hash: hash,
+        size: 10,
+        mime: "image/png".into(),
+        key_blob: vec![1, 2, 3],
+        manifest: vec![4, 5, 6],
+        key: Some(vec![7; 32]),
+        path: None,
+    };
+    s.put_media(&row).unwrap();
+    assert_eq!(s.media(&hash).unwrap().unwrap(), row);
+
+    // A later read of the same message (no key) must not clear the key, and a
+    // fetched plaintext path survives.
+    s.set_media_path(&hash, "/tmp/object.bin").unwrap();
+    s.put_media(&MediaRow {
+        key: None,
+        path: None,
+        ..row.clone()
+    })
+    .unwrap();
+    let back = s.media(&hash).unwrap().unwrap();
+    assert_eq!(back.key, Some(vec![7; 32]));
+    assert_eq!(back.path.as_deref(), Some("/tmp/object.bin"));
+    assert!(s.media(&[0x43; 32]).unwrap().is_none());
+}
+
+#[test]
+fn v2_database_gains_the_media_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    {
+        // A database written by the release before media existed.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let s = SqliteClientStorage::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 3);
+    s.put_media(&MediaRow {
+        object_hash: [0x44; 32],
+        size: 1,
+        mime: "text/plain".into(),
+        key_blob: vec![0],
+        manifest: vec![0],
+        key: None,
+        path: None,
+    })
+    .unwrap();
+    assert!(s.media(&[0x44; 32]).unwrap().is_some());
+}
+
+#[test]
 fn file_backed_store_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.db");
@@ -201,7 +256,7 @@ fn device_rows_survive_reopen_and_never_step_back() {
 
     // Reopening the file keeps both the row and the backfill marker.
     let s = SqliteClientStorage::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 2);
+    assert_eq!(s.schema_version().unwrap(), 3);
     assert_eq!(s.meta(&marker).unwrap().unwrap(), vec![1]);
     let rows = s.room_device_rows(&room).unwrap();
     assert_eq!(rows.len(), 1);

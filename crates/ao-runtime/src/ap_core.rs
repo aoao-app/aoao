@@ -26,10 +26,11 @@ use crate::join;
 use crate::room_store::RoomStore;
 use crate::transport::Wire;
 use crate::wire::{
-    self, Challenge, Credential, CredentialReply, ErrorReply, Frame, Hello, Join, JoinReply,
-    PeerEnvelope, PeerQuery, PeerReply, PendingJoinRow, PendingJoins, PendingJoinsReply, Proof,
-    Pull, PullAck, PullAckReply, PullReply, Push, PushAck, Range, Reconcile, ReconcileReply,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
+    self, BlobGet, BlobPut, BlobReply, Challenge, Credential, CredentialReply, ErrorReply, Frame,
+    Hello, Join, JoinReply, PeerEnvelope, PeerQuery, PeerReply, PendingJoinRow, PendingJoins,
+    PendingJoinsReply, Proof, Pull, PullAck, PullAckReply, PullReply, Push, PushAck, Range,
+    Reconcile, ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync,
+    RoomSyncReply, Ticket,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -1380,6 +1381,45 @@ impl ApCore {
         self.peer_query(auth, query)
     }
 
+    /// Store one media object (§9.3). The bytes are opaque: the address is
+    /// over the plaintext, so the access point cannot check it and must not
+    /// try. Re-uploading an address never replaces stored bytes.
+    fn blob_put(&mut self, put: &BlobPut) -> Result<Vec<u8>, u8> {
+        let Some(store) = self.storage.clone() else {
+            return Err(ErrorCode::NotAttached.as_u8());
+        };
+        let now = self.now();
+        store
+            .put_blob(&put.object_hash, &put.body, now)
+            .map_err(|_| ErrorCode::QuotaExceeded.as_u8())?;
+        BlobReply {
+            object_hash: put.object_hash,
+            body: Vec::new(),
+        }
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Serve one media object by address. An unknown address answers
+    /// `0x14 BLOB_HASH_MISMATCH`, the only failure a reader can act on.
+    fn blob_get(&mut self, get: &BlobGet) -> Result<Vec<u8>, u8> {
+        let Some(store) = self.storage.clone() else {
+            return Err(ErrorCode::NotAttached.as_u8());
+        };
+        let body = store
+            .blob(&get.object_hash)
+            .map_err(|_| ErrorCode::QuotaExceeded.as_u8())?
+            .ok_or(ErrorCode::BlobHashMismatch.as_u8())?;
+        BlobReply {
+            object_hash: get.object_hash,
+            body,
+        }
+        .to_frame()
+        .and_then(|f| f.encode())
+        .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
     pub fn attach(
         &mut self,
         att: &Attachment,
@@ -2146,6 +2186,20 @@ impl ApCore {
             },
             wire::PEER_QUERY => match PeerQuery::from_frame(&frame) {
                 Ok(q) => match self.peer_query_limited(auth, &q) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::BLOB_PUT => match BlobPut::from_frame(&frame) {
+                Ok(p) => match self.blob_put(&p) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::BLOB_GET => match BlobGet::from_frame(&frame) {
+                Ok(g) => match self.blob_get(&g) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

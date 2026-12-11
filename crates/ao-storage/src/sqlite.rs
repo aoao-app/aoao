@@ -30,6 +30,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
         3,
         include_str!("../migrations/sqlite/0003_join_pending.sql"),
     ),
+    (4, include_str!("../migrations/sqlite/0004_media_blobs.sql")),
 ];
 
 pub struct SqliteStorage {
@@ -782,6 +783,31 @@ impl Storage for SqliteStorage {
         )?;
         tx.commit()?;
         Ok(next)
+    }
+
+    fn put_blob(&self, object_hash: &Key32, body: &[u8], stored_at: u64) -> Result<()> {
+        self.write().execute(
+            "INSERT INTO media_blobs (object_hash, body, size, stored_at) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (object_hash) DO NOTHING",
+            params![
+                object_hash.as_slice(),
+                body,
+                body.len() as i64,
+                stored_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn blob(&self, object_hash: &Key32) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT body FROM media_blobs WHERE object_hash = ?1",
+                params![object_hash.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {

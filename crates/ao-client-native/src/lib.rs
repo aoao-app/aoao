@@ -1,6 +1,7 @@
 //! Native host wiring: open a client backed by SQLite, iroh/HTTP and files.
 
 pub mod keystore;
+pub mod objects;
 pub mod storage;
 pub mod transport;
 pub mod worker;
@@ -14,6 +15,7 @@ use ao_client_core::{Client, Deps};
 use ed25519_dalek::SigningKey;
 
 pub use keystore::FileKeystore;
+pub use objects::FileObjects;
 pub use storage::SqliteClientStorage;
 pub use transport::NativeTransport;
 pub use worker::{Backoff, Snapshot, Worker};
@@ -79,19 +81,23 @@ impl From<std::io::Error> for NativeError {
 }
 
 /// Open the client at `db_path` with keys under `keys_dir`. Seeds are created
-/// on first run; the transport reuses the device key so §3.2 holds.
+/// on first run; the transport reuses the device key so §3.2 holds. Plaintext
+/// media objects live in a `media/` directory beside the database.
 pub fn open_native(db_path: &Path, keys_dir: &Path) -> Result<Client, NativeError> {
     let keystore = Arc::new(FileKeystore::open(keys_dir)?);
     let device_seed = ensure_seed(keystore.as_ref(), "device")?;
     let device = SigningKey::from_bytes(&device_seed);
     let transport = Arc::new(NativeTransport::new(&device)?);
     let storage = Arc::new(SqliteClientStorage::open(db_path)?);
+    let media_dir = db_path.parent().unwrap_or(Path::new(".")).join("media");
+    let objects = Arc::new(FileObjects::open(media_dir)?);
     Ok(Client::open(Deps {
         storage,
         keystore,
         transport,
         clock: Arc::new(SystemClock),
         random: Arc::new(OsRandom),
+        objects,
     })?)
 }
 

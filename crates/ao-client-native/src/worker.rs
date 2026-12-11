@@ -335,7 +335,9 @@ mod tests {
     use super::*;
 
     fn test_client() -> Client {
-        use ao_client_memory::{CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport};
+        use ao_client_memory::{
+            CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
+        };
         let ks = MemKeystore::new();
         ks.preload("identity", &[7u8; 32]);
         ks.preload("device", &[0x87u8; 32]);
@@ -345,6 +347,7 @@ mod tests {
             transport: Arc::new(MemTransport::new()),
             clock: Arc::new(FixedClock::new(1_700_000_000)),
             random: Arc::new(CounterRandom::new()),
+            objects: Arc::new(MemObjects::new()),
         })
         .expect("client")
     }

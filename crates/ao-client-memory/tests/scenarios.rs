@@ -9,7 +9,7 @@ use ao_client_core::{
     Client, ClientError, CoreEvent, Deps, JoinState, Keystore, SendState, SessionState,
 };
 use ao_client_memory::{
-    set_peer, CounterRandom, FixedClock, MemKeystore, MemStorage, MemTransport,
+    set_peer, CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
 };
 use ao_core::event::{Event, EVENT_VERSION};
 use ao_core::hint::EndpointHint;
@@ -52,6 +52,7 @@ fn new_client(rig: &Rig, tag: u8) -> (Client, Arc<MemStorage>) {
         transport: rig.transport.clone(),
         clock: rig.clock.clone(),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .unwrap();
     (client, storage)
@@ -326,6 +327,7 @@ fn mls_group_survives_reopen() {
         transport: rig.transport.clone(),
         clock: rig.clock.clone(),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .unwrap();
     assert!(b2.has_group(&room_id));
@@ -827,6 +829,7 @@ fn identity_and_device_are_stable_across_reopen() {
         transport: rig.transport.clone(),
         clock: rig.clock.clone(),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     };
     let first = Client::open(deps()).unwrap();
     let member = first.member();
@@ -1046,6 +1049,7 @@ fn new_client_with_device(
         transport: rig.transport.clone(),
         clock: rig.clock.clone(),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .unwrap();
     (client, storage)
@@ -1778,6 +1782,7 @@ fn client_with_storage(
         transport: rig.transport.clone(),
         clock: rig.clock.clone(),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .unwrap()
 }
@@ -2080,6 +2085,7 @@ fn client_with_keystore(
         transport: rig.transport.clone(),
         clock: rig.clock.clone(),
         random: Arc::new(CounterRandom::new()),
+        objects: Arc::new(MemObjects::new()),
     })
     .unwrap();
     (client, storage, ks)
@@ -2183,4 +2189,97 @@ fn recovery_import_refuses_a_device_that_already_has_identity_data() {
     // The refusal must not have touched the identity in use.
     assert_eq!((b.member(), b.device_id()), before);
     assert_eq!(b.room_pull(room_id, NOW + 1).unwrap().applied, 0);
+}
+
+// ---- media (§9) -----------------------------------------------------------
+
+#[test]
+fn media_direct_roundtrip_uses_the_local_cache_on_the_second_fetch() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 21);
+    let (mut b, _) = new_client(&rig, 22);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let hash = ao_core::object_hash(&bytes);
+    let sent = a
+        .send_media(
+            ao_client_core::MediaTarget::Peer(b.member()),
+            &bytes,
+            "image/png",
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+
+    // B only learns the manifest from the message; before that there is
+    // nothing to fetch from.
+    assert!(b.fetch_media(&hash).is_err());
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    let fetched = b.fetch_media(&hash).unwrap();
+    assert_eq!(fetched, bytes);
+    let gets = rig.transport.blob_gets();
+    assert!(gets > 0, "the first fetch must ask an access point");
+
+    assert_eq!(b.fetch_media(&hash).unwrap(), bytes);
+    assert_eq!(
+        rig.transport.blob_gets(),
+        gets,
+        "the second fetch must hit the local cache, not the network"
+    );
+
+    // The sender keeps its own plaintext and needs no fetch either.
+    assert_eq!(a.fetch_media(&hash).unwrap(), bytes);
+    assert_eq!(rig.transport.blob_gets(), gets);
+}
+
+#[test]
+fn media_in_a_room_roundtrips_and_the_message_carries_a_manifest() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 23);
+    let (mut b, _) = new_client(&rig, 24);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xa5; 32]);
+    let room_id = a
+        .create_room(treaty, &[AP1.to_vec(), AP2.to_vec()], NOW)
+        .unwrap()
+        .room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+
+    let bytes = b"room media bytes".repeat(1_000);
+    let hash = ao_core::object_hash(&bytes);
+    let sent = a
+        .send_media(
+            ao_client_core::MediaTarget::Room(room_id),
+            &bytes,
+            "text/plain",
+            NOW + 1,
+        )
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+
+    let pulled = b.room_pull(room_id, NOW + 2).unwrap();
+    assert_eq!(pulled.applied, 1);
+    assert_eq!(pulled.decrypted, 1);
+    assert_eq!(b.fetch_media(&hash).unwrap(), bytes);
+
+    // The sealed message carries the manifest, not the object bytes.
+    let msgs = b.room_messages(room_id, 10).unwrap();
+    let last = msgs.last().unwrap();
+    assert_eq!(last.kind, ao_client_core::client::KIND_MESSAGE);
+    let content = ao_core::media::ContentPayload::from_bytes(&last.body);
+    let manifest = content.manifest.as_ref().expect("manifest in the message");
+    assert_eq!(manifest.object_hash, hash);
+    assert_eq!(manifest.size, bytes.len() as u64);
+    assert!(manifest
+        .sources
+        .iter()
+        .all(|s| s.kind == ao_core::media::SOURCE_DELEGATE));
+    assert!(last.body.len() < bytes.len());
 }

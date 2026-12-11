@@ -327,6 +327,15 @@ pub trait Storage: Send + Sync {
         now: u64,
     ) -> Result<u64>;
 
+    // ---- media (§9.3) ----------------------------------------------------
+
+    /// Store one media object under its content address. First write wins:
+    /// the address is content-defined, so a re-upload must not replace bytes.
+    fn put_blob(&self, object_hash: &Key32, body: &[u8], stored_at: u64) -> Result<()>;
+
+    /// The stored object, or `None` when this access point does not hold it.
+    fn blob(&self, object_hash: &Key32) -> Result<Option<Vec<u8>>>;
+
     // ---- meta ------------------------------------------------------------
 
     fn meta(&self, key: &str) -> Result<Option<Vec<u8>>>;

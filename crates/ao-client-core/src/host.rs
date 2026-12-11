@@ -8,8 +8,8 @@ use std::fmt;
 
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull,
-    PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins,
+    PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
 };
 
 pub type Key32 = [u8; 32];
@@ -110,6 +110,24 @@ pub struct OutboxRow {
     pub room: Option<Key32>,
 }
 
+/// One media object this client knows about (§9): the manifest identity, the
+/// wrapped object key it received with the message, and the local plaintext
+/// locator once fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaRow {
+    pub object_hash: Key32,
+    pub size: u64,
+    pub mime: String,
+    /// `ao_core::media::wrap_object_key` output: epoch, nonce, wrapped key.
+    pub key_blob: Vec<u8>,
+    /// Raw manifest CBOR, so a fetch can walk its sources.
+    pub manifest: Vec<u8>,
+    /// Object key, once this client could unwrap it.
+    pub key: Option<Vec<u8>>,
+    /// `Objects` locator for the plaintext, once fetched.
+    pub path: Option<String>,
+}
+
 /// Client-side persistence. Raw CBOR everywhere; verification never reads a
 /// column. Event rows are append-only (`put_event` must refuse overwrites).
 pub trait Storage: Send + Sync {
@@ -206,6 +224,18 @@ pub trait Storage: Send + Sync {
         expires_at: u64,
     ) -> Result<()>;
     fn credential(&self, kind: &str, member: &Key32) -> Result<Option<(Vec<u8>, u64)>>;
+
+    // ---- media (§9) ------------------------------------------------------
+
+    /// Record one object's manifest and key. A row that already carries a key
+    /// or a local path keeps them: re-reading the same message must not lose
+    /// a fetched object.
+    fn put_media(&self, row: &MediaRow) -> Result<()>;
+
+    fn media(&self, object_hash: &Key32) -> Result<Option<MediaRow>>;
+
+    /// Point one media row at its plaintext locator after a successful fetch.
+    fn set_media_path(&self, object_hash: &Key32, path: &str) -> Result<()>;
 }
 
 /// Secret storage. The core asks for 32-byte seeds and constructs its own
@@ -214,6 +244,14 @@ pub trait Keystore: Send + Sync {
     fn load(&self, name: &str) -> Result<Option<Vec<u8>>>;
     fn store(&self, name: &str, secret: &[u8]) -> Result<()>;
     fn delete(&self, name: &str) -> Result<()>;
+}
+
+/// Local plaintext objects (§9): the core decides what to keep, the host
+/// decides where. A locator is opaque to the core — a filesystem path on
+/// desktop, an in-memory key in tests.
+pub trait Objects: Send + Sync {
+    fn put(&self, object_hash: &Key32, plaintext: &[u8]) -> Result<String>;
+    fn get(&self, locator: &str) -> Result<Option<Vec<u8>>>;
 }
 
 /// One access point as seen by a transport: opaque bytes plus the hint fields
@@ -339,6 +377,15 @@ pub trait Transport: Send + Sync {
     /// The answer only reports the AP's state; membership follows the owner's
     /// `join_approve` in the room log.
     fn join(&self, ep: &Endpoint, cert: &DeviceCert, join: &Join) -> TransportResult<JoinReply>;
+    /// Upload one media object to an access point (§9.3, frame 32).
+    fn blob_put(&self, ep: &Endpoint, cert: &DeviceCert, put: &BlobPut) -> TransportResult<()>;
+    /// Fetch one media object from an access point (frame 33/34). `Rejected`
+    /// carries `0x14` when the access point does not hold it.
+    fn blob_get(&self, ep: &Endpoint, cert: &DeviceCert, get: &BlobGet)
+        -> TransportResult<Vec<u8>>;
+    /// Fetch an `oss` source (§9.3): a plain HTTP GET of opaque bytes. The core
+    /// verifies the object hash before trusting them.
+    fn fetch_url(&self, url: &str) -> TransportResult<Vec<u8>>;
 }
 
 /// Unix seconds. Tests use a settable clock; the core never calls `SystemTime`.

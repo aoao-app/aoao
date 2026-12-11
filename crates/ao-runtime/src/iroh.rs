@@ -29,21 +29,26 @@ use tokio::task::JoinHandle;
 
 use crate::ap_core::{self, ApCore, RequestReply};
 use crate::transport::{
-    hello_bytes, parse_credential_reply, parse_join_reply, parse_peer_reply,
-    parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply, parse_push_reply,
-    parse_reconcile_reply, parse_room_ack, parse_room_head_reply, parse_room_sync_reply,
-    PushOutcome, RoomAck, Wire,
+    hello_bytes, parse_blob_put_reply, parse_blob_reply, parse_credential_reply, parse_join_reply,
+    parse_peer_reply, parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply,
+    parse_push_reply, parse_reconcile_reply, parse_room_ack, parse_room_head_reply,
+    parse_room_sync_reply, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    self, Credential, CredentialReply, Frame, Join, JoinReply, PeerEnvelope, PeerQuery,
-    PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
+    self, BlobGet, BlobPut, Credential, CredentialReply, Frame, Join, JoinReply, PeerEnvelope,
+    PeerQuery, PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile,
+    ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
 };
 
 /// One client request/reply exchange is bounded by this many seconds (§2.4).
 /// A half-open QUIC path otherwise hangs until the transport's idle timeout,
 /// which is far longer than any UI cadence.
 pub const REQUEST_TIMEOUT_SECS: u64 = 2;
+
+/// Media objects are bulk transfers, not control frames: a 2 MiB object on a
+/// slow path must not be cut off by the control deadline. Still bounded, so a
+/// half-open path cannot hold the caller.
+pub const BLOB_TIMEOUT_SECS: u64 = 30;
 
 /// Length-prefix one encoded frame for an HTTP response body.
 fn framed(payload: Vec<u8>) -> Vec<u8> {
@@ -94,7 +99,11 @@ impl IrohAp {
         let endpoint = rt
             .block_on(ao_transport::bind_server(
                 secret,
-                &[ao_transport::ALPN_ROOM, ao_transport::ALPN_SESSION],
+                &[
+                    ao_transport::ALPN_ROOM,
+                    ao_transport::ALPN_SESSION,
+                    ao_transport::ALPN_BLOB,
+                ],
                 bind,
             ))
             .map_err(io::Error::other)?;
@@ -702,7 +711,7 @@ impl IrohWire {
             // not outlive a UI cycle when the path is half-open.
             tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
                 let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
-                let conn = self.connection(addr).await?;
+                let conn = self.connection(addr, ao_transport::ALPN_SESSION).await?;
                 let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
                 ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
                 let request = crate::wire::Observe
@@ -754,14 +763,38 @@ impl IrohWire {
         cert: &DeviceCert,
         request: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
+        self.exchange_alpn(endpoint, cert, request, ao_transport::ALPN_SESSION)
+    }
+
+    /// One request/reply on the named ALPN. Media objects travel on
+    /// `ao/blob/0` (§2.3); everything else on `ao/session/0`.
+    fn exchange_alpn(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: Vec<u8>,
+        alpn: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        self.exchange_alpn_timeout(endpoint, cert, request, alpn, REQUEST_TIMEOUT_SECS)
+    }
+
+    /// One request/reply on the named ALPN with an explicit deadline.
+    fn exchange_alpn_timeout(
+        &self,
+        endpoint: &[u8],
+        cert: &DeviceCert,
+        request: Vec<u8>,
+        alpn: &[u8],
+        timeout_secs: u64,
+    ) -> io::Result<Vec<u8>> {
         self.rt.block_on(async {
             let addr = ao_transport::decode_addr(endpoint).map_err(io::Error::other)?;
             let id = *addr.id.as_bytes();
-            let conn = self.connection(addr).await?;
+            let conn = self.connection(addr, alpn).await?;
             // §2.4: one request/reply exchange is bounded. A half-open QUIC
             // path otherwise hangs until the transport's own idle timeout,
             // which is far longer than a UI cycle and would stall the caller.
-            let result = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
+            let result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
                 let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
                 ao_transport::write_frame(&mut send, &hello_bytes(cert)?).await?;
                 ao_transport::write_frame(&mut send, &request).await?;
@@ -773,15 +806,15 @@ impl IrohWire {
                 self.conns
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(id, ao_transport::ALPN_SESSION.to_vec()));
+                    .remove(&(id, alpn.to_vec()));
             }
             result
         })
     }
 
-    /// Reuse a live connection to the same endpoint, or open one.
-    async fn connection(&self, addr: EndpointAddr) -> io::Result<Connection> {
-        let key = (*addr.id.as_bytes(), ao_transport::ALPN_SESSION.to_vec());
+    /// Reuse a live connection to the same endpoint and ALPN, or open one.
+    async fn connection(&self, addr: EndpointAddr, alpn: &[u8]) -> io::Result<Connection> {
+        let key = (*addr.id.as_bytes(), alpn.to_vec());
         {
             let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(conn) = conns.get(&key) {
@@ -793,7 +826,7 @@ impl IrohWire {
         }
         let conn = tokio::time::timeout(
             Duration::from_secs(5),
-            ao_transport::connect(&self.endpoint, addr, ao_transport::ALPN_SESSION),
+            ao_transport::connect(&self.endpoint, addr, alpn),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))?
@@ -985,5 +1018,39 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_join_reply(&frame)
+    }
+
+    fn blob_put(&self, endpoint: &[u8], cert: &DeviceCert, put: &BlobPut) -> io::Result<()> {
+        let req = put
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob put"))?;
+        let reply = self.exchange_alpn_timeout(
+            endpoint,
+            cert,
+            req,
+            ao_transport::ALPN_BLOB,
+            BLOB_TIMEOUT_SECS,
+        )?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_blob_put_reply(&frame)
+    }
+
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+        let req = get
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob get"))?;
+        let reply = self.exchange_alpn_timeout(
+            endpoint,
+            cert,
+            req,
+            ao_transport::ALPN_BLOB,
+            BLOB_TIMEOUT_SECS,
+        )?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_blob_reply(&frame)
     }
 }
