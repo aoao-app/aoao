@@ -7,6 +7,9 @@ import {
   activeSession,
   openDrawer,
   openMenu,
+  pickMedia,
+  sendDroppedPaths,
+  sendPastedFile,
   sendText,
   state,
 } from "../store.js";
@@ -17,6 +20,10 @@ const inputEl = ref(null);
 const text = ref("");
 const showJump = ref(false);
 const swap = ref(false);
+// True while a file from the OS is over the window: the messages area shows
+// where a drop will land.
+const dragging = ref(false);
+let unlistenDrop = [];
 
 const session = computed(() => activeSession.value);
 
@@ -92,10 +99,62 @@ onMounted(() => {
   unregisterComposer = registerComposerFocus(() => {
     inputEl.value?.focus();
   });
+  void listenDrops();
 });
 onBeforeUnmount(() => {
   if (typeof unregisterComposer === "function") unregisterComposer();
+  for (const off of unlistenDrop) {
+    try {
+      off();
+    } catch {
+      /* a listener already gone must not break unmount */
+    }
+  }
+  unlistenDrop = [];
 });
+
+/*
+ * Files dragged in from Explorer come through Tauri's drag events, not DOM
+ * drop: the shell holds the real path, which is what `send_media` takes. The
+ * veil only appears while a conversation is open — a drop with nothing selected
+ * has nowhere to go, so it is ignored instead of silently sent.
+ */
+async function listenDrops() {
+  const bus = window.__TAURI__?.event;
+  if (!bus?.listen) return;
+  const offEnter = await bus.listen("tauri://drag-enter", () => {
+    dragging.value = Boolean(state.selection.kind);
+  });
+  const offOver = await bus.listen("tauri://drag-over", () => {
+    dragging.value = Boolean(state.selection.kind);
+  });
+  const offLeave = await bus.listen("tauri://drag-leave", () => {
+    dragging.value = false;
+  });
+  const offDrop = await bus.listen("tauri://drag-drop", (event) => {
+    dragging.value = false;
+    const paths = event?.payload?.paths ?? event?.payload ?? [];
+    if (sendDroppedPaths(paths)) nextTick(scrollToBottom);
+  });
+  unlistenDrop = [offEnter, offOver, offLeave, offDrop].filter((off) => typeof off === "function");
+}
+
+async function attach() {
+  const sent = await pickMedia();
+  if (sent) nextTick(scrollToBottom);
+}
+
+function onPaste(event) {
+  const files = Array.from(event.clipboardData?.items || [])
+    .filter((item) => item.kind === "file" && String(item.type || "").startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (!files.length) return;
+  // The image goes out as an attachment; nothing textual is inserted.
+  event.preventDefault();
+  for (const file of files) void sendPastedFile(file);
+  nextTick(scrollToBottom);
+}
 
 function onScroll() {
   const el = listEl.value;
@@ -142,6 +201,9 @@ function resize() {
 
 <template>
   <section v-if="session" class="chat" aria-label="消息">
+    <div v-if="dragging" class="drop-veil" role="status">
+      <div class="drop-card">{{ T.dropHint }}</div>
+    </div>
     <header class="chat-head">
       <Avatar :name="session.name" :seed="session.id" :size="42" />
       <div class="chat-title">
@@ -202,6 +264,9 @@ function resize() {
     </div>
 
     <form class="composer" @submit.prevent="submit">
+      <button class="attach-btn" type="button" :aria-label="T.attach" :title="T.attach" @click="attach">
+        ＋
+      </button>
       <textarea
         ref="inputEl"
         v-model="text"
@@ -211,6 +276,7 @@ function resize() {
         autocomplete="off"
         @keydown="onKeydown"
         @input="resize"
+        @paste="onPaste"
         @contextmenu="onFieldMenu"
       ></textarea>
       <button class="send" type="submit" :disabled="!text.trim()" aria-label="发送消息">➤</button>

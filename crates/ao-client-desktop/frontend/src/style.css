@@ -2046,3 +2046,219 @@ button:active:not(:disabled) {
     transform: none;
   }
 }
+
+/* ---- attachments ----------------------------------------------------- */
+
+/*
+ * A bubble carries a picture or a file card. Sizes stay bounded: a photo never
+ * pushes the transcript wider than the bubble allows, and the full screen view
+ * is a separate layer.
+ */
+.attach-image {
+  margin: -3px -4px 2px;
+}
+
+.attach-thumb {
+  display: block;
+  padding: 0;
+  border: none;
+  background: none;
+  border-radius: 8px;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.attach-thumb img {
+  display: block;
+  max-width: 280px;
+  max-height: 280px;
+  object-fit: cover;
+}
+
+.attach-placeholder {
+  min-width: 180px;
+  min-height: 96px;
+  padding: 10px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.16);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.attach-placeholder.failed {
+  border-color: rgba(232, 108, 112, 0.5);
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.msg.mine .attach-placeholder {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.attach-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 220px;
+  padding: 4px 2px 2px;
+}
+
+.attach-badge {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--bubble-text);
+  font-size: 11px;
+  text-align: center;
+  line-height: 1.1;
+  padding: 2px;
+  word-break: break-all;
+}
+
+.msg.mine .attach-badge {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--bubble-text-mine);
+}
+
+.attach-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.attach-name {
+  font-size: 14px;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-size {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.attach-actions {
+  flex: none;
+  display: inline-flex;
+  gap: 6px;
+}
+
+.attach-actions button {
+  padding: 4px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--bubble-text);
+  font-size: 12px;
+}
+
+.attach-actions button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.msg.mine .attach-actions button {
+  color: var(--bubble-text-mine);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.attach-state {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.attach-error,
+.msg-error {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--danger);
+  padding: 2px 0 0;
+}
+
+.attach-zoom {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  background: rgba(0, 0, 0, 0.82);
+  animation: fade-in 0.12s ease-out;
+}
+
+.attach-zoom img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+}
+
+.attach-zoom-close {
+  position: absolute;
+  top: 18px;
+  right: 22px;
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.4);
+  color: #fff;
+  font-size: 20px;
+  line-height: 1;
+}
+
+/* Drag veil: the messages area is the drop target. */
+.chat {
+  position: relative;
+}
+
+.drop-veil {
+  position: absolute;
+  inset: 8px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 14px;
+  background: rgba(14, 22, 33, 0.72);
+  pointer-events: none;
+}
+
+.drop-card {
+  padding: 10px 18px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 14px;
+  box-shadow: var(--shadow);
+}
+
+.attach-btn {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.attach-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}

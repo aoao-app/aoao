@@ -6,7 +6,10 @@
  * Query flags: ?empty (fresh install), ?firstrun (first-run server step with a
  * sample nickname), ?stall (snapshot never answers, to test
  * the timeout and connection indicator), ?offline (every call rejects),
- * ?slow=10000 (delay every call).
+ * ?slow=10000 (delay every call), ?mediafail=send (first send_media answers
+ * queued with raw per-target errors, second rejects with the same raw text,
+ * later ones succeed so retry can be exercised), ?mediafail=path
+ * (media_local_path rejects with an IPC timeout).
  */
 
 import { W_EPOCH, W_IS_OWNER, W_OWNER, W_OWNER_IS_ME, W_OWNER_ROLE } from "./terms.js";
@@ -37,6 +40,19 @@ const firstrun =
 const stall = new URL(location.href).searchParams.has("stall");
 const offline = new URL(location.href).searchParams.has("offline");
 const slow = Number(new URL(location.href).searchParams.get("slow") || 0);
+const mediafail = new URL(location.href).searchParams.get("mediafail") || "";
+let mediaSendCalls = 0;
+
+/// A picture for the preview data: an inline SVG so no binary asset is needed.
+const SAMPLE_IMAGE =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200">' +
+      '<rect width="320" height="200" fill="#2b5278"/>' +
+      '<circle cx="160" cy="100" r="52" fill="#4b9ce2"/>' +
+      '<path d="M96 168 L160 96 L224 168 Z" fill="#7ad3a6" opacity="0.7"/>' +
+      "</svg>",
+  );
 
 /** Bound servers: `{hint, ap_id, host, urls}`; only host is rendered. */
 let mockHomeAps = firstrun
@@ -124,6 +140,40 @@ const messages = {
       room: roomOne,
       received_at: now() - 300,
       event_id: hex(33),
+      confirmed: 1,
+    },
+    {
+      writer: ALICE,
+      seq: 7,
+      kind: 0,
+      text: "",
+      attachment: {
+        hash: hex(41),
+        mime: "image/png",
+        size: 2411724,
+        name: "",
+        preview: SAMPLE_IMAGE,
+      },
+      room: roomOne,
+      received_at: now() - 120,
+      event_id: hex(41),
+      confirmed: 2,
+    },
+    {
+      writer: BOB,
+      seq: 8,
+      kind: 0,
+      text: "",
+      attachment: {
+        hash: hex(42),
+        mime: "application/pdf",
+        size: 482103,
+        name: "",
+        preview: "",
+      },
+      room: roomOne,
+      received_at: now() - 90,
+      event_id: hex(42),
       confirmed: 1,
     },
     {
@@ -514,6 +564,92 @@ export function installMock() {
             sentEvents.add(event);
             return sendView(!failed, event);
           }
+          case "send_media": {
+            // Failure fixtures reproduce what the shell really reports: the
+            // first answer is a queued SendOutcome whose `errors` carry
+            // unprintable endpoint labels, the second one rejects with the same
+            // raw text. Both must stay out of the bubble.
+            if (mediafail === "send") {
+              mediaSendCalls += 1;
+              if (mediaSendCalls === 1) {
+                return {
+                  event: hex(150),
+                  state: "queued",
+                  accepted: 0,
+                  attempted: 2,
+                  rejected: [4],
+                  errors: [
+                    "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd: connection refused",
+                    "media upload reached no access point",
+                  ],
+                };
+              }
+              if (mediaSendCalls === 2) {
+                throw new Error(
+                  "media: media upload reached no access point " +
+                    "(\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd: connection refused)",
+                );
+              }
+            }
+            // One row per attachment, in the shape the shell returns: the
+            // picture keeps a preview so the bubble renders without a fetch.
+            const event = hex(160 + sentEvents.size);
+            let mime = String(args.mime || "");
+            if (!mime && args.path) {
+              const ext = String(args.path).split(".").pop().toLowerCase();
+              mime =
+                ext === "png" || ext === "jpg" || ext === "jpeg"
+                  ? "image/png"
+                  : ext === "pdf"
+                    ? "application/pdf"
+                    : "application/octet-stream";
+            }
+            const row = {
+              writer: ME,
+              seq: 0,
+              kind: 0,
+              text: "",
+              attachment: {
+                hash: hex(150 + sentEvents.size),
+                mime,
+                size: Number(args.size) || 0,
+                name: "",
+                preview: mime.startsWith("image/") ? SAMPLE_IMAGE : "",
+              },
+              room: args.kind === "room" ? args.id : null,
+              peer: args.kind === "contact" ? args.id : null,
+              received_at: now(),
+              event_id: event,
+              confirmed: 2,
+            };
+            if (args.kind === "room") {
+              const rows = messages[args.id] || (messages[args.id] = []);
+              row.seq = nextSeq(rows);
+              rows.push(row);
+            } else {
+              row.seq = nextSeq(direct);
+              direct.push(row);
+            }
+            sentEvents.add(event);
+            return sendView(true, event);
+          }
+          case "pick_media":
+            return {
+              path: "C:\\Users\\Public\\Pictures\\sample.png",
+              name: "sample.png",
+              mime: "image/png",
+            };
+          case "media_local_path":
+            if (mediafail === "path") {
+              const err = new Error("IPC timeout");
+              err.timeout = true;
+              throw err;
+            }
+            return args.saveAs
+              ? "C:\\Users\\Public\\Downloads\\aoao.png"
+              : "C:\\Users\\Public\\Pictures\\sample.png";
+          case "open_local":
+            return null;
           case "send_card":
           case "add_member":
           case "announce_device":

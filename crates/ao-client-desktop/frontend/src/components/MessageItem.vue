@@ -12,6 +12,7 @@ import {
   systemText,
 } from "../store.js";
 import { T } from "../terms.js";
+import Attachment from "./Attachment.vue";
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -75,7 +76,9 @@ function onFailClick(event) {
   >
     <div class="bubble">
       <div v-if="showName" class="msg-author">{{ author }}</div>
-      <div class="msg-text">{{ message.text }}</div>
+      <Attachment v-if="message.attachment" :message="message" />
+      <div v-if="message.text" class="msg-text">{{ message.text }}</div>
+      <div v-if="message.error && status === 'failed'" class="msg-error">{{ message.error }}</div>
       <div class="msg-meta">
         <template v-if="mine && status">
           <span v-if="status === 'sending'" class="spinner" role="img" :aria-label="statusText"></span>

@@ -26,16 +26,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ao_client_core::Client;
 use ao_client_native::worker::{Backoff, Maintenance, Worker};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 /// Live connection state for the window.
@@ -87,6 +90,11 @@ const NO_SOURCE_ERROR: &str = "没有服务节点应答";
 struct AppState {
     worker: Arc<Worker>,
     runtime: Arc<Mutex<RuntimeStatus>>,
+    /// Client data directory: `client.db`, `keys/` and the plaintext media
+    /// cache (`media/`) live here. Only files under `media/` may be opened or
+    /// saved by a command, so the window cannot ask the shell to launch an
+    /// arbitrary path.
+    data_dir: PathBuf,
 }
 
 /// One command on the owner thread. Callers are Tauri commands running on the
@@ -124,6 +132,9 @@ struct MessageView {
     seq: u64,
     kind: u64,
     text: String,
+    /// Media carried by this message (§9). `None` for plain text and for the
+    /// system rows a room log also renders.
+    attachment: Option<AttachmentView>,
     room: Option<String>,
     /// Conversation partner of a direct event, `None` for room events and for
     /// scopes this device cannot resolve (see [`direct_peer`]). The transcript
@@ -135,6 +146,31 @@ struct MessageView {
     event_id: String,
     /// Access points that stamped this event (§7.1), shown as "已确认 N 次".
     confirmed: usize,
+}
+
+/// One media object behind a message, as the transcript needs it: an opaque
+/// handle to ask the shell for the plaintext, plus the two display facts
+/// (type and size). The hash never reaches a label — it is only the argument
+/// `media_local_path` takes.
+#[derive(Serialize)]
+struct AttachmentView {
+    hash: String,
+    mime: String,
+    size: u64,
+}
+
+/// Text and optional media of one kind=0 body (§9.1 payload).
+///
+/// The body is a `ContentPayload` map; a message written before media existed
+/// decodes as its own bytes, so both forms land here without a version check.
+fn message_content(payload: &[u8]) -> (String, Option<AttachmentView>) {
+    let content = ao_core::media::ContentPayload::from_bytes(payload);
+    let attachment = content.manifest.as_ref().map(|m| AttachmentView {
+        hash: hex(&m.object_hash),
+        mime: m.mime.clone(),
+        size: m.size,
+    });
+    (content.text, attachment)
 }
 
 #[derive(Serialize)]
@@ -642,6 +678,270 @@ async fn send_message(
     .await
 }
 
+/// Largest file the composer may hand to the shell.
+///
+/// A media object travels in one `BLOB_PUT` frame (§2.4) and a frame tops out
+/// at 8 MiB, so that is the real ceiling: a bigger file would pass the UI and
+/// then fail on the wire. The protocol's own allowance is higher; the gate is
+/// `min` of the two until chunked transfer lands.
+const MAX_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct PickedMedia {
+    path: String,
+    name: String,
+    mime: String,
+}
+
+fn too_large(size: u64) -> String {
+    format!(
+        "文件 {:.1} MB，超过当前版本单文件上限 8 MB",
+        size as f64 / (1024.0 * 1024.0)
+    )
+}
+
+/// Extension of the presentation copy.
+///
+/// The object store keeps content addresses as `.bin`; a file the OS is asked
+/// to open needs the suffix its default application is registered under, and
+/// an `<img>` sniffs better with one. Unknown types stay `.bin`.
+fn media_extension(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or("").trim() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "application/zip" => "zip",
+        "video/mp4" => "mp4",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        _ => "bin",
+    }
+}
+
+/// Best-effort type of a picked file, from its extension. A wrong guess only
+/// changes the presentation copy's suffix and the receiver's bubble; the bytes
+/// and their hash are untouched.
+fn mime_for_path(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("文件")
+        .to_string()
+}
+
+/// Write the plaintext of one object beside the object store as a file the OS
+/// can open: `<media dir>/<hash>.<suffix>`.
+///
+/// Written to a temporary name and renamed, so a half-written file is never
+/// handed to the opener.
+fn write_presentation_file(
+    dir: &Path,
+    object: &[u8; 32],
+    mime: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("媒体目录不可用: {e}"))?;
+    let path = dir.join(format!("{}.{}", hex(object), media_extension(mime)));
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入文件失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("写入文件失败: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Ask the OS for one file to send. The window receives the path and the
+/// display facts only; reading happens in `send_media`.
+#[tauri::command]
+async fn pick_media(app: tauri::AppHandle) -> Result<Option<PickedMedia>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+        .add_filter("所有文件", &["*"])
+        .blocking_pick_file();
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+    if meta.len() > MAX_MEDIA_BYTES {
+        return Err(too_large(meta.len()));
+    }
+    Ok(Some(PickedMedia {
+        name: file_label(&path),
+        mime: mime_for_path(&path),
+        path: path.to_string_lossy().into_owned(),
+    }))
+}
+
+/// Send one file or pasted image to the current conversation.
+///
+/// A picked or dropped file arrives by `path`; a pasted clipboard image has no
+/// filesystem location, so it arrives as base64 `data` with its `mime`. Both
+/// funnel into `Client::send_media` (§9), which encrypts the object, uploads it
+/// to the conversation's access points and publishes the message carrying the
+/// manifest.
+#[tauri::command]
+async fn send_media(
+    state: State<'_, AppState>,
+    kind: String,
+    id: String,
+    path: Option<String>,
+    mime: Option<String>,
+    data: Option<String>,
+) -> Result<SendView, String> {
+    let target = match kind.as_str() {
+        "room" => ao_client_core::MediaTarget::Room(key32(&id)?),
+        "contact" => ao_client_core::MediaTarget::Peer(
+            ao_core::identity::parse_address(&id).map_err(|e| e.to_string())?,
+        ),
+        other => return Err(format!("无法把文件发送到 {other}")),
+    };
+    let (bytes, mime) = match (path.as_deref(), data.as_deref()) {
+        (Some(path), _) if !path.is_empty() => {
+            let path = Path::new(path);
+            let meta = std::fs::metadata(path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+            if meta.len() > MAX_MEDIA_BYTES {
+                return Err(too_large(meta.len()));
+            }
+            let bytes = std::fs::read(path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+            (bytes, mime.unwrap_or_else(|| mime_for_path(path)))
+        }
+        (_, Some(data)) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| format!("粘贴的图片无法读取: {e}"))?;
+            if bytes.len() as u64 > MAX_MEDIA_BYTES {
+                return Err(too_large(bytes.len() as u64));
+            }
+            let mime = mime.ok_or_else(|| "粘贴的内容没有类型".to_string())?;
+            (bytes, mime)
+        }
+        _ => return Err("没有可发送的文件".into()),
+    };
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c
+            .send_media(target, &bytes, &mime, now)
+            .map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+/// Materialise one object as a file the OS can open, and optionally copy it to
+/// a location the user picks (the bubble's "download").
+///
+/// The plaintext comes from `Client::fetch_media` (§9.3): the sender's own copy
+/// when there is one, otherwise the manifest's sources, decrypted and checked
+/// against the object hash. `None` means the save dialog was cancelled.
+#[tauri::command]
+async fn media_local_path(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    hash: String,
+    mime: String,
+    name: Option<String>,
+    save_as: Option<bool>,
+) -> Result<Option<String>, String> {
+    let object = key32(&hash)?;
+    // The suffix is read before `mime` moves into the worker job.
+    let suffix = media_extension(&mime);
+    let dir = state.data_dir.join("media");
+    let path = submit(state.worker.clone(), move |c| {
+        let bytes = c.fetch_media(&object).map_err(|e| e.to_string())?;
+        write_presentation_file(&dir, &object, &mime, &bytes)
+    })
+    .await?;
+
+    if !save_as.unwrap_or(false) {
+        return Ok(Some(path));
+    }
+    // "Save as": the suggestion is the caller's label with the suffix the type
+    // implies, so the saved file keeps a name a person can read later.
+    let suggestion = match name {
+        Some(name) if !name.trim().is_empty() => {
+            let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&name);
+            format!("{stem}.{suffix}")
+        }
+        _ => format!("aoao.{suffix}"),
+    };
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(suggestion)
+        .blocking_save_file();
+    let Some(target) = picked else {
+        return Ok(None);
+    };
+    let target = target.into_path().map_err(|e| e.to_string())?;
+    std::fs::copy(&path, &target).map_err(|e| format!("保存失败: {e}"))?;
+    Ok(Some(target.to_string_lossy().into_owned()))
+}
+
+/// Open a file this shell materialised, with the OS default application.
+///
+/// Only paths under the client's media directory are accepted: the window may
+/// ask to open what it was given, never an arbitrary path on the machine.
+#[tauri::command]
+async fn open_local(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let dir = state
+        .data_dir
+        .join("media")
+        .canonicalize()
+        .map_err(|e| format!("媒体目录不可用: {e}"))?;
+    let target = Path::new(&path)
+        .canonicalize()
+        .map_err(|e| format!("文件不存在: {e}"))?;
+    if !target.starts_with(&dir) {
+        return Err("只能打开会话里的文件".into());
+    }
+    tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|e| format!("无法打开文件: {e}"))
+}
+
 #[tauri::command]
 async fn send_card(state: State<'_, AppState>, to: String) -> Result<SendView, String> {
     let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
@@ -958,6 +1258,7 @@ async fn recent_messages(
                 } else {
                     direct_peer(c, &decoded.event, me)
                 };
+                let (text, attachment) = message_content(&decoded.event.payload);
                 Some(MessageView {
                     // The author identity, not the signing device: a transcript
                     // names people, and `isMine`/avatar lookup key on the member
@@ -966,7 +1267,8 @@ async fn recent_messages(
                     writer: ao_core::identity::address(&direct_author(&decoded.event)),
                     seq: row.seq,
                     kind: row.kind,
-                    text: String::from_utf8_lossy(&decoded.event.payload).into_owned(),
+                    text,
+                    attachment,
                     room: row.room.map(|r| hex(&r)),
                     peer: peer.map(|p| ao_core::identity::address(&p)),
                     received_at: row.received_at,
@@ -1121,13 +1423,13 @@ async fn room_send(
     let room = key32(&room_id)?;
     submit(state.worker.clone(), move |c| {
         let now = c.now();
+        // kind=0 bodies are a content map (§9.1) even for plain text: one shape
+        // for the transcript to read, whether or not an attachment rides along.
+        let payload = ao_core::media::ContentPayload::text(&text)
+            .to_bytes()
+            .map_err(|e| e.to_string())?;
         let out = c
-            .room_send(
-                room,
-                ao_client_core::client::KIND_MESSAGE,
-                text.into_bytes(),
-                now,
-            )
+            .room_send(room, ao_client_core::client::KIND_MESSAGE, payload, now)
             .map_err(|e| e.to_string())?;
         Ok(SendView {
             event: hex(&out.event_id),
@@ -1181,25 +1483,29 @@ async fn room_messages(
             // system rows a room log carries (treaty update, join approval,
             // rejection, device declaration).
             .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
-            .map(|m| MessageView {
-                // Name the author identity, not the signing device: a room
-                // transcript must not show a per-device key as the sender, and
-                // "is this mine" is decided on the identity (§4.3).
-                writer: ao_core::identity::address(if m.author == [0u8; 32] {
-                    &m.writer
-                } else {
-                    &m.author
-                }),
-                seq: m.seq,
-                kind: m.kind,
-                text: String::from_utf8_lossy(&m.body).into_owned(),
-                room: Some(hex(&room)),
-                peer: None,
-                // The transcript shows no per-message time: 0 means "no
-                // per-message timestamp", and ordering comes from seq alone.
-                received_at: 0,
-                event_id: hex(&m.event_id),
-                confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
+            .map(|m| {
+                let (text, attachment) = message_content(&m.body);
+                MessageView {
+                    // Name the author identity, not the signing device: a room
+                    // transcript must not show a per-device key as the sender, and
+                    // "is this mine" is decided on the identity (§4.3).
+                    writer: ao_core::identity::address(if m.author == [0u8; 32] {
+                        &m.writer
+                    } else {
+                        &m.author
+                    }),
+                    seq: m.seq,
+                    kind: m.kind,
+                    text,
+                    attachment,
+                    room: Some(hex(&room)),
+                    peer: None,
+                    // The transcript shows no per-message time: 0 means "no
+                    // per-message timestamp", and ordering comes from seq alone.
+                    received_at: 0,
+                    event_id: hex(&m.event_id),
+                    confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
+                }
             })
             .collect())
     })
@@ -1991,6 +2297,11 @@ fn main() {
         // Windows toasts. Desktop needs no permission prompt; the capability
         // still carries `notification:default` for the web-facing commands.
         .plugin(tauri_plugin_notification::init())
+        // Native file picker / save dialog and the OS "open with" action. Both
+        // are driven from Rust commands, so the window gains no filesystem
+        // permission of its own.
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app
                 .path()
@@ -2008,6 +2319,7 @@ fn main() {
             app.manage(AppState {
                 worker: worker.clone(),
                 runtime: runtime.clone(),
+                data_dir: dir,
             });
 
             // The window was created hidden so WebView2's white first paint
@@ -2113,6 +2425,10 @@ fn main() {
             list_contacts,
             send_message,
             send_card,
+            pick_media,
+            send_media,
+            media_local_path,
+            open_local,
             add_member,
             remove_member,
             accept_invite,

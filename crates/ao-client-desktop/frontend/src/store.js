@@ -692,6 +692,7 @@ function lastFor(kind, id) {
 function previewOf(message) {
   if (!message) return "还没有消息";
   if (message.kind !== 0) return systemText(message);
+  if (message.attachment) return T.mediaPreview(message.attachment.mime);
   return String(message.text || "").replace(/\s+/g, " ").slice(0, 80);
 }
 
@@ -997,6 +998,8 @@ export function closeDialog() {
 
 let localSeq = 0;
 
+/// One optimistic bubble. Media reuses the same shape so the three-state
+/// footer (sending / delivered / failed) needs no second implementation.
 function makeLocal(text, kind, id) {
   const now = Math.floor(Date.now() / 1000);
   return reactive({
@@ -1004,6 +1007,7 @@ function makeLocal(text, kind, id) {
     seq: 0,
     kind: 0,
     text,
+    attachment: null,
     room: kind === "room" ? id : null,
     peer: kind === "contact" ? id : null,
     received_at: now,
@@ -1014,7 +1018,16 @@ function makeLocal(text, kind, id) {
   });
 }
 
+/// Why a send failed, in words a person can act on. The shell's raw media
+/// errors carry per-target endpoint labels (unprintable bytes) and client
+/// errors, so the bubble shows a fixed line and the detail goes to the console.
+function mediaFailure(error) {
+  if (error?.timeout) return T.mediaSendSlow;
+  return T.mediaSendFailed;
+}
+
 async function deliver(message, kind, id) {
+  if (message.attachment) return deliverMedia(message, kind, id);
   try {
     const out =
       kind === "room"
@@ -1034,6 +1047,45 @@ async function deliver(message, kind, id) {
   }
 }
 
+/*
+ * Media send. The shell uploads the object and publishes the message in one
+ * call; `pending` keeps what was handed in (a path or pasted bytes), so "retry"
+ * re-sends the same file instead of asking the user to pick it again.
+ */
+async function deliverMedia(message, kind, id) {
+  const pending = message.pending || {};
+  try {
+    const out = await call("send_media", {
+      kind,
+      id,
+      path: pending.path || null,
+      mime: message.attachment?.mime || pending.mime || null,
+      data: pending.data || null,
+    });
+    if (out.event) message.event_id = out.event;
+    message.status = out.accepted > 0 && out.state !== "queued" ? "delivered" : "failed";
+    state.sendResults[message.event_id] = out;
+    if (message.status === "failed") {
+      // Raw per-target failures (endpoint labels, client errors) never reach the
+      // bubble; they are kept for support in the console.
+      console.warn("[media] send not accepted", out.errors || out);
+      message.error = T.mediaSendFailed;
+      toast(T.mediaSendFailedHint, "error");
+    } else {
+      markRead(kind, id);
+      // The row now exists in storage: reloading replaces the placeholder with
+      // the message that carries its attachment handle, so a picture shows its
+      // own thumbnail from the local copy.
+      void loadMessages();
+    }
+  } catch (error) {
+    console.warn("[media] send failed", error);
+    message.status = "failed";
+    message.error = mediaFailure(error);
+    toast(message.error, "error");
+  }
+}
+
 export function sendText(text) {
   const value = String(text || "").trim();
   if (!value) return false;
@@ -1046,13 +1098,132 @@ export function sendText(text) {
   return true;
 }
 
+/// Largest file the composer will hand to the shell. A media object is one
+/// `BLOB_PUT` frame (§2.4) and a frame tops out at 8 MiB, so a bigger file would
+/// pass the UI and then fail on the wire; the shell enforces the same ceiling.
+/// Chunked transfer is what would lift this.
+const MEDIA_LIMIT_BYTES = 8 * 1024 * 1024;
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk));
+  }
+  return btoa(binary);
+}
+
+/// Send one attachment to the current conversation.
+///
+/// `path` is a file the OS picker or a drop handed over; `data` is base64 for a
+/// pasted clipboard image (a paste has no path). `preview` is an object URL the
+/// bubble shows while the message is still local.
+export function sendMedia({ path = "", mime = "", name = "", data = "", size = 0, preview = "" } = {}) {
+  const { kind, id } = state.selection;
+  if (!kind || !id) return false;
+  if (!path && !data) return false;
+  const message = makeLocal("", kind, id);
+  message.attachment = {
+    hash: "",
+    mime: mime || "",
+    size: Number(size) || 0,
+    name: name || "",
+    preview: preview || "",
+    local: true,
+  };
+  message.pending = { path, data, mime };
+  state.optimistic.push(message);
+  state.lastBySession[sessionKey(kind, id)] = message;
+  void deliver(message, kind, id);
+  return true;
+}
+
+/// Attach button: ask the OS for one file, then send it.
+export async function pickMedia() {
+  const { kind, id } = state.selection;
+  if (!kind || !id) return false;
+  let picked;
+  try {
+    picked = await call("pick_media");
+  } catch (error) {
+    console.warn("[media] picker failed", error);
+    toast(T.mediaPickFailed, "error");
+    return false;
+  }
+  if (!picked) return false;
+  return sendMedia({ path: picked.path, name: picked.name, mime: picked.mime });
+}
+
+/// Drop: every path goes through the same `send_media` path as the picker.
+export function sendDroppedPaths(paths) {
+  if (!Array.isArray(paths) || !paths.length || !state.selection.kind) return false;
+  let sent = false;
+  for (const path of paths.slice(0, 8)) {
+    const name = String(path).split(/[\\/]/).pop() || "";
+    sent = sendMedia({ path, name }) || sent;
+  }
+  return sent;
+}
+
+/// Paste: a clipboard image arrives as a File, with no filesystem location.
+export async function sendPastedFile(file) {
+  if (!file) return false;
+  const buffer = await file.arrayBuffer();
+  if (buffer.byteLength > MEDIA_LIMIT_BYTES) {
+    toast(T.mediaTooLarge, "error");
+    return false;
+  }
+  const preview =
+    typeof URL !== "undefined" && URL.createObjectURL ? URL.createObjectURL(file) : "";
+  return sendMedia({
+    data: bytesToBase64(new Uint8Array(buffer)),
+    mime: file.type || "image/png",
+    name: file.name || "",
+    size: buffer.byteLength,
+    preview,
+  });
+}
+
+/// Local path of one object: the shell fetches, decrypts and verifies it, then
+/// hands back a file the OS can open. `saveAs` asks the user where to put a copy.
+export async function mediaPath(attachment, { saveAs = false } = {}) {
+  if (!attachment?.hash) return null;
+  const path = await call("media_local_path", {
+    hash: attachment.hash,
+    mime: attachment.mime || "",
+    name: attachment.name || "",
+    saveAs: Boolean(saveAs),
+  });
+  return path || null;
+}
+
+/// Open a materialised media file with the OS default application.
+export async function openLocal(path) {
+  if (!path) return;
+  await call("open_local", { path });
+}
+
+/// URL an `<img>` can load. The shell serves the media directory through the
+/// asset protocol, so the bytes never round-trip through IPC.
+export function mediaSrc(path) {
+  if (!path) return "";
+  const convert = window.__TAURI__?.core?.convertFileSrc;
+  return typeof convert === "function" ? convert(path) : path;
+}
+
 export function retryMessage(message) {
   if (!message?.local) {
     return sendText(message?.text);
   }
+  // A local bubble knows its own conversation: retrying after switching away
+  // must still go where it was addressed.
+  const kind = message.room ? "room" : message.peer ? "contact" : state.selection.kind;
+  const id = message.room || message.peer || state.selection.id;
+  if (!kind || !id) return false;
   delete state.sendResults[message.event_id];
   message.status = "sending";
-  void deliver(message, state.selection.kind, state.selection.id);
+  message.error = "";
+  void deliver(message, kind, id);
   return true;
 }
 

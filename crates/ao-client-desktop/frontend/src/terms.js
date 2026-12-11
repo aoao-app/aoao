@@ -85,6 +85,58 @@ export const T = {
   // every other member's log. The menu must say what actually happens.
   hideLocal: "仅在本机隐藏",
   retryFailed: "重试",
+  // Media: a picture bubble or a file card. No protocol detail is named here;
+  // the type label is the only format hint a person sees.
+  attach: "发送图片或文件",
+  dropHint: "松手发送到当前会话",
+  mediaLoading: "正在获取…",
+  mediaRetry: "重新获取",
+  mediaFailed: "文件暂时取不到",
+  mediaTooLarge: "文件超过当前版本单文件上限 8 MB",
+  // Send-side failures. The shell reports per-target endpoint labels and client
+  // errors; those stay in the console, the bubble only says what a person can
+  // act on.
+  mediaSendFailed: "文件暂时没发出",
+  mediaSendFailedHint: "文件暂时没发出，点红色感叹号可重试",
+  mediaSendSlow: "文件发送较慢，连接中…",
+  mediaPickFailed: "没能打开文件选择",
+  mediaOpenFailed: "打不开这个文件",
+  mediaPreview: (mime) => `[${T.fileKind(mime)}]`,
+  download: "下载",
+  downloadDone: "已保存",
+  openWith: "打开",
+  imageAlt: "图片",
+  previewClose: "关闭",
+  fileKind: (mime) => {
+    const type = String(mime || "").split(";")[0].trim().toLowerCase();
+    if (type.startsWith("image/")) return "图片";
+    if (type.startsWith("video/")) return "视频";
+    if (type.startsWith("audio/")) return "音频";
+    if (type === "application/pdf") return "PDF 文档";
+    if (/zip|compressed|tar|rar|7z/.test(type)) return "压缩包";
+    if (/spreadsheet|ms-excel|csv/.test(type)) return "表格";
+    if (/word|document|presentation|powerpoint/.test(type)) return "文档";
+    return "文件";
+  },
+  fileBadge: (mime) => {
+    const type = String(mime || "").split(";")[0].trim().toLowerCase();
+    if (type === "application/pdf") return "PDF";
+    if (type.startsWith("image/")) return "IMG";
+    if (type.startsWith("video/")) return "VID";
+    if (type.startsWith("audio/")) return "AUD";
+    if (/zip|compressed|tar|rar|7z/.test(type)) return "ZIP";
+    if (/spreadsheet|ms-excel|csv/.test(type)) return "XLS";
+    if (/word|document/.test(type)) return "DOC";
+    if (/presentation|powerpoint/.test(type)) return "PPT";
+    return "FILE";
+  },
+  fileSize: (bytes) => {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  },
   sectionProfile: "我的资料",
   sectionCard: "我的名片",
   sectionDevices: "设备",
