@@ -554,6 +554,8 @@ export function installMock() {
             return "/tmp/aoao/exports/room-history.json";
           case "app_data_dir":
             return "/tmp/aoao/app-data";
+          case "open_data_dir":
+            return "/tmp/aoao/app-data";
           default:
             throw new Error(`mock: ${cmd} not implemented`);
         }

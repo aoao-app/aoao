@@ -14,6 +14,7 @@ import {
   loadHomeAps,
   localOnlyMode,
   myCard,
+  openDataDir,
   openDialog,
   openMenu,
   prefs,
@@ -156,6 +157,22 @@ async function loadBackup() {
     // A silent failure looks like a dead button: always say something.
     backupError.value = String(e?.message || e || "读取失败");
     toast(`读取备份位置失败：${backupError.value}`, "error");
+  } finally {
+    backupBusy.value = false;
+  }
+}
+
+/// The path is already on screen; this button's job is to take the user there.
+async function openBackupDir() {
+  if (backupBusy.value) return;
+  backupBusy.value = true;
+  backupError.value = "";
+  try {
+    const path = await openDataDir();
+    if (path) backupPath.value = String(path);
+  } catch (e) {
+    backupError.value = String(e?.message || e || "打开失败");
+    toast(`打开备份目录失败：${backupError.value}`, "error");
   } finally {
     backupBusy.value = false;
   }
@@ -365,8 +382,8 @@ watch(
             </button>
           </div>
           <div v-if="backupError" class="note danger" role="alert">{{ backupError }}</div>
-          <button class="ghost" :disabled="backupBusy" @click="loadBackup">
-            {{ backupBusy ? "读取中…" : "查看备份位置" }}
+          <button class="ghost" :disabled="backupBusy" @click="openBackupDir">
+            {{ backupBusy ? T.backupOpening : T.backupOpen }}
           </button>
           <p v-if="backupPath && !backupError" class="muted small">
             退出应用后再复制上面的目录，密钥文件就在其中。

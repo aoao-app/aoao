@@ -90,6 +90,8 @@ export const T = {
   sectionDevices: "设备",
   sectionNotifications: "通知",
   sectionBackup: "备份与恢复",
+  backupOpen: "打开备份目录",
+  backupOpening: "打开中…",
   sectionAdvanced: "高级",
   sectionAbout: "关于",
   connectionOnline: "在线",

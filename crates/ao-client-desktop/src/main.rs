@@ -1617,6 +1617,30 @@ async fn app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Reveal the app data directory in the platform file manager. The backup page
+/// already prints the path; this is the "take me there" action behind it.
+#[tauri::command]
+async fn open_data_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let path = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    // A first launch may ask before the client created its database.
+    std::fs::create_dir_all(&path).map_err(|e| format!("无法创建应用数据目录：{e}"))?;
+    open_in_file_manager(&path).map_err(|e| format!("无法打开文件管理器：{e}"))?;
+    Ok(path.display().to_string())
+}
+
+fn open_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
 /// Write the room's public, signed history to a JSON file under the app data
 /// directory. No key material is included: treaty and event bytes only.
 #[tauri::command]
@@ -2118,6 +2142,7 @@ fn main() {
             home_ap_view,
             contact_detail,
             app_data_dir,
+            open_data_dir,
             export_room,
             outbox_len,
             pending_joins,

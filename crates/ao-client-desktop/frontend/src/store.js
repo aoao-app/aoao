@@ -1338,6 +1338,11 @@ export async function appDataDir() {
   return call("app_data_dir");
 }
 
+/// Reveal the app data directory in Explorer/Finder. Returns the path shown.
+export async function openDataDir() {
+  return call("open_data_dir");
+}
+
 export async function syncNow() {
   const results = await Promise.allSettled([call("tick_now"), call("pull_now")]);
   void refresh();
