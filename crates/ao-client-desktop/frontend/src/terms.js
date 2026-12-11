@@ -50,6 +50,17 @@ export const T = {
   apAdd: "添加",
   apEmpty: "还没有添加服务地址，添加后才能收发消息。",
   apAddressInvalid: "请填写英文域名，例如 home-lab.aoao.app",
+  // The server field is a picker and a free-text input at once.
+  apPickToggle: "选择服务地址",
+  apPickHint: "可从常用地址中选择，也可以直接输入域名。",
+  apRemoveTitle: "移除服务节点",
+  apRemoveLead: (host) => `不再通过 ${host} 收发消息？`,
+  apRemoveNote: "移除后会先通知该节点迁移，再把它从服务列表中删除。历史消息不会被删除。",
+  apRemoveLastNote: "这是最后一个服务节点。移除后只能查看已有消息，直到添加新的服务节点。",
+  apRemoveDone: "已移除。",
+  apRemoveLastDone: "已移除。当前只能查看已有消息，添加服务节点后恢复收发。",
+  apOfflineBanner: "当前没有服务节点，只能查看已有消息。",
+  apOfflineAction: "添加服务节点",
   // Onboarding: an identity that already exists elsewhere arrives as a code,
   // so a second device never starts by inventing a new identity.
   recoveryEntry: "已有身份？用恢复码登录",

@@ -2,12 +2,14 @@
 import { computed, ref } from "vue";
 import Avatar from "./Avatar.vue";
 import {
+  apDomainChoices,
   bindHomeAp,
   importIdentity,
   needsApBinding,
   saveProfile,
   state,
 } from "../store.js";
+import ApPicker from "./ApPicker.vue";
 import { T } from "../terms.js";
 
 /*
@@ -95,16 +97,16 @@ async function submitRecovery() {
 
       <label class="field">
         <span>{{ T.apLabel }}</span>
-        <input
+        <ApPicker
           v-model="domain"
-          data-autofocus
+          :options="apDomainChoices"
           :placeholder="T.apPlaceholder"
           :aria-label="T.apLabel"
-          autocomplete="url"
-          spellcheck="false"
+          :invalid="Boolean(apError)"
           :disabled="apBusy"
         />
       </label>
+      <p class="muted small">{{ T.apPickHint }}</p>
       <p class="muted small">{{ T.apHelp }}</p>
 
       <div v-if="apError" class="note danger" role="alert">{{ apError }}</div>

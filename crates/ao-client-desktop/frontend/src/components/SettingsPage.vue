@@ -1,16 +1,20 @@
 <script setup>
 import { computed, reactive, ref, watch } from "vue";
 import Avatar from "./Avatar.vue";
+import ApPicker from "./ApPicker.vue";
 import { T } from "../terms.js";
 import {
   appDataDir,
+  apDomainChoices,
   attachServiceNode,
   closeSettings,
   copy,
   exportHistory,
   loadDevices,
   loadHomeAps,
+  localOnlyMode,
   myCard,
+  openDialog,
   openMenu,
   prefs,
   roomName,
@@ -46,6 +50,7 @@ const devices = ref([]);
 const devicesLoading = ref(false);
 const backupPath = ref("");
 const backupError = ref("");
+const backupBusy = ref(false);
 const nodeDomain = ref("");
 const nodesLoaded = ref(false);
 const nodesBusy = ref(false);
@@ -140,11 +145,19 @@ async function loadNodes() {
 }
 
 async function loadBackup() {
+  if (backupBusy.value) return;
+  backupBusy.value = true;
+  backupError.value = "";
   try {
-    backupPath.value = await appDataDir();
-    backupError.value = "";
+    const path = await appDataDir();
+    if (!path) throw new Error("后端没有返回应用数据目录");
+    backupPath.value = String(path);
   } catch (e) {
-    backupError.value = String(e);
+    // A silent failure looks like a dead button: always say something.
+    backupError.value = String(e?.message || e || "读取失败");
+    toast(`读取备份位置失败：${backupError.value}`, "error");
+  } finally {
+    backupBusy.value = false;
   }
 }
 
@@ -191,6 +204,16 @@ async function runExport() {
 
 function setMute(roomId) {
   toggleMuteRoom(roomId);
+}
+
+/// Removing a server is a two-step action: the dialog explains the consequence
+/// (especially for the last node) before the shell drops it.
+function askRemoveNode(node) {
+  openDialog("remove-service-node", {
+    hint: node.hint,
+    host: nodeAddress(node) || node.ap_id,
+    last: state.homeAps.length <= 1,
+  });
 }
 
 function loadSection(id) {
@@ -342,7 +365,12 @@ watch(
             </button>
           </div>
           <div v-if="backupError" class="note danger" role="alert">{{ backupError }}</div>
-          <button class="ghost" @click="loadBackup">查看备份位置</button>
+          <button class="ghost" :disabled="backupBusy" @click="loadBackup">
+            {{ backupBusy ? "读取中…" : "查看备份位置" }}
+          </button>
+          <p v-if="backupPath && !backupError" class="muted small">
+            退出应用后再复制上面的目录，密钥文件就在其中。
+          </p>
           <ul class="plain-list">
             <li>换机前先备份，再在新机恢复，最后用旧机确认房间状态。</li>
             <li>密钥文件等同身份，不要发送给任何人。</li>
@@ -372,19 +400,29 @@ watch(
               >
                 {{ T.copy }}
               </button>
+              <button
+                class="danger small"
+                :disabled="nodesBusy"
+                @click="askRemoveNode(node)"
+              >
+                {{ T.remove }}
+              </button>
             </li>
           </ul>
-          <p v-else-if="nodesLoaded" class="muted small">{{ T.apEmpty }}</p>
+          <p v-else-if="nodesLoaded" class="muted small">
+            {{ localOnlyMode ? T.apOfflineBanner : T.apEmpty }}
+          </p>
           <form class="inline-form" @submit.prevent="registerNode">
-            <input
+            <ApPicker
               v-model="nodeDomain"
+              :options="apDomainChoices"
               :placeholder="T.apPlaceholder"
-              aria-label="服务地址"
-              autocomplete="off"
-              spellcheck="false"
+              :aria-label="T.apPlaceholder"
+              :disabled="nodesBusy"
             />
             <button :disabled="!nodeDomain.trim() || nodesBusy">{{ T.apAdd }}</button>
           </form>
+          <p class="muted small">{{ T.apPickHint }}</p>
 
           <h3 class="subhead">消息诊断</h3>
           <div class="kv selectable" @contextmenu="onBlockMenu">

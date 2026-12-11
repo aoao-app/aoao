@@ -2436,30 +2436,67 @@ impl Client {
         if aps.is_empty() || aps.len() == before {
             return Err(protocol("not a current home access point"));
         }
-        let mut pointer = Redirect {
-            version: 0,
-            member: [0; 32],
-            new_ap_endpoint: aps.clone(),
-            issued_at: now,
-            expires_at: now + REDIRECT_TTL,
-            sig: [0; 64],
-        };
-        pointer.sign(&self.identity).map_err(protocol)?;
-        let cred = Credential {
-            kind: 1,
-            body: pointer.to_bytes().map_err(protocol)?,
-        };
-        let ep = Endpoint::from_hint(old_hint);
-        let cert = self.device_cert(now)?;
-        let redirect_sent = self.transport.credential(&ep, &cert, &cred).is_ok();
+        let redirect_sent = self.send_redirect(old_hint, &aps, now);
         self.set_home_aps(&aps)?;
         let announced = self.announce_profile(now)?;
         Ok(Rotation {
-            expires_at: pointer.expires_at,
+            expires_at: now + REDIRECT_TTL,
             home_aps: aps,
             announced,
             redirect_sent,
         })
+    }
+
+    /// Explicitly detach one access point (§10.6) without the rolling
+    /// replacement's announce step. Removing the last one is allowed: the local
+    /// store keeps its history, but nothing can be sent until a new node is
+    /// bound, and the surface must say so. With other access points left, the
+    /// old one gets a best-effort redirect and contacts learn the narrower set.
+    pub fn detach_home_ap(&mut self, hint: &[u8], now: u64) -> Result<Vec<Vec<u8>>> {
+        let old_ap = hint_id(hint)?;
+        let mut aps = self.home_aps()?;
+        let before = aps.len();
+        aps.retain(|h| hint_id(h).ok() != Some(old_ap));
+        if aps.len() == before {
+            return Err(protocol("not a current home access point"));
+        }
+        if !aps.is_empty() {
+            // Best effort: an AP being removed is exactly the one that may be
+            // unreachable, so a failed pointer never blocks the local change.
+            let _ = self.send_redirect(hint, &aps, now);
+        }
+        self.set_home_aps(&aps)?;
+        if !aps.is_empty() {
+            self.announce_profile(now)?;
+        }
+        Ok(aps)
+    }
+
+    /// Sign a migration pointer for an access point being dropped and hand it
+    /// to that AP. Returns whether the AP accepted it.
+    fn send_redirect(&mut self, old_hint: &[u8], new_aps: &[Vec<u8>], now: u64) -> bool {
+        let mut pointer = Redirect {
+            version: 0,
+            member: [0; 32],
+            new_ap_endpoint: new_aps.to_vec(),
+            issued_at: now,
+            expires_at: now + REDIRECT_TTL,
+            sig: [0; 64],
+        };
+        if pointer.sign(&self.identity).is_err() {
+            return false;
+        }
+        let body = match pointer.to_bytes() {
+            Ok(body) => body,
+            Err(_) => return false,
+        };
+        let cred = Credential { kind: 1, body };
+        let ep = Endpoint::from_hint(old_hint);
+        let cert = match self.device_cert(now) {
+            Ok(cert) => cert,
+            Err(_) => return false,
+        };
+        self.transport.credential(&ep, &cert, &cred).is_ok()
     }
 
     /// Send a fresh card (with a new KeyPackage and the current profile) to

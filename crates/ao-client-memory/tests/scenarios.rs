@@ -688,6 +688,39 @@ fn attach_rotate_and_finish_home_rotation() {
 }
 
 #[test]
+fn detach_home_ap_allows_going_offline() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 44);
+    let (mut b, _) = new_client(&rig, 45);
+    let h1 = hint_for(4);
+    let h2 = hint_for(5);
+    a.set_home_aps(&[h1.clone(), h2.clone()]).unwrap();
+    b.set_home_aps(std::slice::from_ref(&h2)).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // Dropping one of two leaves a redirect and tells contacts the new set.
+    let remaining = a.detach_home_ap(&h1, NOW + 1).unwrap();
+    assert_eq!(remaining, vec![h2.clone()]);
+    let (new_eps, _) = rig
+        .transport
+        .redirect_of(&ap_id_of(&h1), &a.member())
+        .unwrap();
+    assert_eq!(new_eps, vec![h2.clone()]);
+    assert_eq!(b.pull(a.member(), NOW + 1).unwrap().applied, 1);
+    let card = b.contact(&a.member()).unwrap().unwrap().card;
+    assert_eq!(card.home_ap_endpoints, vec![h2.clone()]);
+
+    // Removing the last home AP is an explicit offline choice, not an error:
+    // history stays local and only sending stops until a new node is bound.
+    let remaining = a.detach_home_ap(&h2, NOW + 2).unwrap();
+    assert!(remaining.is_empty());
+    assert!(a.home_aps().unwrap().is_empty());
+
+    // An access point that is not attached is still rejected.
+    assert!(a.detach_home_ap(&h1, NOW + 3).is_err());
+}
+
+#[test]
 fn accept_invite_cards_the_known_inviter() {
     let rig = Rig::new();
     let (mut a, _) = new_client(&rig, 42);

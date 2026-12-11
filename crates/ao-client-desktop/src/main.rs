@@ -166,6 +166,13 @@ struct RotationView {
 }
 
 #[derive(Serialize)]
+struct RemoveApView {
+    /// Access points left after the drop; zero means the client is now local
+    /// reading only and the surface must say so.
+    remaining: usize,
+}
+
+#[derive(Serialize)]
 struct InviteView {
     room_id: String,
     entry_aps: Vec<String>,
@@ -842,6 +849,22 @@ async fn finish_rotation(state: State<'_, AppState>, hint: String) -> Result<Rot
         let now = c.now();
         let out = c.finish_rotation(&raw, now).map_err(|e| e.to_string())?;
         Ok(rotation_view(&out))
+    })
+    .await
+}
+
+/// Remove one bound access point. Unlike `finish_rotation` this also allows
+/// dropping the last one: the user is saying "stop sending through this node".
+/// History stays local; the surface shows the offline notice.
+#[tauri::command]
+async fn remove_home_ap(state: State<'_, AppState>, hint: String) -> Result<RemoveApView, String> {
+    let raw = unhex(&hint)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let aps = c.detach_home_ap(&raw, now).map_err(|e| e.to_string())?;
+        Ok(RemoveApView {
+            remaining: aps.len(),
+        })
     })
     .await
 }
@@ -1587,7 +1610,7 @@ async fn outbox_len(state: State<'_, AppState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
-fn app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
+async fn app_data_dir(app: tauri::AppHandle) -> Result<String, String> {
     app.path()
         .app_data_dir()
         .map(|p| p.display().to_string())
@@ -2074,6 +2097,7 @@ fn main() {
             import_identity,
             rotate_home_ap,
             finish_rotation,
+            remove_home_ap,
             propose_session,
             session_state,
             pull_now,

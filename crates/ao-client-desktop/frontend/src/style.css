@@ -1569,6 +1569,7 @@ code,
 .inline-form {
   width: 100%;
   display: flex;
+  align-items: flex-start;
   gap: 8px;
 }
 
@@ -1576,6 +1577,97 @@ code,
 .inline-form select {
   flex: 1;
   min-width: 0;
+}
+
+/* ---- server picker + offline notice ---------------------------------- */
+
+.offline-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: rgba(230, 181, 102, 0.12);
+  border-bottom: 1px solid rgba(230, 181, 102, 0.35);
+  color: var(--warn);
+  font-size: 12.5px;
+}
+
+.offline-banner button {
+  flex: none;
+}
+
+.ap-picker {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field .ap-picker {
+  width: 100%;
+  flex: none;
+}
+
+.ap-picker-control {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.ap-picker-control input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ap-picker-toggle {
+  flex: none;
+  width: 34px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ap-picker-toggle:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.ap-picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 190px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  box-shadow: var(--shadow);
+}
+
+.ap-picker-option {
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  word-break: break-all;
+}
+
+.ap-picker-option:hover,
+.ap-picker-option.active {
+  background: var(--hover);
+}
+
+.ap-picker-option.current {
+  color: var(--accent);
+}
+
+.ap-picker input[aria-invalid="true"] {
+  border-color: var(--danger);
 }
 
 .about-mark {

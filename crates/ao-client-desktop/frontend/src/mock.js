@@ -416,6 +416,15 @@ export function installMock() {
             return { accepted: 0, attempted: 1, rejected: [], state: "delivered" };
           case "home_ap_view":
             return mockHomeAps.slice();
+          case "remove_home_ap": {
+            const hint = String(args.hint || "");
+            const before = mockHomeAps.length;
+            mockHomeAps = mockHomeAps.filter((node) => node.hint !== hint);
+            if (mockHomeAps.length === before) {
+              throw new Error("not a current home access point");
+            }
+            return { remaining: mockHomeAps.length };
+          }
           case "bind_home_ap": {
             const input = String(args.domain || "").trim();
             if (!input || !/^[\x21-\x7e]+$/.test(input)) {

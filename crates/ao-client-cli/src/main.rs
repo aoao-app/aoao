@@ -734,7 +734,13 @@ fn cmd_home(client: &mut Client, args: &[String]) -> Result<(), String> {
             print_rotation(&out);
             Ok(())
         }
-        _ => Err("home needs ls|attach|rotate|finish".into()),
+        Some("detach") => {
+            let hint = unhex(args.get(1).ok_or("home detach needs HINT")?)?;
+            let remaining = client.detach_home_ap(&hint, client.now()).map_err(err)?;
+            println!("remaining {}", remaining.len());
+            Ok(())
+        }
+        _ => Err("home needs ls|attach|rotate|finish|detach".into()),
     }
 }
 

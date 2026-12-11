@@ -32,6 +32,12 @@ function readPrefs() {
 const saved = readPrefs();
 const asObject = (v) => (v && typeof v === "object" ? v : {});
 
+/// Domains offered as known choices in the server picker. The project's demo
+/// entry is the only built-in one; everything else comes from bindings on this
+/// device (current + recently used).
+const KNOWN_AP_DOMAINS = ["home-lab.aoao.app"];
+const RECENT_AP_LIMIT = 8;
+
 export const prefs = reactive({
   roomNames: asObject(saved.roomNames),
   mutedRooms: asObject(saved.mutedRooms),
@@ -43,6 +49,16 @@ export const prefs = reactive({
   hiddenEvents: asObject(saved.hiddenEvents),
   bio: typeof saved.bio === "string" ? saved.bio : "",
   lastSyncAt: Number(saved.lastSyncAt || 0),
+  // Domains that bound successfully on this device, newest first. Only used to
+  // prefill the picker; `state.homeAps` stays the authoritative list.
+  recentAps: Array.isArray(saved.recentAps)
+    ? saved.recentAps.filter((host) => typeof host === "string" && host).slice(0, RECENT_AP_LIMIT)
+    : [],
+  // Identity address that once had a working server on this device. A user who
+  // explicitly removes the last node must stay in the chat surface with an
+  // offline notice, not be thrown back into the first-run server wizard.
+  // Keyed by identity so importing another identity still gets the wizard.
+  apBoundFor: typeof saved.apBoundFor === "string" ? saved.apBoundFor : "",
 });
 
 export function savePrefs() {
@@ -767,7 +783,22 @@ export const activeSession = computed(() => {
 });
 
 export const needsApBinding = computed(
-  () => Boolean(state.identity) && state.homeAps.length === 0,
+  () =>
+    Boolean(state.identity) &&
+    state.homeAps.length === 0 &&
+    prefs.apBoundFor !== state.identity.address,
+);
+
+/// The identity had a working server before and now has none because the user
+/// removed it: the chat stays usable for reading, but nothing can be sent until
+/// a node is added again. The surface shows this instead of the first-run
+/// wizard, which would hide local history.
+export const localOnlyMode = computed(
+  () =>
+    Boolean(state.identity) &&
+    state.ready &&
+    state.homeAps.length === 0 &&
+    prefs.apBoundFor === state.identity.address,
 );
 
 export const needsOnboarding = computed(
@@ -1174,6 +1205,7 @@ export async function loadHomeAps() {
   try {
     const nodes = await call("home_ap_view");
     state.homeAps = Array.isArray(nodes) ? nodes : [];
+    if (state.homeAps.length) markApBound();
   } catch (error) {
     // An older shell without `home_ap_view` genuinely has no bindings to show.
     // Anything else (timeout, backend error) must not be read as "no bindings":
@@ -1185,6 +1217,45 @@ export async function loadHomeAps() {
   return state.homeAps;
 }
 
+/// Remember that the current identity has a working server, and keep the
+/// domain as a picker suggestion. Called after a successful bind and whenever
+/// a snapshot shows at least one binding (covers upgrades).
+function markApBound() {
+  const address = state.identity?.address || "";
+  if (address && prefs.apBoundFor !== address) {
+    prefs.apBoundFor = address;
+    savePrefs();
+  }
+}
+
+export function rememberApDomain(host) {
+  const value = String(host || "").trim().toLowerCase();
+  if (!value) return;
+  prefs.recentAps = [value, ...prefs.recentAps.filter((h) => h !== value)].slice(
+    0,
+    RECENT_AP_LIMIT,
+  );
+  markApBound();
+  savePrefs();
+}
+
+/// Domains for the server picker: current bindings first, then recently used,
+/// then the built-in demo entry. Deduplicated, order preserved.
+export const apDomainChoices = computed(() => {
+  const out = [];
+  const seen = new Set();
+  const push = (host) => {
+    const value = String(host || "").trim().toLowerCase();
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    out.push(value);
+  };
+  for (const node of state.homeAps) push(node?.host);
+  for (const host of prefs.recentAps) push(host);
+  for (const host of KNOWN_AP_DOMAINS) push(host);
+  return out;
+});
+
 /// Bind a home access point by domain: the shell resolves
 /// /.well-known/aoao/ap-hint on that host, verifies the hint and stores it.
 export async function bindHomeAp(domain) {
@@ -1192,6 +1263,7 @@ export async function bindHomeAp(domain) {
   if (!value) throw new Error(T.apAddressInvalid);
   const out = await call("bind_home_ap", { domain: value });
   await loadHomeAps();
+  rememberApDomain(out?.host || value);
   void refresh();
   return out;
 }
@@ -1200,6 +1272,18 @@ export async function bindHomeAp(domain) {
 export async function attachServiceNode(domain) {
   const out = await bindHomeAp(domain);
   toast("服务地址已添加");
+  return out;
+}
+
+/// Drop one bound server. The core leaves a migration pointer when others
+/// remain; removing the last one is allowed and puts this device into local
+/// reading mode (history visible, sending paused).
+export async function removeServiceNode(hint) {
+  const raw = String(hint || "");
+  if (!raw) throw new Error("缺少服务节点信息");
+  const out = await call("remove_home_ap", { hint: raw });
+  await loadHomeAps();
+  void refresh();
   return out;
 }
 

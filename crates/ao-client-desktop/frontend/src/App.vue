@@ -11,9 +11,11 @@ import NewRoomDialog from "./components/NewRoomDialog.vue";
 import Onboarding from "./components/Onboarding.vue";
 import QuickSwitch from "./components/QuickSwitch.vue";
 import RemoveMemberDialog from "./components/RemoveMemberDialog.vue";
+import RemoveServiceNodeDialog from "./components/RemoveServiceNodeDialog.vue";
 import SessionList from "./components/SessionList.vue";
 import SettingsPage from "./components/SettingsPage.vue";
 import Toast from "./components/Toast.vue";
+import { T } from "./terms.js";
 import {
   focusSearch,
   installShellGuards,
@@ -28,8 +30,10 @@ import {
   closeMenu,
   closeQuick,
   closeSettings,
+  localOnlyMode,
   needsOnboarding,
   openQuick,
+  openSettings,
   retryBoot,
   state,
   stopCoreEvents,
@@ -147,6 +151,12 @@ onBeforeUnmount(() => {
     <SessionList />
 
     <main class="main">
+      <div v-if="state.ready && localOnlyMode && !needsOnboarding" class="offline-banner" role="status">
+        <span>{{ T.apOfflineBanner }}</span>
+        <button class="ghost small" type="button" @click="openSettings('advanced')">
+          {{ T.apOfflineAction }}
+        </button>
+      </div>
       <Onboarding v-if="state.ready && needsOnboarding" />
       <SettingsPage v-else-if="state.ready && state.view === 'settings'" />
       <ChatPane v-else-if="session" />
@@ -159,6 +169,7 @@ onBeforeUnmount(() => {
     <NewRoomDialog v-if="state.dialog === 'new-room'" />
     <JoinDialog v-if="state.dialog === 'join'" />
     <RemoveMemberDialog v-if="state.dialog === 'remove-member'" />
+    <RemoveServiceNodeDialog v-if="state.dialog === 'remove-service-node'" />
     <MessageInfoDialog
       v-if="state.dialog === 'message-info'"
       :message="state.dialogPayload.message"
