@@ -839,22 +839,12 @@ export function systemText(message) {
   }
 }
 
-export function dayKey(ts) {
+function dayKey(ts) {
   const d = new Date(Number(ts) * 1000);
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
-export function dayLabel(ts) {
-  const d = new Date(Number(ts) * 1000);
-  const today = new Date();
-  const yesterday = new Date(today.getTime() - 86400000);
-  if (dayKey(ts) === dayKey(today.getTime() / 1000)) return "今天";
-  if (dayKey(ts) === dayKey(yesterday.getTime() / 1000)) return "昨天";
-  if (d.getFullYear() === today.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`;
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
-}
-
-export function clockTime(ts) {
+function clockTime(ts) {
   const d = new Date(Number(ts) * 1000);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }

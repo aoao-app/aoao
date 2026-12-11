@@ -1,7 +1,6 @@
 <script setup>
 import { computed, ref } from "vue";
 import {
-  clockTime,
   copy,
   dismissMessage,
   displayNameOf,
@@ -78,7 +77,6 @@ function onFailClick(event) {
       <div v-if="showName" class="msg-author">{{ author }}</div>
       <div class="msg-text">{{ message.text }}</div>
       <div class="msg-meta">
-        <span class="msg-time">{{ clockTime(message.received_at) }}</span>
         <template v-if="mine && status">
           <span v-if="status === 'sending'" class="spinner" role="img" :aria-label="statusText"></span>
           <span v-else-if="status === 'delivered'" class="tick" role="img" :aria-label="statusText">✓</span>

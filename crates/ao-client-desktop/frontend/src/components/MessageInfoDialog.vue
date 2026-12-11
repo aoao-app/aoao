@@ -3,12 +3,10 @@ import { computed } from "vue";
 import BaseDialog from "./BaseDialog.vue";
 import { T } from "../terms.js";
 import {
-  clockTime,
   closeDialog,
   displayNameOf,
   isMine,
   messageState,
-  stamp,
   systemText,
 } from "../store.js";
 
@@ -35,8 +33,6 @@ const stateLabel = computed(() => {
     <div class="kv selectable">
       <span class="k">发送者</span>
       <span class="v">{{ author }}</span>
-      <span class="k">时间</span>
-      <span class="v">{{ stamp(message.received_at) }} · {{ clockTime(message.received_at) }}</span>
       <span class="k">状态</span>
       <span class="v">{{ stateLabel }}</span>
       <span class="k">会话</span>

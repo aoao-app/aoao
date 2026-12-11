@@ -1195,6 +1195,8 @@ async fn room_messages(
                 text: String::from_utf8_lossy(&m.body).into_owned(),
                 room: Some(hex(&room)),
                 peer: None,
+                // The transcript shows no per-message time: 0 means "no
+                // per-message timestamp", and ordering comes from seq alone.
                 received_at: 0,
                 event_id: hex(&m.event_id),
                 confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),

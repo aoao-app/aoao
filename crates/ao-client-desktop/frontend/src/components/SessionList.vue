@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Avatar from "./Avatar.vue";
 import { T } from "../terms.js";
 import {
-  listTime,
   markSessionRead,
   openDialog,
   openDrawer,
@@ -202,7 +201,6 @@ onBeforeUnmount(() => {
         <span class="session-meta">
           <span class="session-line">
             <span class="session-name">{{ row.name }}</span>
-            <span class="session-time">{{ row.ts ? listTime(row.ts) : "" }}</span>
           </span>
           <span class="session-line">
             <span class="session-preview">{{ row.preview }}</span>

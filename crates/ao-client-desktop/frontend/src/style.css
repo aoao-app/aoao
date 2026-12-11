@@ -562,12 +562,6 @@ code,
   white-space: nowrap;
 }
 
-.session-time {
-  flex: none;
-  font-size: 11px;
-  color: var(--muted);
-}
-
 .session-preview {
   flex: 1;
   min-width: 0;
@@ -779,16 +773,6 @@ code,
   font-size: 13px;
 }
 
-.day {
-  align-self: center;
-  margin: 14px 0 6px;
-  padding: 3px 12px;
-  border-radius: 12px;
-  background: rgba(127, 145, 163, 0.16);
-  color: var(--muted);
-  font-size: 12px;
-}
-
 .msg {
   position: relative;
   align-self: flex-start;
@@ -867,10 +851,6 @@ code,
 
 .retry-menu button.menu-danger {
   color: var(--danger);
-}
-
-.msg-time {
-  line-height: 1;
 }
 
 .tick {

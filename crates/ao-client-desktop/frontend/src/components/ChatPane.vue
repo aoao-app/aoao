@@ -5,8 +5,6 @@ import MessageItem from "./MessageItem.vue";
 import { T } from "../terms.js";
 import {
   activeSession,
-  dayKey,
-  dayLabel,
   openDrawer,
   openMenu,
   sendText,
@@ -34,35 +32,22 @@ const combined = computed(() => {
 
 const feed = computed(() => {
   const rows = [];
-  let lastDay = "";
-  let previous = null;
   for (const message of combined.value) {
-    const day = dayKey(message.received_at);
-    if (day !== lastDay) {
-      rows.push({ type: "date", key: `day-${day}`, label: dayLabel(message.received_at) });
-      lastDay = day;
-      previous = null;
-    }
     if (Number(message.kind) !== 0) {
       rows.push({ type: "system", key: `sys-${message.event_id}-${message.seq}`, message });
-      previous = null;
       continue;
     }
-    const grouped =
-      previous &&
-      previous.writer === message.writer &&
-      message.received_at - previous.received_at <= 300;
     rows.push({
       type: "msg",
       key: message.event_id || `msg-${message.writer}-${message.seq}`,
       message,
-      grouped: Boolean(grouped),
+      // No date separators remain, so consecutive bubbles cannot be merged
+      // by time: adjacent messages of one writer may be days apart.
+      grouped: false,
       showName:
         session.value?.kind === "room" &&
-        message.writer !== state.identity?.address &&
-        !grouped,
+        message.writer !== state.identity?.address,
     });
-    previous = message;
   }
   return rows;
 });
@@ -191,9 +176,8 @@ function resize() {
           {{ state.loadingMessages ? "正在加载消息…" : "还没有消息，从一句问候开始吧。" }}
         </p>
         <template v-for="item in feed" :key="item.key">
-          <div v-if="item.type === 'date'" class="day" role="separator">{{ item.label }}</div>
           <MessageItem
-            v-else-if="item.type === 'msg'"
+            v-if="item.type === 'msg'"
             :message="item.message"
             :grouped="item.grouped"
             :show-name="item.showName"
