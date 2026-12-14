@@ -123,6 +123,10 @@ export const state = reactive({
   folder: "all",
   memberNames: {},
   roomTitles: {},
+  // §6.1 misc key 2: the room name the treaty carries, keyed by room id. This is
+  // the shared name every member sees; `roomTitles` stays the fallback derived
+  // from the member list and `prefs.roomNames` stays this device's note.
+  roomShared: {},
   // Links generated in this session; they are not persisted.
   sentInvites: [],
   homeAps: [],
@@ -683,6 +687,13 @@ function applyLists({ identity, contacts, rooms, outboxLen, recent, outbox }) {
   if (identity) state.identity = identity;
   state.contacts = Array.isArray(contacts) ? contacts : state.contacts;
   state.rooms = Array.isArray(rooms) ? rooms : state.rooms;
+  // The shell rebuilds the snapshot after every maintenance pass, so the room
+  // name a policy revision changed shows up here without an extra round-trip.
+  for (const room of state.rooms) {
+    const shared = String(room?.name || "").trim();
+    if (shared) state.roomShared[room.room_id] = shared;
+    else delete state.roomShared[room.room_id];
+  }
   state.outboxLen = Number(outboxLen) || 0;
   if (Array.isArray(recent)) {
     state.recent = recent;
@@ -843,14 +854,49 @@ function rememberMembers(rows) {
   }
 }
 
+/// The room's name as every member sees it.
+///
+/// §6.1 misc key 2 is the shared name; a room created before the field existed
+/// has none, so the member list stands in for it (the same derivation the
+/// pre-name surface used) and 「群聊」 is the last resort. A local note never
+/// becomes the name: it is this device's remark, rendered beside it.
 export function roomName(roomId) {
-  return prefs.roomNames[roomId] || state.roomTitles[roomId] || "群聊";
+  return state.roomShared[roomId] || state.roomTitles[roomId] || "群聊";
 }
 
+/// This device's own note for the room (「备注」), never synced.
+export function roomNote(roomId) {
+  return prefs.roomNames[roomId] || "";
+}
+
+/// The list/header label: the shared name plus the local note in parentheses
+/// when one is set, so a note still helps identify the room without pretending
+/// to be its name.
+function roomLabel(roomId) {
+  const name = roomName(roomId);
+  const note = roomNote(roomId);
+  return note && note !== name ? `${name}（${note}）` : name;
+}
+
+/// Rename the room for everyone (§6.1 misc key 2). Owner-only in the shell: the
+/// name lives inside the owner-signed treaty, so the backend refuses anyone else
+/// and so does every access point. The revision arrives back through the
+/// snapshot on the next refresh.
+export async function renameRoom(roomId, name) {
+  const clean = String(name || "").trim();
+  await call("rename_room", { roomId, name: clean });
+  state.roomShared[roomId] = clean;
+  await refresh();
+}
+
+/// Set the local note for a room. An empty string clears it.
 export function setRoomName(roomId, name) {
   const clean = String(name || "").trim();
-  if (!clean) return;
-  prefs.roomNames[roomId] = clean;
+  if (!clean) {
+    delete prefs.roomNames[roomId];
+  } else {
+    prefs.roomNames[roomId] = clean;
+  }
   savePrefs();
 }
 
@@ -867,7 +913,8 @@ function titleFromMembers(rows) {
 async function hydrateRoomTitles() {
   for (const room of state.rooms) {
     const id = room.room_id;
-    if (state.roomTitles[id] || titleAttempts.has(id)) continue;
+    // A named room needs no derived title, and one attempt per room is enough.
+    if (state.roomShared[id] || state.roomTitles[id] || titleAttempts.has(id)) continue;
     titleAttempts.add(id);
     try {
       const treaty = await call("room_treaty", { roomId: id });
@@ -942,13 +989,13 @@ export const sessions = computed(() => {
       return {
         kind: "room",
         id,
-        name: roomName(id),
+        name: roomLabel(id),
         preview: previewOf(last),
         ts: last?.received_at || 0,
         unread: unreadCount("room", id),
         muted: Boolean(prefs.mutedRooms[id]),
         archived: Boolean(room.archived || prefs.archivedRooms[id]),
-        search: roomName(id).toLowerCase(),
+        search: `${roomName(id)} ${roomNote(id)}`.toLowerCase(),
       };
     }),
     ...state.contacts.map((contact) => {
@@ -992,7 +1039,7 @@ export const activeSession = computed(() => {
     return {
       kind,
       id,
-      name: roomName(id),
+      name: roomLabel(id),
       room,
       sub: `${room.members} 位成员`,
       archived: Boolean(room.archived || prefs.archivedRooms[id]),
@@ -1312,7 +1359,7 @@ export async function loadMessages() {
     if (request !== messageRequest) return;
     if (treaty?.members) {
       rememberMembers(treaty.members);
-      if (!prefs.roomNames[id] && !state.roomTitles[id]) {
+      if (!state.roomShared[id] && !state.roomTitles[id]) {
         state.roomTitles[id] = titleFromMembers(treaty.members);
       }
     }
@@ -1852,7 +1899,9 @@ export async function addContact(cardHex) {
 
 export async function createRoom(name, members) {
   const created = await call("create_room", { name, members });
-  if (name) setRoomName(created.room_id, name);
+  // §6.1 misc 2: the name the creator typed went into the genesis treaty, so it
+  // is the shared name — not a local note. Show it before the next snapshot.
+  if (created.name) state.roomShared[created.room_id] = created.name;
   // Show the room immediately even if the next snapshot is slow.
   if (!state.rooms.some((room) => room.room_id === created.room_id)) {
     state.rooms.push(created);

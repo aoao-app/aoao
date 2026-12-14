@@ -21,6 +21,10 @@ pub const JOIN_CLOSED: u64 = 2;
 
 pub const DEFAULT_MEDIA_THRESHOLD: u64 = 64 * 1024 * 1024;
 
+/// §6.1 misc key 2: the room's shared name, in bytes. The same ceiling the
+/// profile's `display_name` uses, so a name never needs truncating on screen.
+pub const MAX_ROOM_NAME_BYTES: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Encoding(cbor::Error),
@@ -32,6 +36,7 @@ pub enum Error {
     RoomIdMismatch,
     ApproverNotMember,
     EmptyApSet,
+    NameTooLong(usize),
 }
 
 impl From<cbor::Error> for Error {
@@ -52,6 +57,7 @@ impl std::fmt::Display for Error {
             Error::RoomIdMismatch => write!(f, "room_id does not match this treaty"),
             Error::ApproverNotMember => write!(f, "approver is not a member"),
             Error::EmptyApSet => write!(f, "at least one access point required"),
+            Error::NameTooLong(n) => write!(f, "room name is {n} bytes, max {MAX_ROOM_NAME_BYTES}"),
         }
     }
 }
@@ -187,10 +193,59 @@ pub struct Org {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// §6.1 misc: the extensible corner of the treaty. Keys stay numeric so the
+/// structure keeps the int-key convention of every other map here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Misc {
     pub media_threshold_bytes: u64,
     pub report_recipients: Vec<[u8; 32]>,
+    /// Shared room name (§6.1 misc key 2). Empty means unnamed: the key is then
+    /// omitted, so an unnamed treaty encodes byte-identically to a pre-name one.
+    pub name: String,
+}
+
+impl Misc {
+    fn to_value(&self) -> Value {
+        let mut entries = vec![
+            (0, Value::Uint(self.media_threshold_bytes)),
+            (
+                1,
+                Value::Array(
+                    self.report_recipients
+                        .iter()
+                        .map(|p| Value::Bytes(p.to_vec()))
+                        .collect(),
+                ),
+            ),
+        ];
+        if !self.name.is_empty() {
+            entries.push((2, Value::Text(self.name.clone())));
+        }
+        Value::int_map(entries)
+    }
+
+    fn from_value(v: &Value) -> Result<Self, Error> {
+        Ok(Self {
+            media_threshold_bytes: v
+                .get(0)
+                .and_then(Value::as_uint)
+                .ok_or(Error::BadField("misc.media_threshold_bytes"))?,
+            report_recipients: v
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or(Error::BadField("misc.report_recipients"))?
+                .iter()
+                .map(fixed32)
+                .collect::<Result<Vec<_>, _>>()?,
+            // A treaty written before the name existed has no key 2: the room is
+            // simply unnamed, which is not an error.
+            name: v
+                .get(2)
+                .and_then(Value::as_text)
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,22 +294,7 @@ impl Treaty {
                         .collect(),
                 ),
             ),
-            (
-                8,
-                Value::int_map(vec![
-                    (0, Value::Uint(self.misc.media_threshold_bytes)),
-                    (
-                        1,
-                        Value::Array(
-                            self.misc
-                                .report_recipients
-                                .iter()
-                                .map(|p| Value::Bytes(p.to_vec()))
-                                .collect(),
-                        ),
-                    ),
-                ]),
-            ),
+            (8, self.misc.to_value()),
         ])
     }
 
@@ -334,7 +374,6 @@ impl Treaty {
                 })
                 .collect::<Result<Vec<_>, Error>>()?,
         };
-        let misc_value = v.get(8).ok_or(Error::BadField("misc"))?;
         Ok(Self {
             version: v
                 .get(0)
@@ -350,19 +389,7 @@ impl Treaty {
             access_points,
             join_policy: JoinPolicy::from_value(v.get(6).ok_or(Error::BadField("join_policy"))?)?,
             orgs,
-            misc: Misc {
-                media_threshold_bytes: misc_value
-                    .get(0)
-                    .and_then(Value::as_uint)
-                    .ok_or(Error::BadField("misc.media_threshold_bytes"))?,
-                report_recipients: misc_value
-                    .get(1)
-                    .and_then(Value::as_array)
-                    .ok_or(Error::BadField("misc.report_recipients"))?
-                    .iter()
-                    .map(fixed32)
-                    .collect::<Result<Vec<_>, _>>()?,
-            },
+            misc: Misc::from_value(v.get(8).ok_or(Error::BadField("misc"))?)?,
             sig: fixed64(v.get(9).ok_or(Error::BadField("sig"))?)?,
         })
     }
@@ -396,6 +423,9 @@ impl Treaty {
         }
         if self.access_points.is_empty() {
             return Err(Error::EmptyApSet);
+        }
+        if self.misc.name.len() > MAX_ROOM_NAME_BYTES {
+            return Err(Error::NameTooLong(self.misc.name.len()));
         }
         let member_ids: Vec<[u8; 32]> = self.members.iter().map(|m| m.identity).collect();
         for a in &self.join_policy.approvers {
@@ -432,6 +462,21 @@ impl Treaty {
 
     pub fn is_member(&self, identity: &[u8; 32]) -> bool {
         self.role_of(identity).is_some()
+    }
+
+    /// §6.1 misc key 2: the room's shared name. Empty means unnamed.
+    pub fn room_name(&self) -> &str {
+        &self.misc.name
+    }
+
+    /// Set the shared room name. The caller still has to re-sign and publish;
+    /// this only writes the field and enforces the §6.1 length ceiling.
+    pub fn set_room_name(&mut self, name: &str) -> Result<(), Error> {
+        if name.len() > MAX_ROOM_NAME_BYTES {
+            return Err(Error::NameTooLong(name.len()));
+        }
+        self.misc.name = name.to_string();
+        Ok(())
     }
 }
 
@@ -490,6 +535,7 @@ mod tests {
             misc: Misc {
                 media_threshold_bytes: DEFAULT_MEDIA_THRESHOLD,
                 report_recipients: vec![],
+                name: String::new(),
             },
             sig: [0; 64],
         }
@@ -585,5 +631,68 @@ mod tests {
         assert_eq!(t.role_of(&owner), Some(ROLE_OWNER));
         assert!(t.is_member(&owner));
         assert!(!t.is_member(&[0; 32]));
+    }
+
+    #[test]
+    fn room_name_roundtrips_and_is_signed() {
+        let mut t = genesis(1);
+        t.set_room_name("周末徒步").unwrap();
+        t.seal_genesis().unwrap();
+        t.sign(&key(1)).unwrap();
+        assert!(t.verify_genesis().is_ok());
+
+        let round = Treaty::from_bytes(&t.to_bytes().unwrap()).unwrap();
+        assert_eq!(round.room_name(), "周末徒步");
+        assert_eq!(round, t);
+        assert!(round.verify_genesis().is_ok());
+
+        // The name sits inside the signed domain: renaming without re-signing
+        // breaks the signature, which is what makes a non-owner rename fail.
+        let mut tampered = round;
+        tampered.misc.name = "别人的名字".into();
+        assert!(matches!(tampered.verify(), Err(Error::BadSignature)));
+        // Even re-encoded as a valid revision, the id is fixed by genesis.
+        tampered.version += 1;
+        tampered.sign(&key(1)).unwrap();
+        assert!(tampered.verify().is_ok());
+        assert!(matches!(
+            tampered.verify_genesis(),
+            Err(Error::RoomIdMismatch)
+        ));
+    }
+
+    #[test]
+    fn unnamed_treaty_reencodes_byte_identically_and_decodes_without_name() {
+        // A treaty written before §6.1 gained misc key 2: the key is absent, so
+        // the bytes a pre-name client produced still verify and re-encode.
+        let mut t = genesis(1);
+        t.seal_genesis().unwrap();
+        t.sign(&key(1)).unwrap();
+        let raw = t.to_bytes().unwrap();
+        let decoded = Treaty::from_bytes(&raw).unwrap();
+        assert_eq!(decoded.room_name(), "");
+        assert_eq!(decoded.to_bytes().unwrap(), raw);
+        assert!(decoded.verify_genesis().is_ok());
+
+        // An explicit two-key misc decodes the same way.
+        let value = cbor::decode(&raw).unwrap();
+        let misc = value.get(8).unwrap();
+        assert!(misc.get(2).is_none());
+        assert_eq!(Misc::from_value(misc).unwrap().name, "");
+    }
+
+    #[test]
+    fn room_name_length_is_bounded() {
+        let mut t = genesis(1);
+        assert!(matches!(
+            t.set_room_name(&"x".repeat(MAX_ROOM_NAME_BYTES + 1)),
+            Err(Error::NameTooLong(_))
+        ));
+        t.set_room_name(&"x".repeat(MAX_ROOM_NAME_BYTES)).unwrap();
+        assert!(t.validate().is_ok());
+        // A treaty carrying an over-long name (from a hostile or future writer)
+        // fails the structural check, not just the setter.
+        t.misc.name = "x".repeat(MAX_ROOM_NAME_BYTES + 1);
+        assert!(matches!(t.validate(), Err(Error::NameTooLong(_))));
     }
 }

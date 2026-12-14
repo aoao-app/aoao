@@ -91,8 +91,9 @@ let roomSeq = 13;
 const roomDefs = empty
   ? []
   : [
-      { room_id: roomOne, [W_OWNER]: ME, mine: true, [W_EPOCH]: 3 },
-      { room_id: roomTwo, [W_OWNER]: ALICE, mine: false, [W_EPOCH]: 1 },
+      { room_id: roomOne, [W_OWNER]: ME, mine: true, [W_EPOCH]: 3, name: "周末徒步" },
+      // Unnamed on purpose: the preview exercises the derived fallback too.
+      { room_id: roomTwo, [W_OWNER]: ALICE, mine: false, [W_EPOCH]: 1, name: "" },
     ];
 
 const roomMembers = {
@@ -343,6 +344,7 @@ const outboxView = () => outboxRows.map((row) => ({ ...row }));
 function roomRows() {
   return roomDefs.map((room) => ({
     room_id: room.room_id,
+    name: room.name || "",
     [W_EPOCH]: room[W_EPOCH],
     archived: false,
     [W_OWNER]: room[W_OWNER],
@@ -365,6 +367,7 @@ function treaty(roomId) {
   }));
   return {
     room_id: roomId,
+    name: room.name || "",
     [W_OWNER]: room[W_OWNER],
     [W_OWNER_IS_ME]: room.mine,
     version: 4,
@@ -597,18 +600,34 @@ export function installMock() {
             };
           case "create_room": {
             const id = hex(roomSeq++);
-            roomDefs.push({ room_id: id, [W_OWNER]: ME, mine: true, [W_EPOCH]: 0 });
+            roomDefs.push({
+              room_id: id,
+              [W_OWNER]: ME,
+              mine: true,
+              [W_EPOCH]: 0,
+              name: String(args.name || "").trim(),
+            });
             const picked = Array.isArray(args.members) ? args.members : [];
             roomMembers[id] = [ME, ...picked.filter((m) => m !== ME)];
             messages[id] = [];
             return {
               room_id: id,
+              name: String(args.name || "").trim(),
               [W_EPOCH]: 0,
               archived: false,
               [W_OWNER]: ME,
               [W_OWNER_IS_ME]: true,
               members: roomMembers[id].length,
             };
+          }
+          case "rename_room": {
+            // §6.1 misc key 2 is owner-only; the preview refuses the same way the
+            // shell does so the error path stays visible in a browser.
+            const room = roomDefs.find((r) => r.room_id === args.roomId);
+            if (!room) throw new Error("no such room");
+            if (!room.mine) throw new Error("only the room owner may rename the room");
+            room.name = String(args.name || "").trim();
+            return sendView();
           }
           case "send_message": {
             const rows = direct;

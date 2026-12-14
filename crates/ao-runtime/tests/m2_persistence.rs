@@ -59,6 +59,7 @@ fn room_storage_replays_treaty_and_events() {
         misc: Misc {
             media_threshold_bytes: 64 * 1024 * 1024,
             report_recipients: Vec::new(),
+            name: String::new(),
         },
         sig: [0; 64],
     };

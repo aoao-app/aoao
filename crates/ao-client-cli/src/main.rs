@@ -404,6 +404,7 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
                 misc: Misc {
                     media_threshold_bytes: 65_536,
                     report_recipients: vec![],
+                    name: String::new(),
                 },
                 sig: [0; 64],
             };

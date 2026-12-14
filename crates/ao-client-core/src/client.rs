@@ -2762,12 +2762,78 @@ impl Client {
             announcements.push(commit_raw);
         }
 
+        let outcome = self.broadcast_room_events(room_id, &aps, announcements, decoded.id, now)?;
+        Ok(MemberRemoval {
+            outcome,
+            devices,
+            leaves,
+        })
+    }
+
+    /// Owner-side rename of the room itself (§6.1 misc key 2, §6.3 fast policy).
+    ///
+    /// The name is a protocol field, not a local label: the owner revises the
+    /// treaty (version + 1, epoch untouched — no MLS state changes) and the same
+    /// path as a membership change carries it to everyone, `ROOM_PUSH`'s treaty
+    /// field for the access points and one kind=3 policy event for the members.
+    pub fn rename_room(
+        &mut self,
+        room_id: host::Key32,
+        name: &str,
+        now: u64,
+    ) -> Result<SendOutcome> {
+        let room = self
+            .storage
+            .room(&room_id)?
+            .ok_or(ClientError::NoRoom(room_id))?;
+        if room.archived.is_some() {
+            return Err(ClientError::Archived);
+        }
+        let mut treaty = Treaty::from_bytes(&room.treaty_raw).map_err(protocol)?;
+        // §6.2: only the owner writes kind=3, so only the owner may rename.
+        if treaty.owner != self.member {
+            return Err(protocol("only the room owner may rename the room"));
+        }
+        treaty.set_room_name(name.trim()).map_err(protocol)?;
+        treaty.version += 1;
+        let aps = self.room_targets(&room_id)?;
+        self.publish_treaty(treaty.clone(), &aps, now)?;
+        let revised = self
+            .storage
+            .room(&room_id)?
+            .map(|r| r.treaty_raw)
+            .unwrap_or_default();
+        let policy = ao_core::policy::PolicyPayload {
+            treaty: revised,
+            epoch: treaty.epoch,
+        };
+        let (policy_raw, decoded) = self.make_event(
+            KIND_POLICY,
+            policy.to_bytes().map_err(protocol)?,
+            room_id,
+            Some(room_id),
+            now,
+        )?;
+        self.broadcast_room_events(room_id, &aps, vec![policy_raw], decoded.id, now)
+    }
+
+    /// Push a batch of already-encoded room events to every source, then queue
+    /// them locally when no source took them: a room event that never reached an
+    /// access point is retried by `tick` until one does (§11.2).
+    fn broadcast_room_events(
+        &mut self,
+        room_id: host::Key32,
+        aps: &[Vec<u8>],
+        announcements: Vec<Vec<u8>>,
+        event_id: host::Key32,
+        now: u64,
+    ) -> Result<SendOutcome> {
         let cert = self.device_cert(now)?;
         let mut accepted = 0usize;
         let mut attempted = 0usize;
         let mut rejected = Vec::new();
         let mut errors = Vec::new();
-        for target in &aps {
+        for target in aps {
             let ep = Endpoint::from_hint(target);
             attempted += 1;
             let push = RoomPush {
@@ -2791,15 +2857,15 @@ impl Client {
             for raw in &announcements {
                 id = Some(
                     self.storage
-                        .enqueue(raw, &room_id, &aps, now, Some(&room_id))?,
+                        .enqueue(raw, &room_id, aps, now, Some(&room_id))?,
                 );
             }
             id
         } else {
             None
         };
-        let outcome = SendOutcome {
-            event_id: decoded.id,
+        Ok(SendOutcome {
+            event_id,
             local_id,
             state: if accepted > 0 {
                 SendState::Delivered
@@ -2810,11 +2876,6 @@ impl Client {
             attempted,
             rejected,
             errors,
-        };
-        Ok(MemberRemoval {
-            outcome,
-            devices,
-            leaves,
         })
     }
 

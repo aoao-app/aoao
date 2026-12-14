@@ -68,6 +68,7 @@ fn genesis(owner: &SigningKey, aps: &[[u8; 32]], approvers: Vec<[u8; 32]>) -> Tr
         misc: Misc {
             media_threshold_bytes: 64 * 1024 * 1024,
             report_recipients: Vec::new(),
+            name: String::new(),
         },
         sig: [0; 64],
     };

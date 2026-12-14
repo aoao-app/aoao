@@ -104,6 +104,7 @@ fn treaty_for(owner: [u8; 32], member: [u8; 32], ap_id: [u8; 32]) -> Treaty {
         misc: Misc {
             media_threshold_bytes: 65_536,
             report_recipients: vec![],
+            name: String::new(),
         },
         sig: [0; 64],
     }
@@ -490,6 +491,66 @@ fn add_member_after_creation() {
 
 fn first_room_event_id(b: &Client, room_id: [u8; 32]) -> [u8; 32] {
     b.room_events(room_id, 100).unwrap()[0].id
+}
+
+/// §6.1 misc key 2 / §6.3 fast policy: the room's name is a treaty field, so one
+/// rename reaches every member and they all show the same name. Only the owner
+/// may write it, and the revision keeps the policy semantics: version + 1 with
+/// no epoch bump (nothing about MLS changes).
+#[test]
+fn owner_renames_the_room_for_every_member() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 31);
+    let (mut b, _) = new_client(&rig, 32);
+    let (mut c, _) = new_client(&rig, 33);
+    for client in [&mut a, &mut b, &mut c] {
+        client.set_home_aps(&[AP1.to_vec()]).unwrap();
+    }
+    introduce(&mut a, &mut b, NOW);
+    introduce(&mut a, &mut c, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xa7; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(room_treaty(&a, room_id).room_name(), "", "created unnamed");
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    // Everyone is up to date before the rename, so the pull counts below are
+    // about the rename alone.
+    a.add_member(room_id, c.member(), NOW + 1).unwrap();
+    b.room_pull(room_id, NOW + 1).unwrap();
+    assert_eq!(c.pull(a.member(), NOW + 1).unwrap().applied, 1);
+
+    // A member's attempt is refused before anything is written: the name lives
+    // inside the owner's signature.
+    let err = b
+        .rename_room(room_id, "b的名字", NOW + 2)
+        .expect_err("only the owner may rename");
+    assert!(
+        format!("{err}").contains("owner"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(room_treaty(&a, room_id).room_name(), "");
+    assert_eq!(room_treaty(&b, room_id).room_name(), "");
+
+    // The owner's rename: trimmed, version + 1, epoch untouched.
+    let before = room_treaty(&a, room_id);
+    let out = a.rename_room(room_id, " 周末徒步 ", NOW + 3).unwrap();
+    assert_eq!(out.state, SendState::Delivered);
+    let after = room_treaty(&a, room_id);
+    assert_eq!(after.room_name(), "周末徒步");
+    assert_eq!(after.version, before.version + 1);
+    assert_eq!(after.epoch, before.epoch, "a rename does not touch MLS");
+
+    // Both other members adopt it on their next pull and see the same name.
+    assert_eq!(b.room_pull(room_id, NOW + 4).unwrap().treaty_updates, 1);
+    assert_eq!(room_treaty(&b, room_id).room_name(), "周末徒步");
+    assert_eq!(c.room_pull(room_id, NOW + 4).unwrap().treaty_updates, 1);
+    assert_eq!(room_treaty(&c, room_id).room_name(), "周末徒步");
+
+    // Clearing the name is the same path; an unnamed room is a legal state.
+    a.rename_room(room_id, "", NOW + 5).unwrap();
+    assert_eq!(room_treaty(&a, room_id).room_name(), "");
+    assert_eq!(b.room_pull(room_id, NOW + 6).unwrap().treaty_updates, 1);
+    assert_eq!(room_treaty(&b, room_id).room_name(), "");
 }
 
 #[test]

@@ -274,6 +274,8 @@ fn quote_view(
 #[derive(Serialize)]
 struct RoomView {
     room_id: String,
+    /// The room's shared name (§6.1 misc key 2), empty when unnamed.
+    name: String,
     epoch: u64,
     archived: bool,
     owner: String,
@@ -384,6 +386,8 @@ struct MemberView {
 #[derive(Serialize)]
 struct TreatyView {
     room_id: String,
+    /// The room's shared name (§6.1 misc key 2), empty when unnamed.
+    name: String,
     owner: String,
     owner_is_me: bool,
     version: u64,
@@ -1130,6 +1134,27 @@ async fn remove_member(
     .await
 }
 
+/// Rename the room for every member (§6.1 misc key 2, §6.3 fast policy).
+///
+/// Only the owner may do this: the name lives inside the owner-signed treaty, so
+/// a member's attempt is refused here and again by every access point (§6.2).
+/// The revision reaches the access points through `publish_treaty` and the rest
+/// of the members as a kind=3 policy event they adopt on their next pull.
+#[tauri::command]
+async fn rename_room(
+    state: State<'_, AppState>,
+    room_id: String,
+    name: String,
+) -> Result<SendView, String> {
+    let room = key32(&room_id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let out = c.rename_room(room, &name, now).map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
 #[tauri::command]
 async fn accept_invite(state: State<'_, AppState>, link: String) -> Result<InviteView, String> {
     submit(state.worker.clone(), move |c| {
@@ -1520,6 +1545,7 @@ async fn list_rooms(state: State<'_, AppState>) -> Result<Vec<RoomView>, String>
         .into_iter()
         .map(|r| RoomView {
             room_id: hex(&r.room_id),
+            name: r.name,
             epoch: r.epoch,
             archived: r.archived,
             owner: ao_core::identity::address(&r.owner),
@@ -1542,7 +1568,7 @@ async fn create_room(
         ApDecl, JoinPolicy, Member, Misc, Treaty, JOIN_OPEN, ROLE_MEMBER, ROLE_OWNER,
     };
 
-    let _ = name;
+    let created_name = name.trim().to_string();
     submit(state.worker.clone(), move |c| {
         let now = c.now();
         let me = c.member();
@@ -1575,7 +1601,7 @@ async fn create_room(
                 announcement_id: [0; 32],
             })
             .collect();
-        let treaty = Treaty {
+        let mut treaty = Treaty {
             version: 0,
             room_id: [0; 32],
             owner: me,
@@ -1594,19 +1620,27 @@ async fn create_room(
             misc: Misc {
                 media_threshold_bytes: 65_536,
                 report_recipients: vec![],
+                name: String::new(),
             },
             sig: [0; 64],
         };
+        // §6.1 misc key 2: the name the creator typed is the room's shared name,
+        // not a local label. The ceiling lives in the core.
+        treaty
+            .set_room_name(&created_name)
+            .map_err(|e| e.to_string())?;
+        let member_count = treaty.members.len();
         let created = c
             .create_room(treaty, &hints, now)
             .map_err(|e| e.to_string())?;
         Ok(RoomView {
             room_id: hex(&created.room_id),
+            name: created_name,
             epoch: 0,
             archived: false,
             owner: c.address(),
             owner_is_me: true,
-            members: 1,
+            members: member_count,
         })
     })
     .await
@@ -1915,6 +1949,7 @@ async fn room_treaty(state: State<'_, AppState>, room_id: String) -> Result<Trea
         }
         Ok(TreatyView {
             room_id: hex(&room),
+            name: treaty.room_name().to_owned(),
             owner: ao_core::identity::address(&treaty.owner),
             owner_is_me: treaty.owner == me,
             version: treaty.version,
@@ -2220,6 +2255,7 @@ async fn snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
         .into_iter()
         .map(|r| RoomView {
             room_id: hex(&r.room_id),
+            name: r.name,
             epoch: r.epoch,
             archived: r.archived,
             owner: ao_core::identity::address(&r.owner),
@@ -2850,12 +2886,21 @@ fn notify_inbound(
         return;
     }
 
-    // Rooms carry no name in the protocol view (`RoomSnapshot` has none), so a
-    // room event gets a neutral title. A direct event is named from the
-    // published snapshot, which costs no worker round-trip — the maintenance
-    // thread must never queue behind a network pull.
-    let title = if room.is_some() {
-        "群聊消息".to_string()
+    // A room event is titled with the room's shared name (§6.1 misc key 2) and
+    // falls back to the neutral line only while the room is unnamed. The name
+    // comes from the published snapshot, which costs no worker round-trip — the
+    // maintenance thread must never queue behind a network pull. A direct event
+    // is named from the same snapshot.
+    let title = if let Some(room_id) = room {
+        let room_hex = hex(room_id);
+        worker
+            .snapshot()
+            .rooms
+            .iter()
+            .find(|r| hex(&r.room_id) == room_hex)
+            .map(|r| r.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "群聊消息".to_string())
     } else {
         let writer_hex = hex(writer);
         worker
@@ -3102,6 +3147,7 @@ fn main() {
             open_url,
             add_member,
             remove_member,
+            rename_room,
             accept_invite,
             join_room,
             grant_invite,

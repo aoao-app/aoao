@@ -17,11 +17,17 @@ function toggle(address) {
 }
 
 async function submit() {
-  if (!name.value.trim() || busy.value) return;
+  const value = name.value.trim();
+  if (!value || busy.value) return;
+  // §6.1 misc 2 carries at most 64 bytes; check before the round-trip.
+  if (new TextEncoder().encode(value).length > 64) {
+    error.value = "房间名太长，请缩短";
+    return;
+  }
   busy.value = true;
   error.value = "";
   try {
-    await createRoom(name.value.trim(), picked.value);
+    await createRoom(value, picked.value);
     closeDialog();
   } catch (e) {
     error.value = String(e);

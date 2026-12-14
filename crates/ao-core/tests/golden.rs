@@ -26,6 +26,11 @@ const UNSIGNED: &str = "a90001015820ea4a6c63e29c520abef5507b132ec5f9954776aebebe
 const EVENT_ID: &str = "5336b88a42be813874e0f4c15696b82941f451b1712a36dce161dc2e1ccffaf6";
 const SIG: &str = "704a596c88ced884046410c94ba9aef772ecd7f90eef9a7190fcc15fb4094c84e674c35e28ce7501a62f8eab3b23c2b7ca590b36bc90080ee9162d81f7fa8a09";
 const CONTACT_CARD: &str = "a6005820db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d01835820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a15820a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a25820a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30301041a6955b900055840c95f6078351bf370cdaad419e0383fb20d388e487520f5cb01718d7f71579055d02c7cf5fadbeffac125fbb57c988ed809eaaa593a32666acaefdda271d1db020958b3a70001015820db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d026ce5908de78987e794a8e688b703a300582077777777777777777777777777777777777777777777777777777777777777770169696d6167652f706e67021910000480051a6955b9000658401657ee3e0d84e46aa3e5b7f74f37e17d25f60fe422d6a32b903ea9b882387f2decbad0d9e8f336b16a2f70806930de26ef46428321a75b5bf7a3e8957d275201";
+/// §6.1 misc key 2: the room's shared name rides inside the owner-signed treaty.
+const NAMED_TREATY: &str = "aa0001015820d489e70ccd31c79c7c8cd99140bfd1f5fbd3a1288e429f542be525ddf7808568025820af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d03000481a4005820af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d0100021a6955b900035820af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d0581a2005820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1015820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b106a600000180021a00015180031864041a00093a800500078008a3001a040000000180026ce591a8e69cabe5be92e6ada50958406f02a18869eccf926fe1b38ea3f69e375d050bbb6104edf6e900e1ffcf6cba34384f073f7cf8e2f6ba171419839511dd49c043ebbe42a99780848f59819f330c";
+/// The same room before it was named. misc has no key 2, so a treaty written
+/// before the field existed still verifies and re-encodes byte for byte.
+const UNNAMED_TREATY: &str = "aa0000015820d489e70ccd31c79c7c8cd99140bfd1f5fbd3a1288e429f542be525ddf7808568025820af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d03000481a4005820af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d0100021a6955b900035820af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d0581a2005820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1015820b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b106a600000180021a00015180031864041a00093a800500078008a2001a040000000180095840f084b0a66153de556043b8baa3f771032e7fba4ef0f0d18c83e50d0e4bac10f3ca073f915f50ee7b0bf62029c0d5484a33beda2352759d654a8df42d3c07e40a";
 const MERKLE_ROOT: &str = "ca6b7b3e674ac86c1027b59c87c064fc3bc27b313294c75f83bd05fdd13f0dcf";
 const INCLUSION_3: &str = "fca89f57c9f8c8eb4047a7ff9d333acf9e0f3384b20b255bceab0f216dcca267,60a53eed0de87a90c8e59427c59c46253c33a76a09502a51801300927b7e6bdc,f58aaab46122102d66b00c5eb50b13dd763b5f800139b424fda8b1cacae1408a";
 /// §5.2 key 4: a reply quoting (writer 0x52…, seq 9). Pinned because a quote
@@ -173,4 +178,27 @@ fn content_payload_quote_and_forward_match_published_vectors() {
     let back = ContentPayload::from_bytes(&forward);
     assert_eq!(back.forward_from.as_deref(), Some("张三"));
     assert!(back.quote.is_none());
+}
+
+#[test]
+fn treaty_room_name_is_inside_the_signed_bytes() {
+    let raw = hex(NAMED_TREATY);
+    let named = ao_core::treaty::Treaty::from_bytes(&raw).expect("named treaty parses");
+    assert_eq!(named.room_name(), "周末徒步");
+    assert!(named.verify().is_ok(), "published named treaty verifies");
+    assert_eq!(
+        named.to_bytes().unwrap(),
+        raw,
+        "re-encoding is byte-identical"
+    );
+
+    let raw = hex(UNNAMED_TREATY);
+    let unnamed = ao_core::treaty::Treaty::from_bytes(&raw).expect("unnamed treaty parses");
+    assert_eq!(unnamed.room_name(), "");
+    assert!(unnamed.verify_genesis().is_ok());
+    assert_eq!(
+        unnamed.to_bytes().unwrap(),
+        raw,
+        "an unnamed treaty keeps its pre-name bytes"
+    );
 }

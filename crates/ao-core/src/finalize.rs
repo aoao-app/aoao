@@ -267,6 +267,7 @@ mod tests {
             misc: Misc {
                 media_threshold_bytes: 1,
                 report_recipients: vec![],
+                name: String::new(),
             },
             sig: [0; 64],
         };

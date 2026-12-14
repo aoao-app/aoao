@@ -93,6 +93,7 @@ fn treaty_for(owner: [u8; 32], member: [u8; 32], ap_id: [u8; 32]) -> Treaty {
         misc: Misc {
             media_threshold_bytes: 64 * 1024 * 1024,
             report_recipients: Vec::new(),
+            name: String::new(),
         },
         sig: [0; 64],
     }

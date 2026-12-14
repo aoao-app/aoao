@@ -68,6 +68,9 @@ pub struct ContactSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomSnapshot {
     pub room_id: Key32,
+    /// The room's shared name (§6.1 misc key 2). Empty when unnamed; the UI is
+    /// free to fall back, but the toast title needs it without a worker round-trip.
+    pub name: String,
     pub epoch: u64,
     pub archived: bool,
     pub owner: Key32,
@@ -137,6 +140,7 @@ fn fill(client: &mut Client, out: &mut Snapshot) {
                 let treaty = ao_core::treaty::Treaty::from_bytes(&row.treaty_raw).ok()?;
                 Some(RoomSnapshot {
                     room_id: row.room_id,
+                    name: treaty.room_name().to_owned(),
                     epoch: row.epoch,
                     archived: row.archived.is_some(),
                     owner: treaty.owner,

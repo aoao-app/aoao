@@ -643,6 +643,7 @@ fn sample_treaty() -> (ao_core::treaty::Treaty, SigningKey) {
         misc: Misc {
             media_threshold_bytes: 64 * 1024 * 1024,
             report_recipients: vec![],
+            name: String::new(),
         },
         sig: [0; 64],
     };
@@ -653,10 +654,19 @@ fn sample_treaty() -> (ao_core::treaty::Treaty, SigningKey) {
 
 fn treaty_vectors() {
     println!("[treaty]");
-    let (t, _owner) = sample_treaty();
+    let (t, owner) = sample_treaty();
     println!("room_id = {}", hex(&t.room_id));
     println!("genesis_treaty = {}", hex(&t.to_bytes().unwrap()));
     println!("genesis_verifies = {}", t.verify_genesis().is_ok());
+    // §6.1 misc key 2: a named revision differs from the unnamed genesis only by
+    // that one key, so this pins both the key position and its encoding. An
+    // unnamed treaty omits the key entirely (see genesis_treaty above).
+    let mut named = t.clone();
+    named.set_room_name("周末徒步").unwrap();
+    named.version += 1;
+    named.sign(&owner).unwrap();
+    println!("named_treaty = {}", hex(&named.to_bytes().unwrap()));
+    println!("named_treaty_verifies = {}", named.verify().is_ok());
     println!();
 }
 
@@ -972,6 +982,7 @@ fn finalize_binding_vectors() {
         misc: Misc {
             media_threshold_bytes: 1,
             report_recipients: vec![],
+            name: String::new(),
         },
         sig: [0; 64],
     };

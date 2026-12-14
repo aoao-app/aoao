@@ -550,7 +550,23 @@
   misc = {
     0: uint,           ; media_threshold_bytes（默认 64 MiB）
     1: [* pubkey],     ; report_recipients
+    2: tstr,           ; name：房间名，≤64 字节；空或缺失表示未命名
   }
+
+  房间名（misc.2）是条约字段，不是客户端的本地标签：同一条约的成员看到同一个名字。
+  改名由 owner 发起，写 misc.2 → version + 1 → 重新签名并发布完整条约；epoch 不变
+  （§6.3 快政策：misc 变更 owner 单签即生效，无 MLS 变更）。传播走与成员变更相同的两条
+  路径：ROOM_PUSH 的 treaty 字段让接入点立刻采纳，一条 kind=3 事件供其余成员从房间日志
+  采纳（§6.4）。非 owner 发起的修订 MUST 被拒绝，接入点的拒绝码取决于修订是否带 owner 签名：
+  成员自签、保留 owner 字段的修订缺少 owner 签名，先失败于本节验签，接入点回 0x01 BAD_ENCODING；
+  成员转发一份 owner 已签修订时条约本身验签通过，但 policy 事件的 writer 不是修订后条约的 owner，
+  回 0x09 OWNER_REQUIRED（§6.4）。空名表示未命名，此时
+  key 2 省略，未命名的条约与加入该字段之前的字节完全一致。客户端的本机备注不属于协议，
+  MUST NOT 写进条约。
+
+  兼容性：未实现该键的客户端在解码后重编码时丢弃未知键（§4.2 的「保留未知键」只约束 CBOR
+  层，条约结构体按已知字段重建），因此带名的修订在旧客户端上验签失败——升级前的客户端与
+  未改名房间照常互通，改名后需要双方都支持 misc.2。新增键号只加不改，不影响已发布键的含义。
 
   条约全量传输，不做增量 diff。修订时 version + 1，发新的完整条约。
 
@@ -578,8 +594,9 @@
 
 ### 6.3 三类修订
 
-  快政策（join_policy、misc）：
+  快政策（join_policy、misc，含房间名 misc.2）：
     owner 单签即生效，不需要 finalize，不需要 joint。理由：紧急止血要秒级。
+    不涉及 MLS 状态，因此只 version + 1、epoch 不变。
 
   常规条约修订（成员、角色、接入点名单）：
     需要 quorum 个现任接入点 finalize + owner 签名。

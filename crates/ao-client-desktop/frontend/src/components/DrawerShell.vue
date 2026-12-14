@@ -13,7 +13,9 @@ import {
   openDialog,
   prefs,
   rejectJoin,
+  renameRoom,
   roomName,
+  roomNote,
   sendCard,
   setRoomName,
   state,
@@ -25,14 +27,19 @@ import {
 const panelEl = ref(null);
 const closeEl = ref(null);
 const nameEl = ref(null);
+const noteEl = ref(null);
 const inviteBusy = ref(false);
 const cardBusy = ref(false);
 const busyRequest = ref("");
 const confirmLeave = ref(false);
-// Inline rename of the local display name. The protocol carries no room name,
-// so this only changes what this device shows.
+// Inline rename of the shared room name (§6.1 misc key 2). The revision is
+// owner-signed and travels as a policy event, so members see it on their next
+// pull — this is not a local label.
 const renaming = ref(false);
 const nameDraft = ref("");
+// The local note (「备注」): this device only, never sent to anyone.
+const editingNote = ref(false);
+const noteDraft = ref("");
 let lastFocus = null;
 
 const session = computed(() => activeSession.value);
@@ -124,17 +131,50 @@ function startRename() {
   nextTick(() => nameEl.value?.focus());
 }
 
-function saveRename() {
+async function saveRename() {
   const value = nameDraft.value.trim();
-  if (!value || !session.value) return;
-  setRoomName(session.value.id, value);
-  renaming.value = false;
-  toast("房间名称已更新");
+  if (!session.value) return;
+  // §6.1 misc 2 carries at most 64 bytes; say so before the round-trip.
+  if (new TextEncoder().encode(value).length > 64) {
+    toast("房间名太长，请缩短", "error");
+    return;
+  }
+  if (value === roomName(session.value.id)) {
+    renaming.value = false;
+    return;
+  }
+  try {
+    await renameRoom(session.value.id, value);
+    renaming.value = false;
+    toast("房间名称已更新，成员同步后可见");
+  } catch (e) {
+    toast(`改名失败：${e}`, "error");
+  }
 }
 
 function cancelRename() {
   renaming.value = false;
   nameDraft.value = "";
+}
+
+function startNote() {
+  if (!session.value) return;
+  noteDraft.value = roomNote(session.value.id);
+  editingNote.value = true;
+  nextTick(() => noteEl.value?.focus());
+}
+
+function saveNote() {
+  if (!session.value) return;
+  setRoomName(session.value.id, noteDraft.value);
+  editingNote.value = false;
+  noteDraft.value = "";
+  toast(roomNote(session.value.id) ? "备注已更新" : "备注已清除");
+}
+
+function cancelNote() {
+  editingNote.value = false;
+  noteDraft.value = "";
 }
 
 function toggleArchive() {
@@ -194,23 +234,47 @@ async function doLeave() {
             <section class="drawer-section">
               <div class="section-head">
                 <h3>房间名称</h3>
-                <button v-if="!renaming" class="ghost small" @click="startRename">改名</button>
+                <button v-if="isOwner && !renaming" class="ghost small" @click="startRename">改名</button>
               </div>
               <div v-if="renaming" class="inline-form">
                 <input
                   ref="nameEl"
                   v-model="nameDraft"
-                  maxlength="48"
+                  maxlength="64"
                   aria-label="房间名称"
                   autocomplete="off"
                   @keydown.enter.prevent="saveRename"
                   @keydown.esc.stop="cancelRename"
                 />
-                <button class="primary small" :disabled="!nameDraft.trim()" @click="saveRename">保存</button>
+                <button class="primary small" @click="saveRename">保存</button>
                 <button class="ghost small" @click="cancelRename">取消</button>
               </div>
               <p v-else class="muted small">{{ roomName(session.id) }}</p>
-              <p class="muted small">只改本机显示名，其他成员看到的名字由他们自己设置。</p>
+              <p class="muted small">
+                {{ isOwner ? "名称对所有成员生效，成员同步后看到新名字。" : "只有群主可以改名。" }}
+              </p>
+            </section>
+
+            <section class="drawer-section">
+              <div class="section-head">
+                <h3>备注</h3>
+                <button v-if="!editingNote" class="ghost small" @click="startNote">编辑</button>
+              </div>
+              <div v-if="editingNote" class="inline-form">
+                <input
+                  ref="noteEl"
+                  v-model="noteDraft"
+                  maxlength="48"
+                  aria-label="房间备注"
+                  autocomplete="off"
+                  @keydown.enter.prevent="saveNote"
+                  @keydown.esc.stop="cancelNote"
+                />
+                <button class="primary small" @click="saveNote">保存</button>
+                <button class="ghost small" @click="cancelNote">取消</button>
+              </div>
+              <p v-else class="muted small">{{ roomNote(session.id) || "未设置" }}</p>
+              <p class="muted small">只有这个设备上显示，不同步给其他成员。</p>
             </section>
 
             <section class="drawer-section">
