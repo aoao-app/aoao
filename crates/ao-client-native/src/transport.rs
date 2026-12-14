@@ -14,9 +14,9 @@ use ao_client_core::host::{
 };
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins,
-    PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
-    TypingNotice,
+    BlobGet, BlobPut, BlobReply, Credential, CredentialReply, Join, JoinReply, PeerQuery,
+    PendingJoins, PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush, TypingNotice,
 };
 use ao_runtime::{RoutingWire, Wire};
 use ed25519_dalek::SigningKey;
@@ -217,7 +217,7 @@ impl Transport for NativeTransport {
         ep: &Endpoint,
         cert: &DeviceCert,
         get: &BlobGet,
-    ) -> TransportResult<Vec<u8>> {
+    ) -> TransportResult<BlobReply> {
         self.with_carriers(ep, |bytes| self.wire.blob_get(bytes, cert, get))
     }
 

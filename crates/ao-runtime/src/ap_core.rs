@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ao_core::{
+    blob::{BlobUpload, ChunkError, BLOB_CHUNK_BYTES},
     checkpoint::{Checkpoint, Rejection, Tracker as CheckpointTracker},
     credentials::{Attachment, Redirect},
     event,
@@ -66,6 +67,15 @@ pub const TYPING_TTL_SECS: u64 = 30;
 pub const TYPING_QUEUE_MAX: usize = 64;
 /// Cap across all recipients, so many senders cannot grow the map together.
 pub const TYPING_TOTAL_MAX: usize = 4096;
+
+/// How long an unfinished chunked media upload survives without a new chunk
+/// (§9.3). A dropped connection is retransmitted from offset 0; an abandoned
+/// upload must not hold memory forever.
+pub const BLOB_UPLOAD_TTL_SECS: u64 = 300;
+/// Unfinished uploads one device may keep at once. A chunked upload is
+/// sequential, so a well-behaved client has one; the cap only bounds a device
+/// that opens many.
+pub const BLOB_UPLOADS_PER_WRITER: usize = 4;
 
 /// Publish a kind=12 checkpoint after this many new events in a room (§7.3).
 pub const CHECKPOINT_EVENT_INTERVAL: u64 = 100;
@@ -132,6 +142,11 @@ pub struct ApCore {
     /// §5.6 typing: recipient identity → signals queued for its next pull.
     /// Memory only; the map is pruned on every use and never persisted.
     typing: HashMap<[u8; 32], Vec<TypingQueued>>,
+    /// §9.3 chunked uploads in flight: (uploading device, object address) →
+    /// the bytes assembled so far. Memory only, and nothing here is readable:
+    /// an object is stored on the last chunk and only then becomes fetchable,
+    /// so an interrupted upload leaves no half object behind.
+    blob_uploads: HashMap<([u8; 32], [u8; 32]), BlobUpload>,
 }
 
 impl ApCore {
@@ -156,6 +171,7 @@ impl ApCore {
             checkpoint_trackers: HashMap::new(),
             checkpoint_alerts: Vec::new(),
             typing: HashMap::new(),
+            blob_uploads: HashMap::new(),
         };
         if let Some(dir) = &data_dir {
             let store = ao_storage::SqliteStorage::open(&dir.join("ap.db"))
@@ -1412,43 +1428,103 @@ impl ApCore {
         self.peer_query(auth, query)
     }
 
-    /// Store one media object (§9.3). The bytes are opaque: the address is
-    /// over the plaintext, so the access point cannot check it and must not
-    /// try. Re-uploading an address never replaces stored bytes.
-    fn blob_put(&mut self, put: &BlobPut) -> Result<Vec<u8>, u8> {
+    /// Store one chunk of a media object (§2.4/§9.3). The bytes are opaque: the
+    /// address is over the plaintext, so the access point cannot check it and
+    /// must not try. Chunks must arrive at contiguous offsets starting at 0; a
+    /// hole, a reordering or a repeat with different bytes is refused with
+    /// `0x1b BLOB_CHUNK_GAP`, so a broken transfer can never assemble an object
+    /// nobody can read. The object becomes fetchable only when the chunk flagged
+    /// `last` completes it, and re-uploading an address never replaces stored
+    /// bytes.
+    fn blob_put(&mut self, auth: &HelloAuth, put: &BlobPut) -> Result<Vec<u8>, u8> {
         let Some(store) = self.storage.clone() else {
             return Err(ErrorCode::NotAttached.as_u8());
         };
         let now = self.now();
-        store
-            .put_blob(&put.object_hash, &put.body, now)
-            .map_err(|_| ErrorCode::QuotaExceeded.as_u8())?;
+        self.prune_blob_uploads(now);
+        let key = (auth.writer, put.object_hash);
+        if !self.blob_uploads.contains_key(&key) {
+            let inflight = self
+                .blob_uploads
+                .keys()
+                .filter(|(writer, _)| *writer == auth.writer)
+                .count();
+            if inflight >= BLOB_UPLOADS_PER_WRITER {
+                return Err(ErrorCode::QuotaExceeded.as_u8());
+            }
+            self.blob_uploads
+                .insert(key, BlobUpload::new(put.object_hash, now));
+        }
+        let upload = self
+            .blob_uploads
+            .get_mut(&key)
+            .expect("upload inserted above");
+        let pushed = upload.push(put);
+        upload.touch(now);
+        let complete = pushed.map_err(|e| match e {
+            // The object or the chunk is above what §9.3 allows.
+            ChunkError::TooLarge => ErrorCode::QuotaExceeded.as_u8(),
+            // A hole, a reordering, an unstable total or conflicting repeats.
+            ChunkError::OutOfOrder => ErrorCode::BlobChunkGap.as_u8(),
+        })?;
+        if complete {
+            let complete = self.blob_uploads.remove(&key).expect("upload in flight");
+            store
+                .put_blob(&put.object_hash, complete.bytes(), now)
+                .map_err(|_| ErrorCode::QuotaExceeded.as_u8())?;
+        }
         BlobReply {
             object_hash: put.object_hash,
             body: Vec::new(),
+            offset: put.offset,
+            total: put.total,
+            last: put.last,
         }
         .to_frame()
         .and_then(|f| f.encode())
         .map_err(|_| ErrorCode::BadEncoding.as_u8())
     }
 
-    /// Serve one media object by address. An unknown address answers
-    /// `0x14 BLOB_HASH_MISMATCH`, the only failure a reader can act on.
+    /// Serve one chunk of a stored media object. An unknown address answers
+    /// `0x14 BLOB_HASH_MISMATCH`, the only failure a reader can act on; an
+    /// offset past the stored size answers `0x1b`, because that means the reader
+    /// skipped bytes rather than that the object is missing.
     fn blob_get(&mut self, get: &BlobGet) -> Result<Vec<u8>, u8> {
         let Some(store) = self.storage.clone() else {
             return Err(ErrorCode::NotAttached.as_u8());
         };
-        let body = store
-            .blob(&get.object_hash)
+        // Read the size first, then only the chunk: loading a 64 MiB object once
+        // per chunk would copy it eight times for one fetch.
+        let total = store
+            .blob_size(&get.object_hash)
             .map_err(|_| ErrorCode::QuotaExceeded.as_u8())?
             .ok_or(ErrorCode::BlobHashMismatch.as_u8())?;
+        if get.offset > total {
+            return Err(ErrorCode::BlobChunkGap.as_u8());
+        }
+        let body = store
+            .blob_range(&get.object_hash, get.offset, BLOB_CHUNK_BYTES)
+            .map_err(|_| ErrorCode::QuotaExceeded.as_u8())?
+            .ok_or(ErrorCode::BlobHashMismatch.as_u8())?;
+        let last = get.offset + body.len() as u64 == total;
         BlobReply {
             object_hash: get.object_hash,
             body,
+            offset: get.offset,
+            total,
+            last,
         }
         .to_frame()
         .and_then(|f| f.encode())
         .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Drop chunked uploads whose sender went away. A client that loses its
+    /// connection retransmits from offset 0 later; keeping the partial buffer
+    /// forever would let an abandoned upload hold memory.
+    fn prune_blob_uploads(&mut self, now: u64) {
+        self.blob_uploads
+            .retain(|_, upload| now.saturating_sub(upload.touched_at()) <= BLOB_UPLOAD_TTL_SECS);
     }
 
     pub fn attach(
@@ -2321,7 +2397,7 @@ impl ApCore {
                 Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
             },
             wire::BLOB_PUT => match BlobPut::from_frame(&frame) {
-                Ok(p) => match self.blob_put(&p) {
+                Ok(p) => match self.blob_put(auth, &p) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

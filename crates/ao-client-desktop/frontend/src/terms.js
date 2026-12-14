@@ -13,6 +13,8 @@
  */
 import { reactive } from "vue";
 
+import { MEDIA_LIMIT_MB } from "./media.js";
+
 const zh = {
   appName: "aoao",
   searchPlaceholder: "搜索会话或联系人",
@@ -158,7 +160,7 @@ const zh = {
   mediaLoading: "正在获取…",
   mediaRetry: "重新获取",
   mediaFailed: "文件暂时取不到",
-  mediaTooLarge: "文件超过当前版本单文件上限 8 MB",
+  mediaTooLarge: `文件超过当前版本单文件上限 ${MEDIA_LIMIT_MB} MB`,
   // Send-side failures. The shell reports per-target endpoint labels and client
   // errors; those stay in the console, the bubble only says what a person can
   // act on.
@@ -637,7 +639,7 @@ const en = {
   mediaLoading: "Fetching…",
   mediaRetry: "Fetch again",
   mediaFailed: "File is unavailable right now",
-  mediaTooLarge: "Files are limited to 8 MB in this version",
+  mediaTooLarge: `Files are limited to ${MEDIA_LIMIT_MB} MB in this version`,
   mediaSendFailed: "File was not sent",
   mediaSendFailedHint: "File was not sent — click the red mark to retry",
   mediaSendSlow: "File is sending slowly, still connecting…",

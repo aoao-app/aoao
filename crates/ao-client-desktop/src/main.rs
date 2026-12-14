@@ -815,23 +815,31 @@ async fn send_message(
 
 /// Largest file the composer may hand to the shell.
 ///
-/// A media object travels in one `BLOB_PUT` frame (§2.4) and a frame tops out
-/// at 8 MiB, so that is the real ceiling: a bigger file would pass the UI and
-/// then fail on the wire. The protocol's own allowance is higher; the gate is
-/// `min` of the two until chunked transfer lands.
-const MAX_MEDIA_BYTES: u64 = 8 * 1024 * 1024;
+/// A media object travels as §2.4 chunks, so the 8 MiB frame cap no longer
+/// bounds it. What does bound it is the stored-object cap (`§9.3`, 64 MiB) and
+/// the sealing overhead a plaintext picks up on the way (`nonce || ciphertext`,
+/// so nonce + tag more bytes). Both numbers live in `ao-core` so the gate, the
+/// manifest check and the access point cannot disagree:
+/// `MAX_MEDIA_PLAINTEXT_BYTES = MAX_MEDIA_OBJECT_BYTES - SEALED_SIZE_OVERHEAD`.
+const MAX_MEDIA_BYTES: u64 = ao_core::media::MAX_MEDIA_PLAINTEXT_BYTES;
 
 #[derive(Serialize)]
 struct PickedMedia {
     path: String,
     name: String,
     mime: String,
+    /// Size in bytes, so the window can apply the same ceiling the shell does
+    /// and show the limit instead of a generic failure.
+    size: u64,
 }
 
 fn too_large(size: u64) -> String {
+    // The limit in whole MB: 64 MiB minus the 28-byte sealing overhead reads as
+    // "64 MB" and must keep reading that way if the constants move.
     format!(
-        "文件 {:.1} MB，超过当前版本单文件上限 8 MB",
-        size as f64 / (1024.0 * 1024.0)
+        "文件 {:.1} MB，超过当前版本单文件上限 {:.0} MB",
+        size as f64 / (1024.0 * 1024.0),
+        MAX_MEDIA_BYTES as f64 / (1024.0 * 1024.0)
     )
 }
 
@@ -952,6 +960,7 @@ async fn pick_media(app: tauri::AppHandle) -> Result<Option<PickedMedia>, String
         name: file_label(&path),
         mime: mime_for_path(&path),
         path: path.to_string_lossy().into_owned(),
+        size: meta.len(),
     }))
 }
 

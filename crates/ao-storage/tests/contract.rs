@@ -128,6 +128,36 @@ fn media_blobs_are_content_addressed_and_first_write_wins() {
 }
 
 #[test]
+fn a_stored_object_is_readable_by_range_without_loading_all_of_it() {
+    let (_dir, store) = db();
+    let hash = key(7);
+    let body: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    store.put_blob(&hash, &body, 1).unwrap();
+    assert_eq!(store.blob_size(&hash).unwrap(), Some(1000));
+    assert_eq!(
+        store.blob_range(&hash, 0, 400).unwrap().unwrap(),
+        body[..400]
+    );
+    assert_eq!(
+        store.blob_range(&hash, 400, 400).unwrap().unwrap(),
+        body[400..800]
+    );
+    // A short tail: the slice stops at the end of the object.
+    assert_eq!(
+        store.blob_range(&hash, 800, 400).unwrap().unwrap(),
+        body[800..]
+    );
+    // An offset exactly at the end is an empty slice, not an error.
+    assert_eq!(
+        store.blob_range(&hash, 1000, 400).unwrap().unwrap(),
+        Vec::<u8>::new()
+    );
+    // An unknown address has no size and no bytes.
+    assert!(store.blob_size(&key(8)).unwrap().is_none());
+    assert!(store.blob_range(&key(8), 0, 10).unwrap().is_none());
+}
+
+#[test]
 fn events_are_append_only_and_deduplicated() {
     let (_dir, store) = db();
     let recipient = key(1);

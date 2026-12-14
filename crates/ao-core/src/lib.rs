@@ -5,6 +5,7 @@
 //! byte for byte — deterministic CBOR, event signing and ids, the RFC 9162
 //! Merkle log with inclusion/consistency proofs, and checkpoint judgement.
 
+pub mod blob;
 pub mod cbor;
 pub mod checkpoint;
 pub mod credentials;
@@ -69,6 +70,12 @@ pub enum ErrorCode {
     BadProof = 0x19,
     /// HTTP entry ticket (§2.2): expired or invalid; re-challenge.
     TicketExpired = 0x1a,
+    /// A media upload chunk arrived out of order: it skipped bytes the access
+    /// point never received, ran past the declared total, or repeated an offset
+    /// with different bytes (§2.4/§9.3). Nothing is stored; the sender restarts
+    /// the object. Distinct from `0x14` so a sender can tell "my transfer broke"
+    /// from "this access point does not hold the object".
+    BlobChunkGap = 0x1b,
 }
 
 impl ErrorCode {

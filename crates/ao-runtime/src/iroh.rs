@@ -35,10 +35,10 @@ use crate::transport::{
     parse_room_sync_reply, parse_typing_ack, PullPage, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    self, BlobGet, BlobPut, Credential, CredentialReply, Frame, Join, JoinReply, PeerEnvelope,
-    PeerQuery, PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile,
-    ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
-    TypingNotice,
+    self, BlobGet, BlobPut, BlobReply, Credential, CredentialReply, Frame, Join, JoinReply,
+    PeerEnvelope, PeerQuery, PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push,
+    Reconcile, ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync,
+    RoomSyncReply, Ticket, TypingNotice,
 };
 
 /// One client request/reply exchange is bounded by this many seconds (§2.4).
@@ -1049,7 +1049,7 @@ impl Wire for IrohWire {
         parse_blob_put_reply(&frame)
     }
 
-    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<BlobReply> {
         let req = get
             .to_frame()
             .and_then(|f| f.encode())

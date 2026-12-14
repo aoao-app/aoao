@@ -8,9 +8,9 @@ use std::fmt;
 
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins,
-    PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
-    TypingNotice,
+    BlobGet, BlobPut, BlobReply, Credential, CredentialReply, Join, JoinReply, PeerQuery,
+    PendingJoins, PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
+    RoomPush, TypingNotice,
 };
 
 pub type Key32 = [u8; 32];
@@ -405,12 +405,21 @@ pub trait Transport: Send + Sync {
     /// The answer only reports the AP's state; membership follows the owner's
     /// `join_approve` in the room log.
     fn join(&self, ep: &Endpoint, cert: &DeviceCert, join: &Join) -> TransportResult<JoinReply>;
-    /// Upload one media object to an access point (§9.3, frame 32).
+    /// Upload one §2.4 chunk of a media object to an access point (§9.3, frame
+    /// 32). The core splits the object with `ao_core::blob::BlobPut::chunks` and
+    /// feeds the chunks in order; a transport carries one frame per call.
     fn blob_put(&self, ep: &Endpoint, cert: &DeviceCert, put: &BlobPut) -> TransportResult<()>;
-    /// Fetch one media object from an access point (frame 33/34). `Rejected`
-    /// carries `0x14` when the access point does not hold it.
-    fn blob_get(&self, ep: &Endpoint, cert: &DeviceCert, get: &BlobGet)
-        -> TransportResult<Vec<u8>>;
+    /// Fetch one §2.4 chunk of a media object from an access point (frame
+    /// 33/34). `Rejected` carries `0x14` when the access point does not hold the
+    /// object and `0x1b` when the offset skipped bytes. The reply says where the
+    /// chunk sits and whether it ended the object, so the caller keeps asking
+    /// until `last`.
+    fn blob_get(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        get: &BlobGet,
+    ) -> TransportResult<BlobReply>;
     /// Fetch an `oss` source (§9.3): a plain HTTP GET of opaque bytes. The core
     /// verifies the object hash before trusting them.
     fn fetch_url(&self, url: &str) -> TransportResult<Vec<u8>>;

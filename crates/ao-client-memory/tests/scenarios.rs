@@ -2739,3 +2739,150 @@ fn receipts_queued_while_offline_are_flushed_after_reconnect() {
     assert_eq!(delivered[0].reader, b_member);
     assert_eq!(delivered[0].watermark(&a_device), Some(0));
 }
+
+// ---- media chunking (§2.4 BLOB_PUT/GET, §9.3) ------------------------------
+
+/// Deterministic payload of any size; a literal this big would bloat the test.
+fn media_bytes(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    while out.len() < len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn a_twenty_mib_object_travels_chunk_by_chunk_and_arrives_intact() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 71);
+    let (mut b, _) = new_client(&rig, 72);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    // 20 MiB is far above the 8 MiB frame cap: before chunked transfer this
+    // failed on the wire with "frame too large".
+    let bytes = media_bytes(20 * 1024 * 1024);
+    let hash = ao_core::object_hash(&bytes);
+    let sent = a
+        .send_media(
+            ao_client_core::MediaTarget::Peer(b.member()),
+            &bytes,
+            "application/octet-stream",
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+
+    assert_eq!(b.pull(a.member(), NOW + 1).unwrap().applied, 1);
+    let fetched = b.fetch_media(&hash).unwrap();
+    assert_eq!(fetched.len(), 20 * 1024 * 1024);
+    assert_eq!(
+        Sha256::digest(&fetched),
+        Sha256::digest(&bytes),
+        "the fetched object must be the sent one, byte for byte"
+    );
+    assert_eq!(ao_core::object_hash(&fetched), hash);
+    assert_eq!(
+        rig.transport.stored_blobs(AP1),
+        1,
+        "one object, assembled from several chunks"
+    );
+}
+
+#[test]
+fn media_sizes_around_the_chunk_boundary_roundtrip_through_the_client() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 73);
+    let (mut b, _) = new_client(&rig, 74);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    for (round, size) in [
+        ao_core::blob::BLOB_CHUNK_BYTES - 1,
+        ao_core::blob::BLOB_CHUNK_BYTES,
+        ao_core::blob::BLOB_CHUNK_BYTES + 1,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = NOW + round as u64 * 10;
+        let bytes = media_bytes(size);
+        let hash = ao_core::object_hash(&bytes);
+        a.send_media(
+            ao_client_core::MediaTarget::Peer(b.member()),
+            &bytes,
+            "application/octet-stream",
+            now,
+        )
+        .unwrap();
+        assert_eq!(b.pull(a.member(), now + 1).unwrap().applied, 1);
+        assert_eq!(
+            b.fetch_media(&hash).unwrap(),
+            bytes,
+            "size {size} must survive the chunk boundary"
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_upload_stores_nothing_and_the_retry_restarts_from_the_head() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 75);
+    let (mut b, _) = new_client(&rig, 76);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let bytes = media_bytes(ao_core::blob::BLOB_CHUNK_BYTES + 4000);
+    let hash = ao_core::object_hash(&bytes);
+    let chunks = bytes.len().div_ceil(ao_core::blob::BLOB_CHUNK_BYTES);
+    assert_eq!(chunks, 2);
+
+    // The connection drops after the first chunk of two.
+    rig.transport.fail_blob_put_after(Some(1));
+    let failed = a.send_media(
+        ao_client_core::MediaTarget::Peer(b.member()),
+        &bytes,
+        "application/octet-stream",
+        NOW,
+    );
+    assert!(failed.is_err(), "a half upload cannot be reported as sent");
+    assert_eq!(
+        rig.transport.stored_blobs(AP1),
+        0,
+        "an interrupted upload leaves no readable object behind"
+    );
+    assert_eq!(
+        rig.transport.blob_puts(),
+        2,
+        "the sender stopped at the drop"
+    );
+
+    // The retry re-sends from offset 0, so both chunks go out again.
+    rig.transport.fail_blob_put_after(None);
+    let sent = a
+        .send_media(
+            ao_client_core::MediaTarget::Peer(b.member()),
+            &bytes,
+            "application/octet-stream",
+            NOW + 1,
+        )
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+    assert_eq!(
+        rig.transport.blob_puts(),
+        4,
+        "a retry retransmits the whole object, not the missing tail"
+    );
+    assert_eq!(rig.transport.stored_blobs(AP1), 1);
+
+    assert_eq!(b.pull(a.member(), NOW + 2).unwrap().applied, 1);
+    assert_eq!(b.fetch_media(&hash).unwrap(), bytes);
+}

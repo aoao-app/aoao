@@ -17,6 +17,26 @@ pub const SOURCE_OSS: u64 = 2;
 /// Nonce length for ChaCha20-Poly1305; fixed in this draft (§9.1 field 5).
 pub const NONCE_LEN: u64 = 12;
 
+/// Poly1305 tag length, as sealed by ChaCha20-Poly1305 (§9.2).
+pub const TAG_LEN: u64 = 16;
+
+/// Bytes by which sealing grows a plaintext object: the nonce travels with the
+/// ciphertext and the tag is appended (`nonce || ciphertext`), so a stored
+/// object is exactly this much larger than its plaintext.
+pub const SEALED_SIZE_OVERHEAD: u64 = NONCE_LEN + TAG_LEN;
+
+/// Largest stored media object, in bytes: the ciphertext an access point keeps
+/// under one content address. This is the `media_threshold_bytes` default —
+/// objects above it may not advertise an OSS source (§9.1/§9.3) — and it is the
+/// number chunked transfer (§2.4) exists to make reachable: one object travels
+/// as `ceil(size / BLOB_CHUNK_BYTES)` frames.
+pub const MAX_MEDIA_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest plaintext object a client may seal and send: the stored-object cap
+/// minus the sealing overhead, so a legal plaintext never produces a ciphertext
+/// the access point has to refuse.
+pub const MAX_MEDIA_PLAINTEXT_BYTES: u64 = MAX_MEDIA_OBJECT_BYTES - SEALED_SIZE_OVERHEAD;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Encoding(cbor::Error),

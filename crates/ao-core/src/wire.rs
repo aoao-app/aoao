@@ -73,6 +73,12 @@ pub const TYPING: u64 = 35;
 pub const TYPING_STOP: u64 = 36;
 pub const TYPING_ACK: u64 = 37;
 
+/// §2.4 caps one frame at 8 MiB, measured on the encoded frame — the CBOR map
+/// `{0: kind, 1: body}` with its length prefix — not on the body alone.
+/// `ao-transport::MAX_FRAME` is the transport-side copy of this number; a test
+/// keeps the two equal.
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub kind: u64,
@@ -1636,14 +1642,27 @@ impl Proof {
     }
 }
 
-/// Store one media object (§9.3): the content address plus the opaque bytes.
-/// The access point cannot verify the address — it is over the plaintext and
-/// the bytes are ciphertext — so a wrong object is caught by the reader's
-/// BLAKE3 check, never here.
+/// One §2.4 chunk of a media object (§9.3): the content address, one slice of
+/// the opaque ciphertext, and where that slice sits in the whole object.
+///
+/// An object larger than one frame travels as a sequence of these at contiguous
+/// offsets; the access point assembles them and stores nothing until the chunk
+/// with `last` set arrives, so an interrupted upload is never readable. The
+/// access point cannot verify the address — it is over the plaintext and the
+/// bytes are ciphertext — so a wrong object is caught by the reader's BLAKE3
+/// check, never here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobPut {
     pub object_hash: [u8; 32],
+    /// This chunk's slice of the ciphertext, at most
+    /// [`crate::blob::BLOB_CHUNK_BYTES`].
     pub body: Vec<u8>,
+    /// Byte offset of this chunk inside the whole object.
+    pub offset: u64,
+    /// Size of the whole ciphertext object; identical in every chunk of it.
+    pub total: u64,
+    /// This chunk completes the object: `offset + body.len() == total`.
+    pub last: bool,
 }
 
 impl BlobPut {
@@ -1653,6 +1672,9 @@ impl BlobPut {
             Value::int_map(vec![
                 (0, Value::Bytes(self.object_hash.to_vec())),
                 (1, Value::Bytes(self.body.clone())),
+                (2, Value::Uint(self.offset)),
+                (3, Value::Uint(self.total)),
+                (4, Value::Bool(self.last)),
             ]),
         )
     }
@@ -1672,21 +1694,42 @@ impl BlobPut {
                 .and_then(Value::as_bytes)
                 .ok_or(cbor::Error::UnsupportedType("blob_put.body"))?
                 .to_vec(),
+            offset: v
+                .get(2)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("blob_put.offset"))?,
+            total: v
+                .get(3)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("blob_put.total"))?,
+            last: match v
+                .get(4)
+                .ok_or(cbor::Error::UnsupportedType("blob_put.last"))?
+            {
+                Value::Bool(b) => *b,
+                _ => return Err(cbor::Error::UnsupportedType("blob_put.last")),
+            },
         })
     }
 }
 
-/// Fetch one media object by content address (§9.3).
+/// Fetch one chunk of a media object by content address (§9.3). `offset` is the
+/// position the caller still needs: a fetch starts at 0 and continues from
+/// `offset + chunk length` until a reply says `last`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobGet {
     pub object_hash: [u8; 32],
+    pub offset: u64,
 }
 
 impl BlobGet {
     pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
         Frame::new(
             BLOB_GET,
-            Value::int_map(vec![(0, Value::Bytes(self.object_hash.to_vec()))]),
+            Value::int_map(vec![
+                (0, Value::Bytes(self.object_hash.to_vec())),
+                (1, Value::Uint(self.offset)),
+            ]),
         )
     }
 
@@ -1700,16 +1743,27 @@ impl BlobGet {
                 v.get(0)
                     .ok_or(cbor::Error::UnsupportedType("blob_get.object_hash"))?,
             )?,
+            offset: v
+                .get(1)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("blob_get.offset"))?,
         })
     }
 }
 
-/// Answer to both blob frames: the address and, for a GET, the stored bytes.
-/// A put acknowledgement carries an empty body.
+/// Answer to both blob frames: the address, the chunk that answers a GET and,
+/// for a PUT, the echoed chunk coordinates with an empty body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobReply {
     pub object_hash: [u8; 32],
     pub body: Vec<u8>,
+    /// Offset this chunk starts at: the requested offset for a GET, the echoed
+    /// chunk offset for a PUT.
+    pub offset: u64,
+    /// Size of the whole stored object.
+    pub total: u64,
+    /// This chunk ends the object.
+    pub last: bool,
 }
 
 impl BlobReply {
@@ -1719,6 +1773,9 @@ impl BlobReply {
             Value::int_map(vec![
                 (0, Value::Bytes(self.object_hash.to_vec())),
                 (1, Value::Bytes(self.body.clone())),
+                (2, Value::Uint(self.offset)),
+                (3, Value::Uint(self.total)),
+                (4, Value::Bool(self.last)),
             ]),
         )
     }
@@ -1738,6 +1795,21 @@ impl BlobReply {
                 .and_then(Value::as_bytes)
                 .ok_or(cbor::Error::UnsupportedType("blob_reply.body"))?
                 .to_vec(),
+            offset: v
+                .get(2)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("blob_reply.offset"))?,
+            total: v
+                .get(3)
+                .and_then(Value::as_uint)
+                .ok_or(cbor::Error::UnsupportedType("blob_reply.total"))?,
+            last: match v
+                .get(4)
+                .ok_or(cbor::Error::UnsupportedType("blob_reply.last"))?
+            {
+                Value::Bool(b) => *b,
+                _ => return Err(cbor::Error::UnsupportedType("blob_reply.last")),
+            },
         })
     }
 }
@@ -1834,18 +1906,25 @@ mod tests {
         let put = BlobPut {
             object_hash: [7; 32],
             body: vec![1, 2, 3],
+            offset: 4,
+            total: 7,
+            last: true,
         };
         let frame = BlobPut::from_frame(&put.to_frame().unwrap()).unwrap();
         assert_eq!(frame, put);
 
         let get = BlobGet {
             object_hash: [8; 32],
+            offset: 4096,
         };
         assert_eq!(BlobGet::from_frame(&get.to_frame().unwrap()).unwrap(), get);
 
         let reply = BlobReply {
             object_hash: [7; 32],
             body: vec![1, 2, 3],
+            offset: 4,
+            total: 7,
+            last: true,
         };
         assert_eq!(
             BlobReply::from_frame(&reply.to_frame().unwrap()).unwrap(),

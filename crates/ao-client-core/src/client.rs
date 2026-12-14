@@ -1161,6 +1161,103 @@ impl Client {
         }
     }
 
+    // ---- chunked objects (§2.4, §9.3) ----------------------------------
+
+    /// Upload one object to one access point, chunk by chunk (§2.4 BLOB_PUT).
+    ///
+    /// The access point stores the object only when the chunk flagged `last`
+    /// lands, so a transfer that breaks halfway leaves nothing readable behind:
+    /// a retry retransmits from offset 0 and replaces the partial bytes.
+    fn put_object(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        object_hash: &host::Key32,
+        body: &[u8],
+    ) -> host::TransportResult<()> {
+        for chunk in BlobPut::chunks(object_hash, body) {
+            self.transport.blob_put(ep, cert, &chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Fetch one object from one access point, chunk by chunk
+    /// (§2.4 BLOB_GET/BLOB_REPLY).
+    ///
+    /// A reply must sit exactly at the offset asked for, keep the same declared
+    /// total and add up to it; anything else is a broken transfer rather than an
+    /// object, so it is reported instead of returned. The caller still verifies
+    /// BLAKE3 over the assembled plaintext (§9.3) — this only checks framing.
+    fn get_object(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        object_hash: &host::Key32,
+    ) -> host::TransportResult<Vec<u8>> {
+        let mut offset = 0u64;
+        let mut total: Option<u64> = None;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let reply = self.transport.blob_get(
+                ep,
+                cert,
+                &BlobGet {
+                    object_hash: *object_hash,
+                    offset,
+                },
+            )?;
+            if reply.offset != offset {
+                return Err(host::TransportError::Fatal(format!(
+                    "chunk for offset {offset} answered as {}",
+                    reply.offset
+                )));
+            }
+            match total {
+                Some(seen) if seen != reply.total => {
+                    return Err(host::TransportError::Fatal(format!(
+                        "object size changed mid-fetch: {seen} then {}",
+                        reply.total
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    if reply.total > media::MAX_MEDIA_OBJECT_BYTES {
+                        return Err(host::TransportError::Fatal(format!(
+                            "object of {} bytes is above the {} cap",
+                            reply.total,
+                            media::MAX_MEDIA_OBJECT_BYTES
+                        )));
+                    }
+                    total = Some(reply.total);
+                }
+            }
+            let end = offset + reply.body.len() as u64;
+            if end > reply.total {
+                return Err(host::TransportError::Fatal(format!(
+                    "chunk at {offset} runs past the declared total {}",
+                    reply.total
+                )));
+            }
+            out.extend_from_slice(&reply.body);
+            if reply.last {
+                if out.len() as u64 != reply.total {
+                    return Err(host::TransportError::Fatal(format!(
+                        "last chunk ended at {} of {} bytes",
+                        out.len(),
+                        reply.total
+                    )));
+                }
+                return Ok(out);
+            }
+            if reply.body.is_empty() {
+                return Err(host::TransportError::Fatal(format!(
+                    "chunk at {offset} carried nothing and was not last"
+                )));
+            }
+            offset = end;
+        }
+    }
+
     /// Send one media object (§9): encrypt it with a fresh per-object key,
     /// upload the ciphertext to every access point the event will reach, and
     /// publish a kind=0 message carrying the manifest.
@@ -1176,6 +1273,16 @@ impl Client {
         mime: &str,
         now: u64,
     ) -> Result<SendOutcome> {
+        // §9.3: the stored object is ciphertext, so the ceiling a plaintext may
+        // reach is the storage cap minus nonce and tag. Refusing here names the
+        // limit; letting it through would fail chunk by chunk on the wire.
+        if bytes.len() as u64 > media::MAX_MEDIA_PLAINTEXT_BYTES {
+            return Err(protocol(format!(
+                "object is {} bytes, above the {} the protocol allows",
+                bytes.len(),
+                media::MAX_MEDIA_PLAINTEXT_BYTES
+            )));
+        }
         let (targets, wrap_key, epoch) = match target {
             MediaTarget::Peer(peer) => {
                 let targets = self.targets_for(&peer)?;
@@ -1232,14 +1339,7 @@ impl Client {
         let mut errors = Vec::new();
         for hint in &targets {
             let ep = Endpoint::from_hint(hint);
-            match self.transport.blob_put(
-                &ep,
-                &cert,
-                &BlobPut {
-                    object_hash,
-                    body: ciphertext.clone(),
-                },
-            ) {
+            match self.put_object(&ep, &cert, &object_hash, &ciphertext) {
                 Ok(()) => stored += 1,
                 Err(e) => errors.push(format!("{}: {e}", ep.label())),
             }
@@ -1310,13 +1410,7 @@ impl Client {
                     // 32-byte id and any direct addresses), which is exactly
                     // what `Endpoint` knows how to dial.
                     let ep = Endpoint::from_hint(&source.addr);
-                    self.transport.blob_get(
-                        &ep,
-                        &cert,
-                        &BlobGet {
-                            object_hash: *object_hash,
-                        },
-                    )
+                    self.get_object(&ep, &cert, object_hash)
                 }
                 media::SOURCE_OSS => match std::str::from_utf8(&source.addr) {
                     Ok(url) => self.transport.fetch_url(url),
@@ -1412,14 +1506,7 @@ impl Client {
         let mut errors = Vec::new();
         for hint in &targets {
             let ep = Endpoint::from_hint(hint);
-            match self.transport.blob_put(
-                &ep,
-                &cert,
-                &BlobPut {
-                    object_hash,
-                    body: ciphertext.clone(),
-                },
-            ) {
+            match self.put_object(&ep, &cert, &object_hash, &ciphertext) {
                 Ok(()) => stored += 1,
                 Err(e) => errors.push(format!("{}: {e}", ep.label())),
             }
@@ -1488,13 +1575,7 @@ impl Client {
         let mut errors = Vec::new();
         for hint in &endpoints {
             let ep = Endpoint::from_hint(hint);
-            let ciphertext = match self.transport.blob_get(
-                &ep,
-                &cert,
-                &BlobGet {
-                    object_hash: avatar.object_hash,
-                },
-            ) {
+            let ciphertext = match self.get_object(&ep, &cert, &avatar.object_hash) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     errors.push(format!("{}: {e}", ep.label()));

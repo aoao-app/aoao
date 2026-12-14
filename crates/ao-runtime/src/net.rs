@@ -4,7 +4,10 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 
-pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// §2.4 cap, taken from the protocol crate so the TCP harness and the
+/// QUIC/HTTP paths cannot drift apart. `ao-transport::MAX_FRAME` is the
+/// transport-side copy; a test in `tests/m3_blob.rs` keeps the two equal.
+pub const MAX_FRAME: usize = ao_core::wire::MAX_FRAME_BYTES;
 
 pub fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_FRAME {

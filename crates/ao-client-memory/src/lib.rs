@@ -14,12 +14,13 @@ use ao_client_core::host::{
     PullPage, PushReply, Random, RoomAck, RoomDeviceRow, RoomRow, Storage, Transport,
     TransportError, TransportResult,
 };
+use ao_core::blob::{BlobUpload, ChunkError, BLOB_CHUNK_BYTES};
 use ao_core::event;
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoinRow,
-    PendingJoins, PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush, TypingNotice,
+    BlobGet, BlobPut, BlobReply, Credential, CredentialReply, Join, JoinReply, PeerQuery,
+    PendingJoinRow, PendingJoins, PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply,
+    RoomPull, RoomPush, TypingNotice,
 };
 
 pub type Key32 = [u8; 32];
@@ -510,6 +511,11 @@ struct Ap {
     join_replies: HashMap<Key32, JoinReply>,
     /// object_hash -> opaque body (§9.3), what BLOB_GET answers with.
     blobs: HashMap<Key32, Vec<u8>>,
+    /// (uploading device, object_hash) -> chunks assembled so far (§2.4). The
+    /// test double keeps unfinished uploads exactly like the access point does:
+    /// nothing is stored until the chunk flagged `last`, and an interrupted
+    /// transfer is never readable.
+    uploads: HashMap<(Key32, Key32), BlobUpload>,
     /// recipient -> typing signals queued for its next pull (§5.6), as
     /// `(frame kind, canonical typing_signal bytes)`. Nothing here is an event:
     /// the in-memory access point keeps them only until they are pulled.
@@ -529,6 +535,11 @@ struct MemState {
     /// BLOB_GET calls served, so a test can prove a cached object was not
     /// fetched again.
     blob_gets: usize,
+    /// BLOB_PUT calls received, and how many may succeed before this transport
+    /// starts answering `Transient` — the way a dropped connection interrupts a
+    /// chunked upload mid-object.
+    blob_puts: usize,
+    blob_put_budget: Option<usize>,
     /// TYPING/TYPING_STOP frames the transport received, so a test can prove a
     /// typist throttles instead of sending one frame per keystroke.
     typing_frames: usize,
@@ -648,6 +659,29 @@ impl MemTransport {
     /// cache must not move this number.
     pub fn blob_gets(&self) -> usize {
         self.lock().blob_gets
+    }
+
+    /// How many complete objects one access point holds (§9.3). A chunked upload
+    /// that never finished must not move this number.
+    pub fn stored_blobs(&self, endpoint: &[u8]) -> usize {
+        self.lock()
+            .aps
+            .get(endpoint)
+            .map(|ap| ap.blobs.len())
+            .unwrap_or(0)
+    }
+
+    /// Let the first `budget` BLOB_PUT calls through, then answer `Transient`
+    /// until the injection is cleared. Models a connection that drops part-way
+    /// through a chunked upload.
+    pub fn fail_blob_put_after(&self, budget: Option<usize>) {
+        self.lock().blob_put_budget = budget;
+    }
+
+    /// BLOB_PUT frames received so far, so a test can see how many chunks a
+    /// retransmission actually re-sent.
+    pub fn blob_puts(&self) -> usize {
+        self.lock().blob_puts
     }
 
     /// TYPING/TYPING_STOP frames received so far (one per `Transport::typing`
@@ -951,18 +985,37 @@ impl Transport for MemTransport {
             .ok_or(TransportError::Rejected(0x0e))
     }
 
-    fn blob_put(&self, ep: &Endpoint, _cert: &DeviceCert, put: &BlobPut) -> TransportResult<()> {
+    fn blob_put(&self, ep: &Endpoint, cert: &DeviceCert, put: &BlobPut) -> TransportResult<()> {
         let mut s = self.lock();
         if s.down.contains(&ep.bytes) {
             return Err(TransportError::Unreachable);
         }
-        // First write wins, like the real access point (§9.3).
-        s.aps
-            .entry(ep.bytes.clone())
-            .or_default()
-            .blobs
-            .entry(put.object_hash)
-            .or_insert_with(|| put.body.clone());
+        s.blob_puts += 1;
+        if let Some(budget) = s.blob_put_budget {
+            if s.blob_puts > budget {
+                return Err(TransportError::Transient);
+            }
+        }
+        let ap = s.aps.entry(ep.bytes.clone()).or_default();
+        let key = (cert.device_pub, put.object_hash);
+        // The access point assembles chunks and refuses holes/reorderings with
+        // 0x1b; the test double reuses the same state machine so scenario tests
+        // prove the behaviour a real one has.
+        let upload = ap
+            .uploads
+            .entry(key)
+            .or_insert_with(|| BlobUpload::new(put.object_hash, 0));
+        let complete = upload.push(put).map_err(|e| match e {
+            ChunkError::TooLarge => TransportError::Rejected(0x11),
+            ChunkError::OutOfOrder => TransportError::Rejected(0x1b),
+        })?;
+        if complete {
+            let done = ap.uploads.remove(&key).expect("upload in flight");
+            // First write wins, like the real access point (§9.3).
+            ap.blobs
+                .entry(put.object_hash)
+                .or_insert_with(|| done.bytes().to_vec());
+        }
         Ok(())
     }
 
@@ -971,17 +1024,30 @@ impl Transport for MemTransport {
         ep: &Endpoint,
         _cert: &DeviceCert,
         get: &BlobGet,
-    ) -> TransportResult<Vec<u8>> {
+    ) -> TransportResult<BlobReply> {
         let mut s = self.lock();
         if s.down.contains(&ep.bytes) {
             return Err(TransportError::Unreachable);
         }
         s.blob_gets += 1;
-        s.aps
+        let body = s
+            .aps
             .get(&ep.bytes)
             .and_then(|a| a.blobs.get(&get.object_hash))
-            .cloned()
-            .ok_or(TransportError::Rejected(0x14))
+            .ok_or(TransportError::Rejected(0x14))?;
+        let total = body.len() as u64;
+        if get.offset > total {
+            return Err(TransportError::Rejected(0x1b));
+        }
+        let start = get.offset as usize;
+        let end = start.saturating_add(BLOB_CHUNK_BYTES).min(body.len());
+        Ok(BlobReply {
+            object_hash: get.object_hash,
+            body: body[start..end].to_vec(),
+            offset: get.offset,
+            total,
+            last: end == body.len(),
+        })
     }
 
     /// No HTTP client in tests: an `oss` source is simply unreachable, which is

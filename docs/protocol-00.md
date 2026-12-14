@@ -145,18 +145,38 @@
   每个 ALPN 上的帧为：u32 长度（网络字节序）+ CBOR 载荷。
   长度上限 8 MiB；超过即断开，不截断。
 
-  媒体对象帧（§9.3）：
+  媒体对象帧（§9.3）：对象按分片传输，地址与总长在每一片上都带。
 
-    32  BLOB_PUT    = { 0: hash32, 1: bstr }
-                      ; 对象地址 + 密文（nonce || ciphertext）
-    33  BLOB_GET    = { 0: hash32 }
-                      ; 按内容地址取回一个对象
-    34  BLOB_REPLY  = { 0: hash32, 1: bstr }
-                      ; GET：存储的密文；PUT：地址回显，1 为空
+    32  BLOB_PUT    = { 0: hash32, 1: bstr chunk, 2: uint offset, 3: uint total,
+                        4: bool last }
+                      ; 对象地址 + 这一片的密文 + 片在对象内的偏移 + 对象总长
+    33  BLOB_GET    = { 0: hash32, 1: uint offset }
+                      ; 取该偏移处的一片
+    34  BLOB_REPLY  = { 0: hash32, 1: bstr chunk, 2: uint offset, 3: uint total,
+                        4: bool last }
+                      ; GET：偏移处的密文片；PUT：地址与片坐标回显，1 为空
 
-  请求 GET 未知地址时接入点返回 0x14 BLOB_HASH_MISMATCH。PUT 同一地址不覆盖
-  已存字节（首个写入者胜）：地址是内容定义的，正在读取的成员不能被换掉。
-  接入点无法校验地址——地址是明文的 BLAKE3，存的是密文——校验只能由取数方做。
+  一片的密文上限 BLOB_CHUNK_BYTES = 8 MiB − 74 字节。74 是该帧的 CBOR 包封
+  开销的精确值：外层 {0: kind, 1: bstr body} 10 字节（map 头 1、键 1、kind 取
+  最短编码 2、键 1、body 长度头 5），body map 的固定键 64 字节（map 头 1、
+  hash32 键+头+值 35、chunk 键+头 6、offset 与 total 各 1+9、last 1+1）。
+  取最坏情形（offset/total 占满 8 字节）算，故任何合法片都不会超过 8 MiB；
+  实现 MUST 用这个值切分，不得用估计值。
+
+  offset MUST 从 0 起、按片长递增且无空洞；total 在整对象的每一片上 MUST 相同；
+  last MUST 恰为「offset + 片长 = total」。接收方按 offset 拼装：
+  - 重复 offset 幂等：字节与已拼装部分相同则接受且不追加；
+  - offset 大于已拼装长度（空洞）、小于已拼装长度而字节不同、total 中途改变、
+    片越过 total、last 与长度不符，一律拒绝 0x1b BLOB_CHUNK_GAP，且不落任何字节；
+  - offset 为 0 表示重新开始（连接中断后从头重传），已拼装的部分被丢弃。
+  接入点 MUST 只在 last 片到达时整对象落库，此前不得可读——半截上传不产生对象。
+
+  请求 GET 未知地址时接入点返回 0x14 BLOB_HASH_MISMATCH；请求的 offset 超过
+  已存对象长度时返回 0x1b。PUT 同一地址不覆盖已存字节（首个写入者胜）：地址是
+  内容定义的，正在读取的成员不能被换掉。total 超过 64 MiB 的对象 MUST 被拒绝
+  （0x11 QUOTA_EXCEEDED）。
+  接入点无法校验地址——地址是明文的 BLAKE3，存的是密文——校验只能由取数方做，
+  且 MUST 在整对象拼装完成后只做一次 BLAKE3（§9.3）。
   三个帧与普通帧一样走 §2.2 的 HTTP 入口，也走 ao/blob/0 的 QUIC 流。
 
   typing 帧（§5.6）：
@@ -935,7 +955,7 @@
   引用无法解码时 MUST 只丢弃引用、保留正文，不得让整条消息不可读。
 
   对象密文本身按 `nonce || ciphertext` 组成（nonce 随对象走，存储方只见不透明
-  字节），用 BLOB_PUT 放到接入点，key 为 object_hash。
+  字节），按 §2.4 分片后用 BLOB_PUT 放到接入点，key 为 object_hash。
 
 ### 9.2 加密
 
@@ -965,6 +985,18 @@
 
   按 sources 顺序尝试：peer → delegate → oss。
   成功后 MUST 做 BLAKE3 校验；失败即丢弃、降级到下一个源。
+
+  取数按 §2.4 的分片协议进行：从 offset 0 起逐片 BLOB_GET，直到 reply 的 last
+  为真；片必须落在请求的偏移上、total 全程不变且各片长度之和等于 total，否则按
+  传输失败处理而不是当作对象。拼装完成后做一次 BLAKE3(明文) = object_hash 校验，
+  之后按上一条缓存。
+
+  对象大小上限是 media_threshold_bytes（默认 64 MiB，§6.1），计的是存储的密文；
+  明文字节因此最多为该值减去封装开销（nonce 12 + tag 16）。大于上限的对象 MUST
+  被发送方拒绝，不得只让接入点在传输中途以 0x11 拒绝。
+
+  上传中途断开时不会有半截对象（§2.4）：重传 MUST 从 offset 0 重新发整对象，
+  不得假定接入点保留了上一次的部分字节。
 
   取到并校验成功后 SHOULD 缓存明文；该对象之后 MUST 从本地缓存直接读，不再走网络。
 
@@ -1524,6 +1556,7 @@
   0x18  AP_BLOCKED          来源被该接入点拉黑
   0x19  BAD_PROOF           HTTP 持有证明缺失/签名无效/body 哈希不符/时钟偏差超限
   0x1A  TICKET_EXPIRED      HTTP 票据过期或无效；客户端应重新挑战
+  0x1B  BLOB_CHUNK_GAP      媒体分片乱序/空洞/总长不符/重复片字节冲突（§2.4）
 
   0x15–0x18 是投递结果码。错误响应是请求级应答，MUST NOT 作为事件写入日志，
   也不消耗 writer seq。具体承载（连接级错误或独立 ap_reject 帧）尚未定，

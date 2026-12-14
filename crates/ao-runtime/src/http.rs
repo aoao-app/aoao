@@ -35,10 +35,10 @@ use crate::transport::{
     parse_room_sync_reply, parse_typing_ack, PullPage, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
-    BlobGet, BlobPut, Challenge, Credential, CredentialReply, Frame, Join, JoinReply, PeerQuery,
-    PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket, TypingNotice,
-    CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
+    BlobGet, BlobPut, BlobReply, Challenge, Credential, CredentialReply, Frame, Join, JoinReply,
+    PeerQuery, PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile,
+    ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
+    TypingNotice, CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
 };
 
 /// One POST is bounded by this many seconds (§2.4). The HTTP client has no
@@ -561,7 +561,7 @@ impl Wire for HttpWire {
         parse_blob_put_reply(&self.exchange(endpoint, cert, &frame)?)
     }
 
-    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<BlobReply> {
         let frame = get
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob get"))?;
@@ -810,7 +810,7 @@ impl Wire for RoutingWire {
         }
     }
 
-    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<BlobReply> {
         if Self::is_http(endpoint) {
             self.http.blob_get(endpoint, cert, get)
         } else {

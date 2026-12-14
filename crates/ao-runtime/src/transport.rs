@@ -128,12 +128,14 @@ pub trait Wire: Send + Sync {
     /// §8.3) or `rejected`; none of those makes the presenter a member.
     fn join(&self, endpoint: &[u8], cert: &DeviceCert, join: &Join) -> io::Result<JoinReply>;
 
-    /// Store one media object on an access point (§9.3, frame 32).
+    /// Store one §2.4 chunk of a media object on an access point (§9.3, frame
+    /// 32). Callers split the object with `ao_core::blob::BlobPut::chunks`.
     fn blob_put(&self, endpoint: &[u8], cert: &DeviceCert, put: &BlobPut) -> io::Result<()>;
 
-    /// Fetch one media object by content address (§9.3, frame 33/34). An
-    /// access point that does not hold it answers `0x14`.
-    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>>;
+    /// Fetch one §2.4 chunk of a media object by content address (§9.3, frame
+    /// 33/34). An access point that does not hold it answers `0x14`; an offset
+    /// past the stored size answers `0x1b`.
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<BlobReply>;
 }
 
 /// TCP endpoint bytes are the `ip:port` text form used by the harness.
@@ -368,7 +370,7 @@ impl Wire for TcpWire {
         parse_blob_put_reply(&reply)
     }
 
-    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<Vec<u8>> {
+    fn blob_get(&self, endpoint: &[u8], cert: &DeviceCert, get: &BlobGet) -> io::Result<BlobReply> {
         let mut stream = connect(endpoint, cert)?;
         let bytes = get
             .to_frame()
@@ -588,8 +590,9 @@ pub fn parse_blob_put_reply(reply: &Frame) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob put reply"))
 }
 
-/// Blob fetch reply (§9.3, frame 34): the stored bytes.
-pub fn parse_blob_reply(reply: &Frame) -> io::Result<Vec<u8>> {
+/// Blob fetch reply (§9.3, frame 34): one stored chunk, with the offset it sits
+/// at, the object's total size and whether it ended the object.
+pub fn parse_blob_reply(reply: &Frame) -> io::Result<BlobReply> {
     if let Some(code) = error_code_of(reply) {
         return Err(io::Error::other(format!("rejected 0x{code:02x}")));
     }
@@ -600,7 +603,6 @@ pub fn parse_blob_reply(reply: &Frame) -> io::Result<Vec<u8>> {
         ));
     }
     BlobReply::from_frame(reply)
-        .map(|r| r.body)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob reply"))
 }
 

@@ -780,6 +780,7 @@ export function installMock() {
               path: "C:\\Users\\Public\\Pictures\\sample.png",
               name: "sample.png",
               mime: "image/png",
+              size: 182_344,
             };
           case "media_local_path":
             if (mediafail === "path") {

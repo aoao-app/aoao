@@ -37,8 +37,8 @@ use ao_client_memory::{
 };
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
-    Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, TypingNotice,
+    BlobGet, BlobReply, Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply,
+    Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush, TypingNotice,
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -188,8 +188,8 @@ impl Transport for StallingTransport {
         &self,
         ep: &Endpoint,
         cert: &DeviceCert,
-        get: &ao_core::wire::BlobGet,
-    ) -> TransportResult<Vec<u8>> {
+        get: &BlobGet,
+    ) -> TransportResult<BlobReply> {
         self.inner.blob_get(ep, cert, get)
     }
 

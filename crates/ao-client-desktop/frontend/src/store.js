@@ -10,6 +10,7 @@ import { TYPING_HOLD_MS, TYPING_THROTTLE_MS } from "./typing.js";
 import { isOpenableUrl } from "./linkify.js";
 import { selectionText } from "./selection.js";
 import { avatarCacheKey, prepareAvatarFile } from "./avatar.js";
+import { MEDIA_LIMIT_BYTES } from "./media.js";
 
 /*
  * Single source of truth for the desktop surface.
@@ -1911,11 +1912,6 @@ export async function openExternal(url) {
   }
 }
 
-/// Largest file the composer will hand to the shell. A media object is one
-/// `BLOB_PUT` frame (§2.4) and a frame tops out at 8 MiB, so a bigger file would
-/// pass the UI and then fail on the wire; the shell enforces the same ceiling.
-/// Chunked transfer is what would lift this.
-const MEDIA_LIMIT_BYTES = 8 * 1024 * 1024;
 
 function bytesToBase64(bytes) {
   let binary = "";
@@ -1964,6 +1960,13 @@ export async function pickMedia() {
     return false;
   }
   if (!picked) return false;
+  // The shell refuses an oversized file too, but it can only say "pick failed";
+  // the size comes back with the pick so the limit message is the one a person
+  // reads.
+  if (Number(picked.size) > MEDIA_LIMIT_BYTES) {
+    toast(T.mediaTooLarge, "error");
+    return false;
+  }
   return sendMedia({ path: picked.path, name: picked.name, mime: picked.mime });
 }
 

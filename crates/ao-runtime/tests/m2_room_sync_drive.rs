@@ -307,7 +307,7 @@ impl Wire for CountingWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         get: &ao_core::wire::BlobGet,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<ao_core::wire::BlobReply> {
         self.inner.blob_get(endpoint, cert, get)
     }
 }

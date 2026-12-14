@@ -336,6 +336,17 @@ pub trait Storage: Send + Sync {
     /// The stored object, or `None` when this access point does not hold it.
     fn blob(&self, object_hash: &Key32) -> Result<Option<Vec<u8>>>;
 
+    /// Size of the stored object, or `None` when this access point does not
+    /// hold it. A chunked fetch asks for this before it names an offset, so it
+    /// never has to load the bytes to learn how far they go.
+    fn blob_size(&self, object_hash: &Key32) -> Result<Option<u64>>;
+
+    /// At most `len` bytes of the stored object starting at `offset`, or `None`
+    /// when the address is unknown. An offset at or past the end yields an
+    /// empty slice rather than an error. Chunked transfer (§2.4) reads through
+    /// this: loading a 64 MiB object once per chunk would copy it eight times.
+    fn blob_range(&self, object_hash: &Key32, offset: u64, len: usize) -> Result<Option<Vec<u8>>>;
+
     // ---- meta ------------------------------------------------------------
 
     fn meta(&self, key: &str) -> Result<Option<Vec<u8>>>;

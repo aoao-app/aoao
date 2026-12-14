@@ -810,6 +810,32 @@ impl Storage for SqliteStorage {
             .optional()?)
     }
 
+    fn blob_size(&self, object_hash: &Key32) -> Result<Option<u64>> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT size FROM media_blobs WHERE object_hash = ?1",
+                params![object_hash.as_slice()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|size| size as u64))
+    }
+
+    fn blob_range(&self, object_hash: &Key32, offset: u64, len: usize) -> Result<Option<Vec<u8>>> {
+        // SQLite's substr() is 1-based and clamps at the end of the blob, so an
+        // offset past the end answers an empty slice — the "no more bytes"
+        // answer a chunk fetch needs, not an error.
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT substr(body, ?2 + 1, ?3) FROM media_blobs WHERE object_hash = ?1",
+                params![object_hash.as_slice(), offset as i64, len as i64],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?)
+    }
+
     fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .read()
