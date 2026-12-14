@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ao_client_core::client::{KIND_DEVICE_ADD, KIND_ROOM_WELCOME};
+use ao_client_core::client::{Compose, KIND_DEVICE_ADD, KIND_ROOM_WELCOME};
 use ao_client_core::host::{Clock, Endpoint, Storage, Transport};
 use ao_client_core::{
     Client, ClientError, Conversation, CoreEvent, Deps, JoinState, Keystore, SendState,
@@ -130,6 +130,99 @@ fn direct_message_delivers_once_and_pull_is_idempotent() {
 
     // Same pull again: the cursor moved, nothing is applied.
     assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 0);
+}
+
+#[test]
+fn a_reply_carries_the_quoted_row_and_a_missing_quote_still_sends() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 0x31);
+    let (mut b, _) = new_client(&rig, 0x41);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    a.send_text(b.member(), "第一条", NOW).unwrap();
+    // The log key a reply quotes is the device key plus the writer's own seq.
+    let quote = ao_core::event::EventRef {
+        writer: a.device_id(),
+        seq: 0,
+    };
+
+    // The quoting side resolves the row locally, exactly as the desktop does.
+    let row = a
+        .event_at(None, &quote)
+        .unwrap()
+        .expect("own message is in the local log");
+    assert_eq!(row.seq, 0);
+    assert!(row.room.is_none());
+
+    let sent = a
+        .send_compose(b.member(), &Compose::reply("同意", quote.clone()), NOW + 1)
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+
+    b.pull(a.member(), NOW + 2).unwrap();
+    let rows = b.recent(10).unwrap();
+    let reply = rows
+        .iter()
+        .find(|r| r.writer == a.device_id() && r.seq == 1)
+        .expect("reply row reached the peer");
+    let decoded = ao_core::event::decode(&reply.raw).unwrap();
+    let body = ao_core::media::ContentPayload::from_bytes(&decoded.event.payload);
+    assert_eq!(body.text, "同意");
+    assert_eq!(body.quote, Some(quote.clone()));
+    assert!(body.forward_from.is_none());
+
+    // A quote nobody can resolve is not an error: the body still goes out with
+    // it, and the rendering lookup reports absence instead of failing.
+    let ghost = ao_core::event::EventRef {
+        writer: [0x77; 32],
+        seq: 9,
+    };
+    assert!(a.event_at(None, &ghost).unwrap().is_none());
+    let sent = a
+        .send_compose(
+            b.member(),
+            &Compose::reply("回一句不存在的", ghost.clone()),
+            NOW + 3,
+        )
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+    // A quote never crosses channels (§5.2): the same log key seen as a room
+    // reference is simply not this row.
+    assert!(a.event_at(Some(&[0x33; 32]), &quote).unwrap().is_none());
+}
+
+#[test]
+fn a_forward_is_a_new_event_attributed_by_name() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 0x51);
+    let (mut b, _) = new_client(&rig, 0x61);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let sent = a
+        .send_compose(b.member(), &Compose::forward("原文", "张三"), NOW)
+        .unwrap();
+    assert_eq!(sent.state, SendState::Delivered);
+
+    b.pull(a.member(), NOW + 1).unwrap();
+    let rows = b.recent(10).unwrap();
+    let forwarded = rows
+        .iter()
+        .find(|r| r.writer == a.device_id() && r.seq == 0)
+        .expect("forward reached the peer");
+    let decoded = ao_core::event::decode(&forwarded.raw).unwrap();
+    let body = ao_core::media::ContentPayload::from_bytes(&decoded.event.payload);
+    assert_eq!(body.text, "原文");
+    assert_eq!(body.forward_from.as_deref(), Some("张三"));
+    // §5.2: a forward points at nothing. It is this device's own event, signed
+    // by this device, and it carries no reference to the original row.
+    assert!(body.quote.is_none());
+    assert!(body.manifest.is_none());
+    assert_eq!(decoded.event.writer, a.device_id());
+    assert_eq!(decoded.event.seq, 0);
 }
 
 #[test]

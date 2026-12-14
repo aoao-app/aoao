@@ -1115,6 +1115,30 @@ fn media_vectors() {
         "session_key = {}",
         hex(&ao_core::media::session_media_key(&[0x11; 32], &[0x22; 32]))
     );
+
+    // §5.2 conversation actions: a quoted reply and a forward attribution.
+    let quote = ao_core::event::EventRef {
+        writer: [0x52u8; 32],
+        seq: 9,
+    };
+    let reply = ContentPayload::text("好的")
+        .with_quote(quote.clone())
+        .to_bytes()
+        .unwrap();
+    println!("reply_payload = {}", hex(&reply));
+    println!(
+        "reply_decodes = {}",
+        ContentPayload::from_bytes(&reply).quote == Some(quote)
+    );
+    let forward = ContentPayload::text("原文")
+        .with_forward_from("张三")
+        .to_bytes()
+        .unwrap();
+    println!("forward_payload = {}", hex(&forward));
+    println!(
+        "forward_decodes = {}",
+        ContentPayload::from_bytes(&forward).forward_from.as_deref() == Some("张三")
+    );
     println!();
 }
 

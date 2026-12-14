@@ -94,6 +94,29 @@ export const T = {
   // every other member's log. The menu must say what actually happens.
   hideLocal: "仅在本机隐藏",
   retryFailed: "重试",
+  // Conversation actions (§5.2): a reply quotes one message, a forward sends a
+  // copy under this device's signature. The quote block names the person and
+  // shows one line; when the original is not on this device it says so instead
+  // of pretending to have it.
+  menuReply: "回复",
+  menuForward: "转发",
+  replyReplyingTo: (name) => `回复 ${name}`,
+  replyCancel: "取消回复",
+  quoteMissing: "原消息不可用",
+  quoteMedia: "[媒体]",
+  quoteJumpMissing: "这条消息不在当前已加载的记录里",
+  forwardTitle: "转发到",
+  forwardPick: "选择会话",
+  kindRoom: "群聊",
+  kindDirect: "单聊",
+  forwardEmpty: "还没有可以转发到的会话。",
+  forwardFrom: (name) => `转发自 ${name}`,
+  forwardDone: (name) => `已转发到 ${name}`,
+  forwardFailed: "没能转发出去",
+  // Forwarding a media object would need the object key re-wrapped for the new
+  // recipients; until that lands the action says so instead of sending an empty
+  // bubble.
+  forwardMediaUnsupported: "媒体消息暂不支持转发",
   // Media: a picture bubble or a file card. No protocol detail is named here;
   // the type label is the only format hint a person sees.
   attach: "发送图片或文件",

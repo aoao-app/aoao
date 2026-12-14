@@ -213,6 +213,58 @@ pub enum MediaTarget {
     Room(host::Key32),
 }
 
+/// One outgoing message body: the text, plus the two conversation actions a
+/// message may carry (§5.2) — a `quote` naming the event it answers, and the
+/// original author's name when the message is a forward.
+///
+/// A forward is a brand-new event: this device signs it, it points at no
+/// original event id, and `forward_from` is a display hint the forwarder chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compose<'a> {
+    pub text: &'a str,
+    pub quote: Option<EventRef>,
+    pub forward_from: Option<&'a str>,
+}
+
+impl<'a> Compose<'a> {
+    pub fn text(text: &'a str) -> Self {
+        Self {
+            text,
+            quote: None,
+            forward_from: None,
+        }
+    }
+
+    /// A reply: the body answers the event `quote` names.
+    pub fn reply(text: &'a str, quote: EventRef) -> Self {
+        Self {
+            text,
+            quote: Some(quote),
+            forward_from: None,
+        }
+    }
+
+    /// A forward of something `from` wrote, attributed by name.
+    pub fn forward(text: &'a str, from: &'a str) -> Self {
+        Self {
+            text,
+            quote: None,
+            forward_from: Some(from),
+        }
+    }
+
+    fn payload(&self) -> Result<Vec<u8>> {
+        let mut body = ContentPayload::text(self.text);
+        if let Some(quote) = &self.quote {
+            body = body.with_quote(quote.clone());
+        }
+        if let Some(from) = self.forward_from {
+            body = body.with_forward_from(from);
+        }
+        body.to_bytes().map_err(protocol)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendState {
     Delivered,
@@ -1391,8 +1443,58 @@ impl Client {
     }
 
     pub fn send_text(&mut self, to: host::Key32, text: &str, now: u64) -> Result<SendOutcome> {
-        let payload = ContentPayload::text(text).to_bytes().map_err(protocol)?;
+        self.send_compose(to, &Compose::text(text), now)
+    }
+
+    /// Send one composed message (§5.2 content payload): text, plus the quote
+    /// or forward attribution it carries.
+    pub fn send_compose(
+        &mut self,
+        to: host::Key32,
+        compose: &Compose,
+        now: u64,
+    ) -> Result<SendOutcome> {
+        let payload = compose.payload()?;
         self.send(to, KIND_MESSAGE, payload, now)
+    }
+
+    /// Publish one composed message into a room log: the same kind=0 body a
+    /// direct message uses, so replies and forwards work in both.
+    pub fn room_send_compose(
+        &mut self,
+        room_id: host::Key32,
+        compose: &Compose,
+        now: u64,
+    ) -> Result<SendOutcome> {
+        let payload = compose.payload()?;
+        self.room_send(room_id, KIND_MESSAGE, payload, now)
+    }
+
+    /// The event a quote names, when this device has it in the same channel
+    /// (§5.2 key 4).
+    ///
+    /// `(writer, seq)` is the log key, so this is a point lookup. `room` is the
+    /// channel the quote must belong to — `None` for the direct log — and a row
+    /// from another scope is reported as absent, so a transcript never surfaces
+    /// a body it merely happens to hold. Absence is a normal answer: the quoted
+    /// writer may not have synced here yet, or the row may sit outside the
+    /// loaded window. Callers degrade to 「原消息不可用」 rather than failing the
+    /// pull that carried the reply.
+    pub fn event_at(&self, room: Option<&host::Key32>, r: &EventRef) -> Result<Option<EventRow>> {
+        let Some(row) = self
+            .storage
+            .events(&r.writer, r.seq, 1)?
+            .into_iter()
+            .find(|row| row.seq == r.seq)
+        else {
+            return Ok(None);
+        };
+        let same_scope = match (room, row.room) {
+            (Some(room_id), Some(room)) => room == *room_id,
+            (None, None) => true,
+            _ => false,
+        };
+        Ok(same_scope.then_some(row))
     }
 
     /// Send this device's signed contact card (kind 20). The receiver verifies

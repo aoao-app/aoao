@@ -194,6 +194,10 @@ content_payload = a3006763617074696f6e0158c9a60058209e52ae50d07e477bb1be9c8f438d
 content_decodes = true
 legacy_text = legacy text
 session_key = 5fe92dd2e08abdcaf6c2b64305f43bd8716c6dab7b42e97c36ab15082f98302a
+reply_payload = a20066e5a5bde79a8404a200582052525252525252525252525252525252525252525252525252525252525252520109
+reply_decodes = true
+forward_payload = a20066e58e9fe696870366e5bca0e4b889
+forward_decodes = true
 
 [home]
 answers_present = true

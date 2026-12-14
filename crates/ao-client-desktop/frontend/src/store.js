@@ -96,6 +96,13 @@ export const state = reactive({
   messagesFor: null,
   loadingMessages: false,
   optimistic: [],
+  // The message the composer is answering (§5.2 key 4): set by the transcript's
+  // 「回复」 action, cleared on send or cancel. Local-only state — the quote
+  // itself rides in the next message's payload.
+  replyTo: null,
+  // One-shot request from a quote block to scroll to an event; the transcript
+  // owns the DOM, so it is the one that resolves it.
+  locate: null,
   view: "chat",
   settingsSection: "profile",
   drawer: { open: false, loading: false, treaty: null, pending: [] },
@@ -1079,6 +1086,9 @@ export function select(kind, id) {
   state.selection = { kind, id };
   state.messages = [];
   state.messagesFor = null;
+  // A quote names a row inside one scope; carrying it into another conversation
+  // would send a reference the receiver cannot resolve (§5.2).
+  state.replyTo = null;
   state.drawer.open = false;
   state.view = "chat";
   markRead(kind, id);
@@ -1089,6 +1099,7 @@ export function closeSelection() {
   state.selection = { kind: null, id: null };
   state.messages = [];
   state.messagesFor = null;
+  state.replyTo = null;
   state.drawer.open = false;
 }
 
@@ -1256,7 +1267,11 @@ let localSeq = 0;
 
 /// One optimistic bubble. Media reuses the same shape so the three-state
 /// footer (sending / delivered / failed) needs no second implementation.
-function makeLocal(text, kind, id) {
+///
+/// `quote` and `forwardFrom` are the display halves of the two conversation
+/// actions (§5.2) and are set before the row exists; `pendingReply` is the wire
+/// reference `(writer, seq)` the send call needs.
+function makeLocal(text, kind, id, { quote = null, pendingReply = null, forwardFrom = null } = {}) {
   const now = Math.floor(Date.now() / 1000);
   return reactive({
     writer: state.identity?.address || "",
@@ -1264,6 +1279,8 @@ function makeLocal(text, kind, id) {
     kind: 0,
     text,
     attachment: null,
+    quote,
+    forward_from: forwardFrom,
     room: kind === "room" ? id : null,
     peer: kind === "contact" ? id : null,
     received_at: now,
@@ -1271,6 +1288,7 @@ function makeLocal(text, kind, id) {
     confirmed: 0,
     local: true,
     status: "sending",
+    pendingReply,
   });
 }
 
@@ -1285,10 +1303,14 @@ function mediaFailure(error) {
 async function deliver(message, kind, id) {
   if (message.attachment) return deliverMedia(message, kind, id);
   try {
+    const args = { text: message.text };
+    // §5.2: the reply carries the quoted row's log key. Failures below are
+    // ordinary send failures — a reply is not special.
+    if (message.pendingReply) args.replyTo = message.pendingReply;
     const out =
       kind === "room"
-        ? await call("room_send", { roomId: id, text: message.text })
-        : await call("send_message", { to: id, text: message.text });
+        ? await call("room_send", { roomId: id, ...args })
+        : await call("send_message", { to: id, ...args });
     if (out.event) message.event_id = out.event;
     message.status = out.accepted > 0 && out.state !== "queued" ? "delivered" : "failed";
     state.sendResults[message.event_id] = out;
@@ -1296,6 +1318,10 @@ async function deliver(message, kind, id) {
       toast("消息暂未发出，点红色感叹号可重试", "error");
     } else {
       markRead(kind, id);
+      // The row now exists in storage, so reloading replaces the placeholder
+      // with the real one: it gains its `event_writer`/`seq`, which is what
+      // 「回复」 needs to quote it.
+      void loadMessages();
     }
   } catch (error) {
     message.status = "failed";
@@ -1347,7 +1373,20 @@ export function sendText(text) {
   if (!value) return false;
   const { kind, id } = state.selection;
   if (!kind || !id) return false;
-  const local = makeLocal(value, kind, id);
+  const reply = state.replyTo;
+  const local = makeLocal(value, kind, id, {
+    // The optimistic bubble shows the same quote block the row will show.
+    quote: reply
+      ? {
+          event_id: reply.eventId,
+          writer: reply.author,
+          text: reply.text,
+          has_media: reply.hasMedia,
+        }
+      : null,
+    pendingReply: reply ? { writer: reply.writer, seq: reply.seq } : null,
+  });
+  state.replyTo = null;
   state.optimistic.push(local);
   state.lastBySession[sessionKey(kind, id)] = local;
   // The box just emptied: the receiver should drop the hint now, not after its
@@ -1355,6 +1394,76 @@ export function sendText(text) {
   stopTyping(kind, id);
   void deliver(local, kind, id);
   return true;
+}
+
+/* ---- replies and forwards (§5.2) ------------------------------------- */
+
+/// Start answering one message. Only rows that exist in the log can be quoted —
+/// a quote is a `(writer, seq)` reference, and a bubble still in flight has
+/// neither yet.
+export function startReply(message) {
+  if (!message?.event_writer) return false;
+  state.replyTo = {
+    // The wire reference: the quoted event's log key.
+    writer: message.event_writer,
+    seq: Number(message.seq) || 0,
+    // Display facts for the composer banner and the local echo.
+    author: message.writer,
+    name: displayNameOf(message.writer),
+    text: message.text || "",
+    hasMedia: Boolean(message.attachment),
+    eventId: message.event_id,
+  };
+  return true;
+}
+
+export function cancelReply() {
+  state.replyTo = null;
+}
+
+/// Ask the transcript to scroll to one event (§5.2 quote block). The DOM lives
+/// in the pane, so this only raises a request; the pane reports a miss with a
+/// toast instead of pretending the message exists.
+export function locateMessage(eventId) {
+  if (!eventId) return false;
+  state.locate = { event_id: String(eventId), at: Date.now() };
+  return true;
+}
+
+/// Forward one message into another conversation.
+///
+/// A forward is a new event this device signs (§5.2 key 3): it carries the
+/// original text and the original author's display name, nothing else. A media
+/// object would have to be re-wrapped for the new recipients, which is not
+/// implemented, so that case refuses instead of sending an empty bubble.
+export async function forwardMessage(message, target) {
+  if (!message || !target?.kind || !target?.id) return false;
+  if (message.attachment) {
+    toast(T.forwardMediaUnsupported, "error");
+    return false;
+  }
+  const from = displayNameOf(message.writer);
+  try {
+    const out = await call("forward_message", {
+      kind: target.kind,
+      id: target.id,
+      text: message.text || "",
+      from,
+    });
+    if (out.state === "failed" || out.accepted === 0) {
+      toast(T.forwardFailed, "error");
+      return false;
+    }
+    toast(T.forwardDone(target.name || T.forwardTitle));
+    if (target.kind === state.selection.kind && target.id === state.selection.id) {
+      void loadMessages();
+    }
+    return true;
+  } catch (error) {
+    console.warn("[forward] failed", error);
+    toast(T.forwardFailed, "error");
+    return false;
+  }
 }
 
 /// Largest file the composer will hand to the shell. A media object is one

@@ -265,6 +265,38 @@ const direct = empty
         event_id: hex(52),
         confirmed: 0,
       },
+      // §5.2 fixtures: one reply quoting an earlier bubble, one forward naming
+      // its original author, so both conversation actions can be reviewed in a
+      // plain browser. The reply's quote carries `event_id: null`, which is what
+      // the shell sends when the quoted row is not on this device — the degraded
+      // 「原消息不可用」 block.
+      {
+        writer: ALICE,
+        seq: 5,
+        kind: 0,
+        text: "那就周六。",
+        quote: { event_id: null, writer: null, text: "", has_media: false },
+        room: null,
+        peer: ALICE,
+        received_at: now() - 60,
+        sent_at: now() - 60,
+        event_id: hex(54),
+        confirmed: 2,
+      },
+      {
+        writer: ME,
+        seq: 6,
+        kind: 0,
+        text: "名片已经发你了，记得存一下。",
+        forward_from: "鲍勃",
+        quote: null,
+        room: null,
+        peer: BOB,
+        received_at: now() - 45,
+        sent_at: now() - 45,
+        event_id: hex(55),
+        confirmed: 2,
+      },
     ];
 
 const devices = empty
@@ -350,6 +382,39 @@ function recentRows() {
   for (const rows of Object.values(messages)) flat.push(...rows);
   flat.push(...direct);
   return flat.sort((a, b) => b.received_at - a.received_at);
+}
+
+/*
+ * §5.2: a reply's quote names the quoted event by its log key (device writer +
+ * seq), and the shell resolves it to the bubble the reader sees. The fixtures
+ * are written without a log key, so give every message one; `quoteFrom` then
+ * resolves a reply exactly as the Rust side does, including the degraded case.
+ */
+let fixtureDevice = 0x80;
+const deviceKeys = new Map();
+for (const rows of [...Object.values(messages), direct]) {
+  for (const row of rows) {
+    if (row.event_writer) continue;
+    // One device per author, as a real log would be: the log key is
+    // (writer device, seq), so a quote must name the device that wrote the row.
+    if (!deviceKeys.has(row.writer)) deviceKeys.set(row.writer, hex(fixtureDevice++));
+    row.event_writer = deviceKeys.get(row.writer);
+  }
+}
+
+function quoteFrom(ref, rows) {
+  const missing = { event_id: null, writer: null, text: "", has_media: false };
+  if (!ref) return null;
+  const row = rows.find(
+    (r) => r.event_writer === ref.writer && Number(r.seq) === Number(ref.seq),
+  );
+  if (!row) return missing;
+  return {
+    event_id: row.event_id,
+    writer: row.writer,
+    text: row.text || "",
+    has_media: Boolean(row.attachment),
+  };
 }
 
 function nextSeq(rows) {
@@ -549,34 +614,65 @@ export function installMock() {
             const rows = direct;
             const event = hex(160 + sentEvents.size);
             const failed = String(args.text || "").startsWith("失败");
+            // §5.2: a reply's quote is resolved inside this conversation only.
+            const quote = quoteFrom(args.replyTo, rows.filter((r) => r.peer === args.to));
             rows.push({
               writer: ME,
               seq: nextSeq(rows),
               kind: 0,
               text: String(args.text || ""),
+              quote,
               room: null,
               peer: args.to,
               received_at: now(),
               sent_at: now(),
               event_id: event,
+              event_writer: hex(fixtureDevice++),
               confirmed: failed ? 0 : 2,
             });
             sentEvents.add(event);
             return sendView(!failed, event);
           }
-          case "room_send": {
-            const rows = messages[args.roomId] || (messages[args.roomId] = []);
+          case "forward_message": {
+            // A forward is a new event: this device signs it, the original name
+            // rides along as a display hint, and no reference to the source.
+            const rows =
+              args.kind === "room" ? messages[args.id] || (messages[args.id] = []) : direct;
             const event = hex(160 + sentEvents.size);
-            const failed = String(args.text || "").startsWith("失败");
             rows.push({
               writer: ME,
               seq: nextSeq(rows),
               kind: 0,
               text: String(args.text || ""),
+              forward_from: String(args.from || ""),
+              quote: null,
+              room: args.kind === "room" ? args.id : null,
+              peer: args.kind === "contact" ? args.id : null,
+              received_at: now(),
+              sent_at: now(),
+              event_id: event,
+              event_writer: hex(fixtureDevice++),
+              confirmed: 2,
+            });
+            sentEvents.add(event);
+            return sendView(true, event);
+          }
+          case "room_send": {
+            const rows = messages[args.roomId] || (messages[args.roomId] = []);
+            const event = hex(160 + sentEvents.size);
+            const failed = String(args.text || "").startsWith("失败");
+            const quote = quoteFrom(args.replyTo, rows);
+            rows.push({
+              writer: ME,
+              seq: nextSeq(rows),
+              kind: 0,
+              text: String(args.text || ""),
+              quote,
               room: args.roomId,
               received_at: now(),
               sent_at: now(),
               event_id: event,
+              event_writer: hex(fixtureDevice++),
               confirmed: failed ? 0 : 2,
             });
             sentEvents.add(event);

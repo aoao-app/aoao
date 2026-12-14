@@ -7,6 +7,7 @@
 //! configured threshold may not advertise an OSS source at all.
 
 use crate::cbor::{self, Value};
+use crate::event::EventRef;
 use chacha20poly1305::aead::Aead;
 
 pub const SOURCE_PEER: u64 = 0;
@@ -214,6 +215,15 @@ pub const MEDIA_KEY_LABEL: &str = "aoao media key";
 pub const CONTENT_TEXT: u64 = 0;
 pub const CONTENT_MANIFEST: u64 = 1;
 pub const CONTENT_KEY_BLOB: u64 = 2;
+/// Forward attribution: the display name the forwarder saw on the original
+/// message, so a receiver can render 「转发自 X」. Plaintext the forwarder
+/// chose — the original author never signed it, so it is a hint, never an
+/// identity claim.
+pub const CONTENT_FORWARD_FROM: u64 = 3;
+/// Quoted message: an `event_ref` (writer, seq) naming the event this one
+/// answers. Key 4 rather than 3-only because keys 0..2 are already the media
+/// block; the forward attribution took 3.
+pub const CONTENT_QUOTE: u64 = 4;
 
 /// Epoch prefix of a wrapped object key, big endian seconds-free counter.
 const WRAP_EPOCH_LEN: usize = 8;
@@ -223,12 +233,25 @@ const KEY_BLOB_LEN: usize = WRAP_EPOCH_LEN + NONCE_LEN as usize + 32 + 16;
 /// One message body: text, optionally a media manifest plus the wrapped
 /// object key that unwraps it. The manifest and key ride inside the MLS
 /// ciphertext, so only members learn what the message carries.
+///
+/// Two conversation actions ride here as well (§5.2): a `quote` naming the
+/// event this message answers, and `forward_from`, the display name of the
+/// original author on a forwarded copy. Both are additive — a payload without
+/// them encodes exactly as it did before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentPayload {
     pub text: String,
     pub manifest: Option<Manifest>,
     /// Wrapped object key ([`wrap_object_key`]); present iff `manifest` is.
     pub key_blob: Option<Vec<u8>>,
+    /// Event this message quotes, if any: (writer, seq) in the log it came
+    /// from. Receivers resolve it locally and degrade to 「原消息不可用」 when
+    /// the row is absent; nothing about the body depends on it.
+    pub quote: Option<EventRef>,
+    /// Original author's display name on a forwarded message. The forward is a
+    /// brand-new event signed by the forwarder; this string is their claim
+    /// about where the text came from, not a signature.
+    pub forward_from: Option<String>,
 }
 
 impl ContentPayload {
@@ -237,6 +260,8 @@ impl ContentPayload {
             text: text.to_string(),
             manifest: None,
             key_blob: None,
+            quote: None,
+            forward_from: None,
         }
     }
 
@@ -245,7 +270,22 @@ impl ContentPayload {
             text: text.to_string(),
             manifest: Some(manifest),
             key_blob: Some(key_blob),
+            quote: None,
+            forward_from: None,
         }
+    }
+
+    /// Mark this message as answering `quote` (a reply).
+    pub fn with_quote(mut self, quote: EventRef) -> Self {
+        self.quote = Some(quote);
+        self
+    }
+
+    /// Mark this message as a forward of something `from` wrote.
+    pub fn with_forward_from(mut self, from: &str) -> Self {
+        let from = from.trim();
+        self.forward_from = (!from.is_empty()).then(|| from.to_string());
+        self
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
@@ -258,11 +298,22 @@ impl ContentPayload {
                 .ok_or(Error::BadField("content.key_blob"))?;
             entries.push((CONTENT_KEY_BLOB, Value::Bytes(key_blob.clone())));
         }
+        if let Some(from) = &self.forward_from {
+            if !from.is_empty() {
+                entries.push((CONTENT_FORWARD_FROM, Value::Text(from.clone())));
+            }
+        }
+        if let Some(quote) = &self.quote {
+            entries.push((CONTENT_QUOTE, quote.to_value()));
+        }
         Ok(cbor::to_bytes(&Value::int_map(entries))?)
     }
 
     /// Decode either form. A payload that is not a content map is an event
     /// written before media existed: its bytes are the text.
+    ///
+    /// A quote that cannot be decoded is dropped instead of failing the whole
+    /// body: an unreadable reference must never cost the reader the message.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         if let Ok(v) = cbor::decode(bytes) {
             if let Some(text) = v.get(CONTENT_TEXT).and_then(Value::as_text) {
@@ -271,10 +322,20 @@ impl ContentPayload {
                     .and_then(Value::as_bytes)
                     .and_then(|b| Manifest::from_bytes(b).ok());
                 let key_blob = v.get(CONTENT_KEY_BLOB).and_then(Value::as_bytes);
+                let quote = v
+                    .get(CONTENT_QUOTE)
+                    .and_then(|q| EventRef::from_value(q).ok());
+                let forward_from = v
+                    .get(CONTENT_FORWARD_FROM)
+                    .and_then(Value::as_text)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 return Self {
                     text: text.to_string(),
                     manifest,
                     key_blob: key_blob.map(<[u8]>::to_vec),
+                    quote,
+                    forward_from,
                 };
             }
         }
@@ -282,6 +343,8 @@ impl ContentPayload {
             text: String::from_utf8_lossy(bytes).into_owned(),
             manifest: None,
             key_blob: None,
+            quote: None,
+            forward_from: None,
         }
     }
 }
@@ -528,7 +591,88 @@ mod tests {
         let p = ContentPayload::from_bytes(bytes);
         assert_eq!(p.text, "原始文本 hello");
         assert!(p.manifest.is_none());
+        assert!(p.quote.is_none());
+        assert!(p.forward_from.is_none());
         assert_eq!(content_text(bytes), "原始文本 hello");
+    }
+
+    #[test]
+    fn quoted_payload_roundtrips() {
+        let quote = EventRef {
+            writer: [0x11; 32],
+            seq: 42,
+        };
+        let p = ContentPayload::text("同意").with_quote(quote.clone());
+        let bytes = p.to_bytes().unwrap();
+        let back = ContentPayload::from_bytes(&bytes);
+        assert_eq!(back.text, "同意");
+        assert_eq!(back.quote, Some(quote));
+        assert!(back.forward_from.is_none());
+        // The reference is a nested event_ref map at key 4, not an opaque blob.
+        let map = cbor::decode(&bytes).unwrap();
+        assert_eq!(
+            EventRef::from_value(map.get(CONTENT_QUOTE).unwrap()).unwrap(),
+            EventRef {
+                writer: [0x11; 32],
+                seq: 42
+            }
+        );
+    }
+
+    #[test]
+    fn forwarded_payload_roundtrips() {
+        let p = ContentPayload::text("原文").with_forward_from("张三");
+        let back = ContentPayload::from_bytes(&p.to_bytes().unwrap());
+        assert_eq!(back.text, "原文");
+        assert_eq!(back.forward_from.as_deref(), Some("张三"));
+        assert!(back.quote.is_none());
+        // A forward carries no reference to the original event: it is a new
+        // event with its own writer and seq (§5.2).
+        let map = cbor::decode(&p.to_bytes().unwrap()).unwrap();
+        assert!(map.get(CONTENT_QUOTE).is_none());
+        assert_eq!(
+            map.get(CONTENT_FORWARD_FROM).and_then(Value::as_text),
+            Some("张三")
+        );
+        // An empty name is not encoded at all.
+        let bare = ContentPayload::text("原文").with_forward_from("  ");
+        let map = cbor::decode(&bare.to_bytes().unwrap()).unwrap();
+        assert!(map.get(CONTENT_FORWARD_FROM).is_none());
+    }
+
+    #[test]
+    fn quote_and_media_coexist() {
+        let data = b"png bytes";
+        let mut m = manifest(data.len() as u64, vec![]);
+        m.object_hash = crate::object_hash(data);
+        let key_blob = wrap_object_key(&[7u8; 32], 3, &[9u8; 32], &[1u8; 12]).unwrap();
+        let quote = EventRef {
+            writer: [0x22; 32],
+            seq: 7,
+        };
+        let p = ContentPayload::with_media("看图", m.clone(), key_blob.clone())
+            .with_quote(quote.clone())
+            .with_forward_from("李四");
+        let back = ContentPayload::from_bytes(&p.to_bytes().unwrap());
+        assert_eq!(back.quote, Some(quote));
+        assert_eq!(back.forward_from.as_deref(), Some("李四"));
+        assert_eq!(back.manifest.as_ref().unwrap().object_hash, m.object_hash);
+        assert_eq!(back.key_blob, Some(key_blob));
+    }
+
+    /// A malformed reference costs the quote, never the body.
+    #[test]
+    fn malformed_quote_degrades_to_plain_text() {
+        let bytes = cbor::to_bytes(&Value::int_map(vec![
+            (CONTENT_TEXT, Value::Text("正文还在".into())),
+            (CONTENT_QUOTE, Value::Bytes(vec![1, 2, 3])),
+            (CONTENT_FORWARD_FROM, Value::Uint(9)),
+        ]))
+        .unwrap();
+        let p = ContentPayload::from_bytes(&bytes);
+        assert_eq!(p.text, "正文还在");
+        assert!(p.quote.is_none());
+        assert!(p.forward_from.is_none());
     }
 
     #[test]

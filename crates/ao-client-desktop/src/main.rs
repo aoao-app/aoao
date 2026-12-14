@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ao_client_core::client::Compose;
 use ao_client_core::{Client, Conversation};
 use ao_client_native::worker::{Backoff, Maintenance, Worker};
 use base64::Engine as _;
@@ -157,6 +158,10 @@ struct MessageView {
     sent_at: u64,
     /// Event id, so the UI can match a queued outbox row to a message.
     event_id: String,
+    /// Signing device of this event, hex: the `writer` half of its log key.
+    /// The surface hands it back unchanged when replying (§5.2 key 4) and never
+    /// renders it — `writer` is the person, this is the log row.
+    event_writer: String,
     /// Access points that stamped this event (§7.1), shown as "已确认 N 次".
     confirmed: usize,
     /// How many other people's read receipts cover this event (§5.6): the
@@ -165,6 +170,30 @@ struct MessageView {
     /// Addresses of those readers, filled only when few enough to name them —
     /// the surface folds a crowd into the count from `read_count`.
     read_by: Vec<String>,
+    /// The message this one answers (§5.2 key 4), resolved against this
+    /// device's log. A quote whose row is absent keeps the bubble readable:
+    /// the view then carries no ids and renders 「原消息不可用」.
+    quote: Option<QuoteView>,
+    /// Original author's name on a forwarded message (§5.2 key 3), shown as
+    /// 「转发自 X」. A display hint the forwarder supplied, not a signature.
+    forward_from: Option<String>,
+}
+
+/// One quoted message, as a bubble shows it (§5.2 key 4).
+///
+/// The reference is `(writer, seq)`; everything here is what this device could
+/// resolve locally. `event_id: None` means 「the original is not on this
+/// device」 — the bubble still renders, the quote block just says so.
+#[derive(Serialize)]
+struct QuoteView {
+    /// Handle the surface scrolls to. Absent when the row is not local.
+    event_id: Option<String>,
+    /// Author identity address of the quoted message, for its display name.
+    writer: Option<String>,
+    /// One line of the quoted body; empty for a media-only message.
+    text: String,
+    /// The quoted body carries media, so an empty `text` is not an empty quote.
+    has_media: bool,
 }
 
 /// One media object behind a message, as the transcript needs it: an opaque
@@ -178,18 +207,68 @@ struct AttachmentView {
     size: u64,
 }
 
+/// Text, media and the two conversation actions of one kind=0 body (§9.1).
+struct MessageContent {
+    text: String,
+    attachment: Option<AttachmentView>,
+    /// Event this message answers, if any (§5.2 key 4).
+    quote: Option<ao_core::event::EventRef>,
+    /// Original author's name on a forwarded copy (§5.2 key 3).
+    forward_from: Option<String>,
+}
+
 /// Text and optional media of one kind=0 body (§9.1 payload).
 ///
 /// The body is a `ContentPayload` map; a message written before media existed
 /// decodes as its own bytes, so both forms land here without a version check.
-fn message_content(payload: &[u8]) -> (String, Option<AttachmentView>) {
+fn message_content(payload: &[u8]) -> MessageContent {
     let content = ao_core::media::ContentPayload::from_bytes(payload);
     let attachment = content.manifest.as_ref().map(|m| AttachmentView {
         hash: hex(&m.object_hash),
         mime: m.mime.clone(),
         size: m.size,
     });
-    (content.text, attachment)
+    MessageContent {
+        text: content.text,
+        attachment,
+        quote: content.quote,
+        forward_from: content.forward_from,
+    }
+}
+
+/// Resolve one quote against this device's log (§5.2 key 4).
+///
+/// A missing row, a row from another channel and an undecodable body all
+/// collapse to the same degraded view: the reply keeps its own text, the quote
+/// block says the original is unavailable, and nothing here can fail a pull.
+fn quote_view(
+    c: &Client,
+    room: Option<[u8; 32]>,
+    quote: &ao_core::event::EventRef,
+) -> QuoteView {
+    let missing = QuoteView {
+        event_id: None,
+        writer: None,
+        text: String::new(),
+        has_media: false,
+    };
+    let Ok(Some(row)) = c.event_at(room.as_ref(), quote) else {
+        return missing;
+    };
+    let Ok(decoded) = ao_core::event::decode(&row.raw) else {
+        return missing;
+    };
+    let body = ao_core::media::ContentPayload::from_bytes(&decoded.event.payload);
+    let author = decoded
+        .event
+        .author_identity()
+        .unwrap_or(decoded.event.writer);
+    QuoteView {
+        event_id: Some(hex(&decoded.id)),
+        writer: Some(ao_core::identity::address(&author)),
+        text: body.text,
+        has_media: body.manifest.is_some(),
+    }
 }
 
 #[derive(Serialize)]
@@ -210,6 +289,25 @@ struct SendView {
     attempted: usize,
     rejected: Vec<u64>,
     errors: Vec<String>,
+}
+
+/// A quoted message handed back by the surface on send (§5.2 key 4): the log key
+/// of the event being answered. The event id is not needed — the shell resolves
+/// the quote for display from the same key.
+#[derive(Deserialize)]
+struct ReplyRef {
+    /// Signing device of the quoted event, as the transcript reports it.
+    writer: String,
+    seq: u64,
+}
+
+impl ReplyRef {
+    fn to_event_ref(&self) -> Result<ao_core::event::EventRef, String> {
+        Ok(ao_core::event::EventRef {
+            writer: key32(&self.writer)?,
+            seq: self.seq,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -687,11 +785,19 @@ async fn send_message(
     state: State<'_, AppState>,
     to: String,
     text: String,
+    reply_to: Option<ReplyRef>,
 ) -> Result<SendView, String> {
     let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
     submit(state.worker.clone(), move |c| {
         let now = c.now();
-        let out = c.send_text(member, &text, now).map_err(|e| e.to_string())?;
+        let out = match reply_to {
+            Some(reply) => {
+                let compose = Compose::reply(&text, reply.to_event_ref()?);
+                c.send_compose(member, &compose, now)
+            }
+            None => c.send_text(member, &text, now),
+        }
+        .map_err(|e| e.to_string())?;
         Ok(send_view(&out))
     })
     .await
@@ -1285,7 +1391,13 @@ async fn recent_messages(
                 } else {
                     direct_peer(c, &decoded.event, me)
                 };
-                let (text, attachment) = message_content(&decoded.event.payload);
+                let content = message_content(&decoded.event.payload);
+                // §5.2: a reply's quote is resolved here, against this device's
+                // own log; nothing about the message depends on the answer.
+                let quote = content
+                    .quote
+                    .as_ref()
+                    .map(|q| quote_view(c, row.room, q));
                 let author = direct_author(&decoded.event);
                 let readers = match peer {
                     Some(peer) => {
@@ -1304,13 +1416,16 @@ async fn recent_messages(
                     writer: ao_core::identity::address(&author),
                     seq: row.seq,
                     kind: row.kind,
-                    text,
-                    attachment,
+                    text: content.text,
+                    attachment: content.attachment,
+                    quote,
+                    forward_from: content.forward_from,
                     room: row.room.map(|r| hex(&r)),
                     peer: peer.map(|p| ao_core::identity::address(&p)),
                     received_at: row.received_at,
                     sent_at: row.client_time.max(0) as u64,
                     event_id: hex(&decoded.id),
+                    event_writer: hex(&row.writer),
                     confirmed: 0,
                     read_count: readers.len(),
                     read_by: readers.iter().take(2).map(ao_core::identity::address).collect(),
@@ -1486,30 +1601,50 @@ async fn room_send(
     state: State<'_, AppState>,
     room_id: String,
     text: String,
+    reply_to: Option<ReplyRef>,
 ) -> Result<SendView, String> {
     let room = key32(&room_id)?;
     submit(state.worker.clone(), move |c| {
         let now = c.now();
         // kind=0 bodies are a content map (§9.1) even for plain text: one shape
         // for the transcript to read, whether or not an attachment rides along.
-        let payload = ao_core::media::ContentPayload::text(&text)
-            .to_bytes()
-            .map_err(|e| e.to_string())?;
-        let out = c
-            .room_send(room, ao_client_core::client::KIND_MESSAGE, payload, now)
-            .map_err(|e| e.to_string())?;
-        Ok(SendView {
-            event: hex(&out.event_id),
-            state: match out.state {
-                ao_client_core::SendState::Delivered => "delivered",
-                ao_client_core::SendState::Queued => "queued",
-                ao_client_core::SendState::Failed => "failed",
-            },
-            accepted: out.accepted,
-            attempted: out.attempted,
-            rejected: out.rejected,
-            errors: out.errors,
-        })
+        let out = match reply_to {
+            Some(reply) => {
+                let compose = Compose::reply(&text, reply.to_event_ref()?);
+                c.room_send_compose(room, &compose, now)
+            }
+            None => c.room_send_compose(room, &Compose::text(&text), now),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
+    })
+    .await
+}
+
+/// Forward one message into another conversation (§5.2 key 3).
+///
+/// The forward is a brand-new event this device signs: it carries the original
+/// author's name as a display hint, its own (writer, seq) and nothing else from
+/// the original. A media-only message cannot be forwarded yet — the object key
+/// would have to be re-wrapped — so the surface refuses it before calling here.
+#[tauri::command]
+async fn forward_message(
+    state: State<'_, AppState>,
+    kind: String,
+    id: String,
+    text: String,
+    from: String,
+) -> Result<SendView, String> {
+    let conv = conversation_of(&kind, &id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let compose = Compose::forward(&text, &from);
+        let out = match conv {
+            Conversation::Room(room) => c.room_send_compose(room, &compose, now),
+            Conversation::Direct(peer) => c.send_compose(peer, &compose, now),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(send_view(&out))
     })
     .await
 }
@@ -1653,7 +1788,11 @@ async fn room_messages(
             // content, so they never become a bubble.
             .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
             .map(|m| {
-                let (text, attachment) = message_content(&m.body);
+                let content = message_content(&m.body);
+                let quote = content
+                    .quote
+                    .as_ref()
+                    .map(|q| quote_view(c, Some(room), q));
                 let author = if m.author == [0u8; 32] {
                     m.writer
                 } else {
@@ -1667,8 +1806,10 @@ async fn room_messages(
                     writer: ao_core::identity::address(&author),
                     seq: m.seq,
                     kind: m.kind,
-                    text,
-                    attachment,
+                    text: content.text,
+                    attachment: content.attachment,
+                    quote,
+                    forward_from: content.forward_from,
                     room: Some(hex(&room)),
                     peer: None,
                     // Two clocks, two jobs: `received_at` is when this device
@@ -1677,6 +1818,7 @@ async fn room_messages(
                     received_at: m.received_at,
                     sent_at: m.client_time.max(0) as u64,
                     event_id: hex(&m.event_id),
+                    event_writer: hex(&m.writer),
                     confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
                     read_count: readers.len(),
                     read_by: readers.iter().take(2).map(ao_core::identity::address).collect(),
@@ -2960,6 +3102,7 @@ fn main() {
             list_rooms,
             create_room,
             room_send,
+            forward_message,
             room_pull,
             room_messages,
             room_treaty,

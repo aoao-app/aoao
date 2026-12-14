@@ -5,6 +5,7 @@ import ChatPane from "./components/ChatPane.vue";
 import ContextMenu from "./components/ContextMenu.vue";
 import DrawerShell from "./components/DrawerShell.vue";
 import EmptyChat from "./components/EmptyChat.vue";
+import ForwardDialog from "./components/ForwardDialog.vue";
 import JoinDialog from "./components/JoinDialog.vue";
 import MessageInfoDialog from "./components/MessageInfoDialog.vue";
 import NewRoomDialog from "./components/NewRoomDialog.vue";
@@ -174,6 +175,7 @@ onBeforeUnmount(() => {
       v-if="state.dialog === 'message-info'"
       :message="state.dialogPayload.message"
     />
+    <ForwardDialog v-if="state.dialog === 'forward'" />
 
     <QuickSwitch v-if="ui.quickOpen" />
     <ContextMenu />

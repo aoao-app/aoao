@@ -21,14 +21,17 @@ pub struct EventRef {
 }
 
 impl EventRef {
-    fn to_value(&self) -> Value {
+    /// Canonical encoding of one reference. Also what a quoted message carries
+    /// in its content payload (§5.2), so the same two fields identify a log row
+    /// and a quote target.
+    pub fn to_value(&self) -> Value {
         Value::int_map(vec![
             (0, Value::Bytes(self.writer.to_vec())),
             (1, Value::Uint(self.seq)),
         ])
     }
 
-    fn from_value(v: &Value) -> Result<Self, Error> {
+    pub fn from_value(v: &Value) -> Result<Self, Error> {
         let writer = fixed32(v.get(0).ok_or(Error::BadField("parents.writer"))?)?;
         let seq = v
             .get(1)

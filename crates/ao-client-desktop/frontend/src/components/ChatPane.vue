@@ -5,6 +5,7 @@ import MessageItem from "./MessageItem.vue";
 import { T } from "../terms.js";
 import {
   activeSession,
+  cancelReply,
   displayNameOf,
   noteTyping,
   openDrawer,
@@ -15,6 +16,7 @@ import {
   sendText,
   state,
   stopTyping,
+  toast,
   typingMembers,
 } from "../store.js";
 import { sortMessages } from "../order.js";
@@ -77,6 +79,36 @@ const typingText = computed(() => {
   if (!kind || !id) return "";
   return typingHint(typingMembers(kind, id), displayNameOf);
 });
+
+/// §5.2: the composer banner while a reply is being written. One line of the
+/// quoted body is enough context; the full text lives in the bubble.
+const replyBanner = computed(() => {
+  const reply = state.replyTo;
+  if (!reply) return null;
+  const text = reply.text || (reply.hasMedia ? T.quoteMedia : "");
+  return { name: reply.name, text };
+});
+
+/*
+ * A quote block asks to be scrolled to (§5.2). The pane owns the DOM, so it
+ * resolves the request: found → bring it into view and flash it; not loaded →
+ * say so instead of silently doing nothing.
+ */
+watch(
+  () => state.locate,
+  async (request) => {
+    if (!request) return;
+    await nextTick();
+    const el = listEl.value?.querySelector(`[data-event-id="${request.event_id}"]`);
+    if (!el) {
+      toast(T.quoteJumpMissing, "error");
+      return;
+    }
+    el.scrollIntoView({ block: "center" });
+    el.classList.add("flash");
+    window.setTimeout(() => el.classList.remove("flash"), 1200);
+  },
+);
 
 const connectionText = computed(() => {
   if (state.connection === "connecting") return T.connectionConnecting;
@@ -294,6 +326,22 @@ function resize() {
 
     <div v-if="typingText" class="typing-hint" role="status" aria-live="polite">
       {{ typingText }}
+    </div>
+
+    <div v-if="replyBanner" class="reply-bar" role="status">
+      <div class="reply-bar-main">
+        <div class="reply-bar-name">{{ T.replyReplyingTo(replyBanner.name) }}</div>
+        <div v-if="replyBanner.text" class="reply-bar-text">{{ replyBanner.text }}</div>
+      </div>
+      <button
+        class="reply-bar-close"
+        type="button"
+        :aria-label="T.replyCancel"
+        :title="T.replyCancel"
+        @click="cancelReply"
+      >
+        ✕
+      </button>
     </div>
 
     <form class="composer" @submit.prevent="submit">

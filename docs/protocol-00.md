@@ -365,8 +365,19 @@
 ### 5.2 kind
 
   0   content          应用消息：payload 为 §9.1 的 content 结构
-                        {0: tstr 文本, 1: manifest, 2: key_blob}；缺 key 1 时是纯文本。
-                        媒体落地之前的旧事件 payload 是原始 UTF-8 文本，解码按文本处理。
+                        {0: tstr 文本, 1: manifest, 2: key_blob, 3: forward_from, 4: quote}；
+                        缺 key 1 时是纯文本。媒体落地之前的旧事件 payload 是原始 UTF-8 文本，
+                        解码按文本处理。
+                        回复引用（key 4）：`quote` 是一个 event_ref（writer + seq），指向本条
+                        消息所回复的事件。它是可选提示，不是因果边（因果边仍是 §5.1 的
+                        parents）；接收方只在本地日志里按 (writer, seq) 查这一行，查不到时
+                        MUST 按「原消息不可用」降级展示，不得报错、不得因此丢弃正文、不得
+                        阻断 pull。引用不改变作用域校验：房间内的引用自然落在同一 room_id，
+                        跨作用域的引用查不到即降级。
+                        转发（key 3）：转发件是一条**新事件**，由转发者签名，携带自己的
+                        (writer, seq)；它 MUST NOT 复制原事件的签名、MUST NOT 携带原
+                        event_id，只在 key 3 里带原发送者的显示名作为展示提示。该名字是
+                        转发者自述，未被原发送者签名，不得作为身份或来源依据。
   1   proposal         MLS Proposal
   2   commit           MLS Commit + 条约修订（绑定，见 6.4）
   3   policy           条约修订（owner 签名）
@@ -880,10 +891,16 @@
       0: tstr,        ; 文本（可为空）
       1: bstr,        ; manifest 的 canonical CBOR（可选）
       2: bstr,        ; key_blob（仅当有 key 1）：epoch(8) || nonce(12) || 封装的对象密钥
+      3: tstr,        ; forward_from（可选）：转发件里原发送者的显示名（见 5.2）
+      4: event_ref,   ; quote（可选）：本条消息回复的事件（见 5.2）
     }
 
   没有 key 1 就是纯文本消息；媒体落地之前的旧事件 payload 是原始 UTF-8 文本，
-  解码时按文本处理。
+  解码时按文本处理。key 3/4 都是**可选增量（additive）**：不带它们的 payload 与
+  旧格式逐字节相同，故这是兼容扩展而非线格式破坏；改变已发布 key 的含义或重新
+  编号才是线格式变更，需要规范修订。key 4 而非 key 2 承载引用，是因为 key 2 已
+  被 key_blob 占用（同一 map，冲突即歧义）。
+  引用无法解码时 MUST 只丢弃引用、保留正文，不得让整条消息不可读。
 
   对象密文本身按 `nonce || ciphertext` 组成（nonce 随对象走，存储方只见不透明
   字节），用 BLOB_PUT 放到接入点，key 为 object_hash。
