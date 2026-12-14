@@ -16,7 +16,7 @@ const props = defineProps({
   modelValue: { type: String, default: "" },
   options: { type: Array, default: () => [] },
   placeholder: { type: String, default: "" },
-  ariaLabel: { type: String, default: "服务地址" },
+  ariaLabel: { type: String, default: () => T.apPlaceholder },
   invalid: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
 });

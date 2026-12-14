@@ -1,5 +1,11 @@
 import { computed, reactive, shallowReactive, watch } from "vue";
-import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
+import { LEGACY_TERMS, SYSTEM, T, setLanguage, WIRE } from "./terms.js";
+import {
+  PREFS_KEY,
+  applyAppearance,
+  normalizeAppearance,
+  watchSystemTheme,
+} from "./appearance.js";
 import { TYPING_HOLD_MS, TYPING_THROTTLE_MS } from "./typing.js";
 import { isOpenableUrl } from "./linkify.js";
 import { selectionText } from "./selection.js";
@@ -19,12 +25,11 @@ import { avatarCacheKey, prepareAvatarFile } from "./avatar.js";
  * already running is skipped instead of queued.
  */
 
-const LS_KEY = "aoao.ui.v2";
 const CALL_TIMEOUT_MS = 8000;
 
 function readPrefs() {
   try {
-    const raw = localStorage.getItem(LS_KEY);
+    const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -35,6 +40,9 @@ function readPrefs() {
 
 const saved = readPrefs();
 const asObject = (v) => (v && typeof v === "object" ? v : {});
+// Theme, text size, bubble density and interface language, validated here so
+// a stale or hand-edited record cannot leave the root without an attribute.
+const appearance = normalizeAppearance(saved);
 
 /// Domains offered as known choices in the server picker. The project's demo
 /// entry is the only built-in one; everything else comes from bindings on this
@@ -79,15 +87,60 @@ export const prefs = reactive({
   // The protocol has no pin, so this is this device's own bookmark — another
   // member never learns about it, and the bar is drawn from prefs only.
   pinned: asObject(saved.pinned),
+  ...appearance,
 });
 
 export function savePrefs() {
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(prefs));
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   } catch {
     /* a full quota must not break sending */
   }
 }
+
+/* ---- appearance / language ------------------------------------------- */
+
+/*
+ * Every setter writes the value, applies it to the document root and persists
+ * it, so the choice survives a reload without a second store. The root
+ * attributes are what `style.css` keys off (theme palette, root font size,
+ * transcript density); the language is applied by `setLanguage`, which swaps
+ * the reactive dictionary every component reads.
+ */
+
+export function setThemePreference(theme) {
+  prefs.theme = theme;
+  applyAppearance(prefs);
+  savePrefs();
+}
+
+export function setFontPreference(font) {
+  prefs.font = font;
+  applyAppearance(prefs);
+  savePrefs();
+}
+
+export function setDensityPreference(density) {
+  prefs.density = density;
+  applyAppearance(prefs);
+  savePrefs();
+}
+
+export function setLanguagePreference(code) {
+  prefs.language = code;
+  setLanguage(code);
+  savePrefs();
+}
+
+// "Follow the system" has to keep following after boot: the OS can switch
+// palettes while the window is open, and a stored `system` would otherwise be
+// frozen at whatever the boot-time query said.
+watchSystemTheme(
+  () => prefs.theme === "system",
+  (resolved) => {
+    document.documentElement.dataset.theme = resolved;
+  },
+)
 
 export const state = reactive({
   ready: false,
@@ -233,7 +286,7 @@ function withTimeout(promise, ms = CALL_TIMEOUT_MS) {
 
 export async function call(cmd, args = {}) {
   const invoke = ipc();
-  if (!invoke) throw new Error("桌面后端不可用（请用 Tauri 应用打开）");
+  if (!invoke) throw new Error(T.backendMissing);
   return withTimeout(invoke(cmd, args));
 }
 
@@ -326,7 +379,7 @@ function markDeliveryFailed(eventId) {
   if (local) local.status = "failed";
   delete state.deliveredEvents[eventId];
   state.sendResults[eventId] = { state: "queued", accepted: 0 };
-  toast("有消息发送失败，可点红色感叹号重试", "error");
+  toast(T.sendFailedToast, "error");
 }
 
 function markDelivered(eventId) {
@@ -406,7 +459,7 @@ async function resolveFailedLocal(localId) {
   } catch {
     /* fall through to the generic toast */
   }
-  toast("有消息暂时未能送达，稍后自动重试", "error");
+  toast(T.sendQueuedToast, "error");
 }
 
 export function handleCoreEvent(payload) {
@@ -417,7 +470,7 @@ export function handleCoreEvent(payload) {
   if (/failed|rejected|undeliverable/i.test(kind)) {
     if (eventId) markDeliveryFailed(eventId);
     else if (localId) void resolveFailedLocal(localId);
-    else toast("有消息暂时未能送达，稍后自动重试", "error");
+    else toast(T.sendQueuedToast, "error");
   } else if (/delivered|sent|acked|success/i.test(kind)) {
     markDelivered(eventId);
   }
@@ -621,7 +674,7 @@ export async function boot() {
     } else {
       // Running outside the desktop shell: there is no backend to wait for, so
       // this is the boot error page rather than a toast over an empty chat.
-      state.bootError = "桌面后端不可用（请用 Tauri 应用打开）";
+      state.bootError = T.backendMissing;
       state.ready = true;
       return;
     }
@@ -634,7 +687,7 @@ export async function boot() {
     // No identity means nothing can be rendered: not a chat pane and not the
     // access-point onboarding either (that step needs an identity to attach
     // to). The surface shows the boot error page; 「重试」re-runs this function.
-    state.bootError = String(error?.message || error || "桌面后端没有响应");
+    state.bootError = String(error?.message || error || T.backendUnresponsive);
     state.ready = true;
     return;
   }
@@ -648,7 +701,7 @@ export async function boot() {
   try {
     await loadHomeAps();
   } catch (error) {
-    state.bootError = String(error?.message || error || "桌面后端没有响应");
+    state.bootError = String(error?.message || error || T.backendUnresponsive);
     state.ready = true;
     return;
   }
@@ -666,7 +719,7 @@ export async function boot() {
   void pushNotificationPrefs();
   void pushQuitOnClose();
   pushUnreadTotal();
-  if (state.previewMode) toast("预览数据：示例会话");
+  if (state.previewMode) toast(T.previewDataToast);
   await refresh();
   startLoop();
 }
@@ -804,7 +857,7 @@ export async function refresh() {
   } catch (error) {
     state.failStreak += 1;
     if (state.failStreak === 1) {
-      toast(error.timeout ? "连接中…稍后自动重试" : "暂时无法同步，稍后自动重试", "error");
+      toast(error.timeout ? T.connectRetryToast : T.syncRetryToast, "error");
     }
   } finally {
     refreshInFlight = false;
@@ -843,12 +896,12 @@ export function stopLoop() {
 export function displayNameOf(address) {
   const addr = String(address || "");
   if (state.identity && addr === state.identity.address) {
-    return state.identity.display_name || "我";
+    return state.identity.display_name || T.meFallback;
   }
   const contact = state.contacts.find((c) => c.address === addr);
   if (contact?.display_name) return contact.display_name;
   if (state.memberNames[addr]) return state.memberNames[addr];
-  return "成员";
+  return T.memberFallback;
 }
 
 function rememberMembers(rows) {
@@ -866,7 +919,7 @@ function rememberMembers(rows) {
 /// pre-name surface used) and 「群聊」 is the last resort. A local note never
 /// becomes the name: it is this device's remark, rendered beside it.
 export function roomName(roomId) {
-  return state.roomShared[roomId] || state.roomTitles[roomId] || "群聊";
+  return state.roomShared[roomId] || state.roomTitles[roomId] || T.groupChatFallback;
 }
 
 /// This device's own note for the room (「备注」), never synced.
@@ -910,8 +963,8 @@ function titleFromMembers(rows) {
     .filter((m) => !m.is_me)
     .map((m) => m.display_name || state.memberNames[m.address])
     .filter(Boolean);
-  if (others.length === 0) return "群聊";
-  if (others.length === 1) return `${others[0]}的群聊`;
+  if (others.length === 0) return T.groupChatFallback;
+  if (others.length === 1) return T.groupChatOf(others[0]);
   return others.slice(0, 2).join("、");
 }
 
@@ -968,7 +1021,7 @@ function lastFor(kind, id) {
 }
 
 function previewOf(message) {
-  if (!message) return "还没有消息";
+  if (!message) return T.noMessages;
   if (message.kind !== 0) return systemText(message);
   if (message.attachment) return T.mediaPreview(message.attachment.mime);
   return String(message.text || "").replace(/\s+/g, " ").slice(0, 80);
@@ -1012,7 +1065,7 @@ export const sessions = computed(() => {
       return {
         kind: "contact",
         id,
-        name: contact.display_name || "联系人",
+        name: contact.display_name || T.contactFallback,
         preview: previewOf(last),
         ts: last?.received_at || 0,
         unread: unreadCount("contact", id),
@@ -1052,7 +1105,7 @@ export const activeSession = computed(() => {
       name: roomLabel(id),
       room,
       photo: roomAvatarSrc(id),
-      sub: `${room.members} 位成员`,
+      sub: T.membersCount(room.members),
       archived: Boolean(room.archived || prefs.archivedRooms[id]),
     };
   }
@@ -1062,10 +1115,10 @@ export const activeSession = computed(() => {
     return {
       kind,
       id,
-      name: contact.display_name || "联系人",
+      name: contact.display_name || T.contactFallback,
       contact,
       avatar: contact.avatar || null,
-      sub: "单聊",
+      sub: T.kindDirect,
       archived: false,
     };
   }
@@ -1395,7 +1448,7 @@ export async function loadMessages() {
     if (kind === "room") void pullRoom(id);
   } catch (error) {
     if (state.failStreak === 0) {
-      toast(error.timeout ? "消息加载较慢，连接中…" : "消息暂时加载失败", "error");
+      toast(error.timeout ? T.messagesSlowToast : T.messagesFailedToast, "error");
     }
   } finally {
     if (request === messageRequest) {
@@ -1431,7 +1484,7 @@ async function loadDrawer() {
     state.drawer.treaty = treaty;
     state.drawer.pending = Array.isArray(pending) ? pending : [];
   } catch (error) {
-    toast(error.timeout ? "详情加载较慢，连接中…" : "详情加载失败", "error");
+    toast(error.timeout ? T.detailsSlowToast : T.detailsFailedToast, "error");
   } finally {
     state.drawer.loading = false;
   }
@@ -1518,7 +1571,7 @@ async function deliver(message, kind, id) {
     message.status = out.accepted > 0 && out.state !== "queued" ? "delivered" : "failed";
     state.sendResults[message.event_id] = out;
     if (message.status === "failed") {
-      toast("消息暂未发出，点红色感叹号可重试", "error");
+      toast(T.messageNotSentToast, "error");
     } else {
       markRead(kind, id);
       // The row now exists in storage, so reloading replaces the placeholder
@@ -1528,7 +1581,7 @@ async function deliver(message, kind, id) {
     }
   } catch (error) {
     message.status = "failed";
-    toast(error.timeout ? "发送较慢，连接中…" : "消息发送失败", "error");
+    toast(error.timeout ? T.messageSlowToast : T.messageFailedToast, "error");
   }
 }
 
@@ -1890,7 +1943,7 @@ export async function prepareAvatar(file) {
 
 /// Upload one prepared avatar and hand back the reference `saveProfile` writes.
 export async function uploadAvatar(prepared) {
-  if (!prepared?.data) throw new Error("没有可上传的头像");
+  if (!prepared?.data) throw new Error(T.avatarNothingToUpload);
   const view = await call("upload_avatar", { data: prepared.data, mime: prepared.mime });
   return {
     object_hash_hex: String(view?.object_hash_hex || ""),
@@ -1905,7 +1958,7 @@ export async function pickRoomAvatar(roomId) {
   const picked = await call("pick_media");
   if (!picked) return "";
   if (!String(picked.mime || "").startsWith("image/")) {
-    toast("房间头像只支持图片", "error");
+    toast(T.roomAvatarImageOnly, "error");
     return "";
   }
   const path = await call("set_room_avatar", {
@@ -1949,7 +2002,7 @@ export async function retryOutbox() {
 
 export async function saveProfile(displayName, bio, avatar) {
   const name = String(displayName || "").trim();
-  if (!name) throw new Error("昵称不能为空");
+  if (!name) throw new Error(T.nicknameRequired);
   // `undefined` keeps the avatar this device already has; `null` clears it.
   const reference = avatar === undefined ? (state.identity?.avatar ?? null) : avatar;
   try {
@@ -1969,7 +2022,7 @@ export async function saveProfile(displayName, bio, avatar) {
   }
   prefs.bio = String(bio || "");
   savePrefs();
-  toast("资料已更新");
+  toast(T.profileUpdatedToast);
 }
 
 export async function myCard() {
@@ -1980,7 +2033,7 @@ export async function sendCard(to) {
   const target = to || (state.selection.kind === "contact" ? state.selection.id : null);
   if (!target) return false;
   const out = await call("send_card", { to: target });
-  toast(out.accepted > 0 ? "名片已发送" : "名片会在网络恢复后发出");
+  toast(out.accepted > 0 ? T.cardSentToast : T.cardQueuedToast);
   return true;
 }
 
@@ -1990,7 +2043,7 @@ export async function addContact(cardHex) {
   const cleaned = String(cardHex || "").replace(/\s+/g, "");
   const address = await call("add_contact", { cardHex: cleaned });
   void refresh();
-  toast("联系人已添加");
+  toast(T.contactAddedToast);
   return address;
 }
 
@@ -2005,7 +2058,7 @@ export async function createRoom(name, members) {
   }
   void refresh();
   select("room", created.room_id);
-  toast(`已创建「${roomName(created.room_id)}」`);
+  toast(T.roomCreatedToast(roomName(created.room_id)));
   return created;
 }
 
@@ -2023,7 +2076,7 @@ export async function makeInvite(roomId, ttlDays = 7) {
   try {
     await call("grant_invite", { link, maxUses: roomId ? 0 : 1 });
   } catch (e) {
-    toast(`邀请码已生成，但登记失败：${e}`);
+    toast(T.inviteRegistered(e));
   }
   state.sentInvites.unshift({
     id: `invite-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
@@ -2038,14 +2091,14 @@ export async function approveJoin(roomId, requestId) {
   const out = await call("approve_join", { roomId, requestId });
   void loadDrawer();
   void refresh();
-  toast("已批准加入");
+  toast(T.joinApprovedToast);
   return out;
 }
 
 export async function rejectJoin(roomId, requestId) {
   const out = await call("reject_join", { roomId, requestId });
   void loadDrawer();
-  toast("已拒绝申请");
+  toast(T.joinRejectedToast);
   return out;
 }
 
@@ -2053,7 +2106,7 @@ export async function removeMember(roomId, address) {
   const out = await call("remove_identity", { roomId, address });
   void loadDrawer();
   void refresh();
-  toast("成员已移除");
+  toast(T.memberRemovedToast);
   return out;
 }
 
@@ -2061,7 +2114,7 @@ export async function leaveRoom(roomId) {
   await call("remove_identity", { roomId, address: state.identity.address });
   closeSelection();
   void refresh();
-  toast("已退出房间");
+  toast(T.leftRoomToast);
 }
 
 export function toggleMuteRoom(roomId) {
@@ -2160,7 +2213,7 @@ export async function bindHomeAp(domain) {
 /// Settings keeps the same action under its older name.
 export async function attachServiceNode(domain) {
   const out = await bindHomeAp(domain);
-  toast("服务地址已添加");
+  toast(T.serviceNodeAdded);
   return out;
 }
 
@@ -2169,7 +2222,7 @@ export async function attachServiceNode(domain) {
 /// reading mode (history visible, sending paused).
 export async function removeServiceNode(hint) {
   const raw = String(hint || "");
-  if (!raw) throw new Error("缺少服务节点信息");
+  if (!raw) throw new Error(T.serviceNodeMissing);
   const out = await call("remove_home_ap", { hint: raw });
   await loadHomeAps();
   void refresh();
@@ -2191,7 +2244,7 @@ export async function loadDevices() {
     return [
       {
         device: current.device,
-        name: current.display_name || state.identity?.display_name || "我",
+        name: current.display_name || state.identity?.display_name || T.meFallback,
         is_current: true,
       },
     ];
@@ -2200,7 +2253,7 @@ export async function loadDevices() {
   return [
     {
       device: state.identity.device,
-      name: state.identity.display_name || "我",
+      name: state.identity.display_name || T.meFallback,
       is_current: true,
     },
   ];
@@ -2236,8 +2289,8 @@ export async function syncNow() {
   const results = await Promise.allSettled([call("tick_now"), call("pull_now")]);
   void refresh();
   const failed = results.filter((r) => r.status === "rejected").length;
-  if (failed) toast("部分同步未完成，稍后自动重试", "error");
-  else toast("已同步");
+  if (failed) toast(T.syncPartial, "error");
+  else toast(T.syncDone);
 }
 
 /* ---- misc ------------------------------------------------------------ */
@@ -2253,7 +2306,7 @@ export async function copy(text, label = T.copied) {
   }
   if (!ok) ok = legacyCopy(value);
   if (ok) toast(label);
-  else toast("复制失败：剪贴板不可用", "error");
+  else toast(T.copyFailedToast, "error");
 }
 
 // execCommand copy still works inside a WebView that denies the clipboard API;

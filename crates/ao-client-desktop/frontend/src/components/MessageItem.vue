@@ -99,7 +99,7 @@ function togglePin() {
 }
 
 function menuEntries() {
-  const rows = [{ label: "复制文本", run: () => copy(props.message.text || "") }];
+  const rows = [{ label: T.copyText, run: () => copy(props.message.text || "") }];
   // Selecting needs a log row too: a bubble still in flight has no event id to
   // name in a batch.
   if (props.message.event_id) {
@@ -111,7 +111,7 @@ function menuEntries() {
     rows.push({ label: T.menuReply, run: () => startReply(props.message) });
   }
   rows.push({ label: T.menuForward, run: openForward });
-  rows.push({ label: "查看详情", run: () => openDialog("message-info", { message: props.message }) });
+  rows.push({ label: T.viewInfo, run: () => openDialog("message-info", { message: props.message }) });
   if (props.message.event_id) {
     rows.push({ label: pinnedHere.value ? T.pinClear : T.pinAdd, run: togglePin });
   }
@@ -259,7 +259,7 @@ function onPointerLeave() {
             <span class="msg-fail-text">{{ statusText }}</span>
             <button
               class="fail"
-              :aria-label="`${statusText}，打开操作菜单`"
+              :aria-label="T.openMessageMenu(statusText)"
               aria-haspopup="menu"
               @click="onFailClick"
             >

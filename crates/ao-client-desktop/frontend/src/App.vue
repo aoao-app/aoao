@@ -148,11 +148,11 @@ onBeforeUnmount(() => {
 <template>
   <div v-if="(state.ready && state.bootError) || retrying" class="boot-error" role="alert">
     <template v-if="state.bootError">
-      <h1>暂时无法启动</h1>
-      <p>桌面后端没有响应，请重试。</p>
+      <h1>{{ T.bootFailedTitle }}</h1>
+      <p>{{ T.bootFailedBody }}</p>
     </template>
-    <p v-else class="muted">正在重试…</p>
-    <button class="primary" :disabled="retrying" @click="retry">重试</button>
+    <p v-else class="muted">{{ T.bootRetrying }}</p>
+    <button class="primary" :disabled="retrying" @click="retry">{{ T.bootRetry }}</button>
   </div>
 
   <div v-else class="app">

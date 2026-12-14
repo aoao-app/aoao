@@ -100,9 +100,9 @@ async function generateInvite() {
   inviteBusy.value = true;
   try {
     await makeInvite(session.value.id);
-    toast("邀请链接已生成，点复制发给对方");
+    toast(T.inviteGenerated);
   } catch (e) {
-    toast(`生成失败：${e}`, "error");
+    toast(T.inviteFailed(e), "error");
   } finally {
     inviteBusy.value = false;
   }
@@ -115,7 +115,7 @@ async function decide(request, approve) {
     if (approve) await approveJoin(session.value.id, request.request_id);
     else await rejectJoin(session.value.id, request.request_id);
   } catch (e) {
-    toast(`操作失败：${e}`, "error");
+    toast(T.actionFailed(e), "error");
   } finally {
     busyRequest.value = "";
   }
@@ -123,7 +123,7 @@ async function decide(request, approve) {
 
 function toggleMute() {
   const next = toggleMuteRoom(session.value.id);
-  toast(next ? "已静音" : "已取消静音");
+  toast(next ? T.mutedDone : T.unmutedDone);
 }
 
 function startRename() {
@@ -138,7 +138,7 @@ async function saveRename() {
   if (!session.value) return;
   // §6.1 misc 2 carries at most 64 bytes; say so before the round-trip.
   if (new TextEncoder().encode(value).length > 64) {
-    toast("房间名太长，请缩短", "error");
+    toast(T.roomNameTooLong, "error");
     return;
   }
   if (value === roomName(session.value.id)) {
@@ -148,9 +148,9 @@ async function saveRename() {
   try {
     await renameRoom(session.value.id, value);
     renaming.value = false;
-    toast("房间名称已更新，成员同步后可见");
+    toast(T.roomNameUpdated);
   } catch (e) {
-    toast(`改名失败：${e}`, "error");
+    toast(T.renameFailed(e), "error");
   }
 }
 
@@ -171,7 +171,7 @@ function saveNote() {
   setRoomName(session.value.id, noteDraft.value);
   editingNote.value = false;
   noteDraft.value = "";
-  toast(roomNote(session.value.id) ? "备注已更新" : "备注已清除");
+  toast(roomNote(session.value.id) ? T.noteSaved : T.noteCleared);
 }
 
 function cancelNote() {
@@ -188,7 +188,7 @@ async function chooseRoomAvatar() {
   try {
     await pickRoomAvatar(session.value.id);
   } catch (e) {
-    toast(`设置房间头像失败：${e}`, "error");
+    toast(T.roomAvatarFailed(e), "error");
   } finally {
     avatarBusy.value = false;
   }
@@ -196,7 +196,7 @@ async function chooseRoomAvatar() {
 
 function toggleArchive() {
   const next = toggleArchiveRoom(session.value.id);
-  toast(next ? "已归档" : "已取消归档");
+  toast(next ? T.archivedDone : T.unarchivedDone);
 }
 
 async function sendMyCard() {
@@ -205,7 +205,7 @@ async function sendMyCard() {
   try {
     await sendCard(session.value.id);
   } catch (e) {
-    toast(`名片发送失败：${e}`, "error");
+    toast(T.cardSendFailed(e), "error");
   } finally {
     cardBusy.value = false;
   }
@@ -215,7 +215,7 @@ async function doLeave() {
   try {
     await leaveRoom(session.value.id);
   } catch (e) {
-    toast(`退出失败：${e}`, "error");
+    toast(T.leaveFailed(e), "error");
   } finally {
     confirmLeave.value = false;
   }
@@ -252,77 +252,77 @@ async function doLeave() {
             <h2>{{ session.name }}</h2>
             <p>{{ session.sub }}</p>
           </div>
-          <button ref="closeEl" class="icon" aria-label="关闭详情" @click="closeDrawer">✕</button>
+          <button ref="closeEl" class="icon" :aria-label="T.closeDetails" @click="closeDrawer">✕</button>
         </header>
 
         <div class="drawer-body">
           <template v-if="session.kind === 'room'">
             <section class="drawer-section">
               <div class="section-head">
-                <h3>房间名称</h3>
-                <button v-if="isOwner && !renaming" class="ghost small" @click="startRename">改名</button>
+                <h3>{{ T.roomNameLabel }}</h3>
+                <button v-if="isOwner && !renaming" class="ghost small" @click="startRename">{{ T.rename }}</button>
               </div>
               <div v-if="renaming" class="inline-form">
                 <input
                   ref="nameEl"
                   v-model="nameDraft"
                   maxlength="64"
-                  aria-label="房间名称"
+                  :aria-label="T.roomNameLabel"
                   autocomplete="off"
                   @keydown.enter.prevent="saveRename"
                   @keydown.esc.stop="cancelRename"
                 />
-                <button class="primary small" @click="saveRename">保存</button>
-                <button class="ghost small" @click="cancelRename">取消</button>
+                <button class="primary small" @click="saveRename">{{ T.save }}</button>
+                <button class="ghost small" @click="cancelRename">{{ T.cancel }}</button>
               </div>
               <p v-else class="muted small">{{ roomName(session.id) }}</p>
               <p class="muted small">
-                {{ isOwner ? "名称对所有成员生效，成员同步后看到新名字。" : "只有群主可以改名。" }}
+                {{ isOwner ? T.roomNameOwnerHint : T.roomNameMemberHint }}
               </p>
             </section>
 
             <section class="drawer-section">
               <div class="section-head">
-                <h3>备注</h3>
-                <button v-if="!editingNote" class="ghost small" @click="startNote">编辑</button>
+                <h3>{{ T.roomNote }}</h3>
+                <button v-if="!editingNote" class="ghost small" @click="startNote">{{ T.edit }}</button>
               </div>
               <div v-if="editingNote" class="inline-form">
                 <input
                   ref="noteEl"
                   v-model="noteDraft"
                   maxlength="48"
-                  aria-label="房间备注"
+                  :aria-label="T.roomNoteAria"
                   autocomplete="off"
                   @keydown.enter.prevent="saveNote"
                   @keydown.esc.stop="cancelNote"
                 />
-                <button class="primary small" @click="saveNote">保存</button>
-                <button class="ghost small" @click="cancelNote">取消</button>
+                <button class="primary small" @click="saveNote">{{ T.save }}</button>
+                <button class="ghost small" @click="cancelNote">{{ T.cancel }}</button>
               </div>
-              <p v-else class="muted small">{{ roomNote(session.id) || "未设置" }}</p>
-              <p class="muted small">只有这个设备上显示，不同步给其他成员。</p>
+              <p v-else class="muted small">{{ roomNote(session.id) || T.notSet }}</p>
+              <p class="muted small">{{ T.roomNoteHint }}</p>
             </section>
 
             <section class="drawer-section">
               <div class="section-head">
-                <h3>房间头像</h3>
+                <h3>{{ T.roomAvatar }}</h3>
                 <button class="ghost small" :disabled="avatarBusy" @click="chooseRoomAvatar">
-                  {{ avatarBusy ? "处理中…" : session.photo ? "更换" : "设置" }}
+                  {{ avatarBusy ? T.processing : session.photo ? T.change : T.set }}
                 </button>
               </div>
               <p class="muted small">
-                {{ session.photo ? "已设置，只显示在本机。" : "未设置，先用房间名首字。" }}
+                {{ session.photo ? T.roomAvatarSet : T.roomAvatarUnset }}
               </p>
-              <p class="muted small">协议里没有房间头像，所以选了也只在这个设备上显示。</p>
+              <p class="muted small">{{ T.roomAvatarHint }}</p>
             </section>
 
             <section class="drawer-section">
               <h3>{{ T.members }}</h3>
-              <p v-if="state.drawer.loading && !treaty" class="muted small">正在加载…</p>
+              <p v-if="state.drawer.loading && !treaty" class="muted small">{{ T.loading }}</p>
               <ul v-else-if="treaty" class="member-list">
                 <li v-for="m in treaty.members" :key="m.address" class="member-row">
                   <Avatar
-                    :name="m.display_name || '成员'"
+                    :name="m.display_name || T.memberFallback"
                     :seed="m.address"
                     :size="38"
                     :owner="m.address"
@@ -332,7 +332,7 @@ async function doLeave() {
                   />
                   <div class="member-meta">
                     <span class="member-name">
-                      {{ m.display_name || "成员" }}
+                      {{ m.display_name || T.memberFallback }}
                       <span v-if="m.is_me" class="tag">{{ T.meTag }}</span>
                       <span v-if="isHead(m)" class="tag head-tag">{{ T.leadTag }}</span>
                     </span>
@@ -352,7 +352,7 @@ async function doLeave() {
               <div class="section-head">
                 <h3>{{ T.invites }}</h3>
                 <button class="ghost small" :disabled="inviteBusy" @click="generateInvite">
-                  {{ inviteBusy ? "生成中…" : T.generateInvite }}
+                  {{ inviteBusy ? T.generating : T.generateInvite }}
                 </button>
               </div>
 
@@ -360,9 +360,9 @@ async function doLeave() {
                 <h4 class="subhead">{{ T.pendingRequests }}</h4>
                 <ul class="member-list">
                   <li v-for="request in pending" :key="request.request_id" class="member-row">
-                    <Avatar :name="request.display_name || '申请人'" :seed="request.requester" :size="38" />
+                    <Avatar :name="request.display_name || T.requesterFallback" :seed="request.requester" :size="38" />
                     <div class="member-meta">
-                      <span class="member-name">{{ request.display_name || "申请人" }}</span>
+                      <span class="member-name">{{ request.display_name || T.requesterFallback }}</span>
                       <span class="muted small">{{ listTime(request.created_at) }}</span>
                     </div>
                     <div class="row-actions">
@@ -390,14 +390,14 @@ async function doLeave() {
                 <ul class="invite-list">
                   <li v-for="invite in sentInvites" :key="invite.id" class="invite-row">
                     <span class="invite-time">{{ listTime(invite.created_at / 1000) }}</span>
-                    <button class="ghost small" @click="copy(invite.link, '邀请链接已复制')">
+                    <button class="ghost small" @click="copy(invite.link, T.inviteCopied)">
                       {{ T.copy }}
                     </button>
                   </li>
                 </ul>
               </template>
               <p v-if="!pending.length && !sentInvites.length" class="muted small">
-                还没有待处理申请。生成链接后可发给想加入的人。
+                {{ T.noPendingRequests }}
               </p>
             </section>
 
@@ -406,13 +406,13 @@ async function doLeave() {
               <label class="switch-row">
                 <span>
                   <span class="switch-title">{{ T.mute }}</span>
-                  <span class="muted small">静音后仍有未读计数，不弹出提醒。</span>
+                  <span class="muted small">{{ T.muteHint }}</span>
                 </span>
                 <input
                   type="checkbox"
                   role="switch"
                   :checked="muted"
-                  aria-label="静音此房间"
+                  :aria-label="T.muteRoomLabel"
                   @change="toggleMute"
                 />
               </label>
@@ -423,7 +423,7 @@ async function doLeave() {
               <div class="danger-row">
                 <div>
                   <span class="switch-title">{{ archived ? T.unarchive : T.archive }}</span>
-                  <span class="muted small">归档后会话移到列表底部，历史仍可浏览。</span>
+                  <span class="muted small">{{ T.archiveHint }}</span>
                 </div>
                 <button class="ghost small" @click="toggleArchive">
                   {{ archived ? T.unarchive : T.archive }}
@@ -432,14 +432,14 @@ async function doLeave() {
               <div class="danger-row">
                 <div>
                   <span class="switch-title">{{ T.leave }}</span>
-                  <span class="muted small">退出后不再接收这个房间的新消息。</span>
+                  <span class="muted small">{{ T.leaveHint }}</span>
                 </div>
                 <button v-if="!confirmLeave" class="danger small" @click="confirmLeave = true">
                   {{ T.leave }}
                 </button>
                 <div v-else class="row-actions">
-                  <button class="ghost small" @click="confirmLeave = false">取消</button>
-                  <button class="danger small" @click="doLeave">确认退出</button>
+                  <button class="ghost small" @click="confirmLeave = false">{{ T.cancel }}</button>
+                  <button class="danger small" @click="doLeave">{{ T.confirmLeave }}</button>
                 </div>
               </div>
             </section>
@@ -447,15 +447,15 @@ async function doLeave() {
 
           <template v-else>
             <section class="drawer-section">
-              <h3>资料</h3>
-              <p class="muted small">联系人只通过名片建立，不显示手机号或邮箱。</p>
+              <h3>{{ T.profileSection }}</h3>
+              <p class="muted small">{{ T.contactNote }}</p>
               <button class="primary" :disabled="cardBusy" @click="sendMyCard">
-                {{ cardBusy ? "发送中…" : "发送我的名片" }}
+                {{ cardBusy ? T.sending : T.sendMyCard }}
               </button>
             </section>
             <section class="drawer-section">
               <h3>{{ T.notifications }}</h3>
-              <p class="muted small">单聊通知跟随系统设置；房间静音在房间详情里调整。</p>
+              <p class="muted small">{{ T.directNotifyHint }}</p>
             </section>
           </template>
         </div>

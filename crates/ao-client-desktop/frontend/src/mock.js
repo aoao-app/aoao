@@ -12,7 +12,7 @@
  * (media_local_path rejects with an IPC timeout).
  */
 
-import { W_EPOCH, W_IS_OWNER, W_OWNER, W_OWNER_IS_ME, W_OWNER_ROLE } from "./terms.js";
+import { T, W_EPOCH, W_IS_OWNER, W_OWNER, W_OWNER_IS_ME, W_OWNER_ROLE } from "./terms.js";
 
 const hex = (n) => n.toString(16).padStart(2, "0").repeat(32);
 const now = () => Math.floor(Date.now() / 1000);
@@ -28,7 +28,7 @@ const people = {
   [BOB]: "鲍勃",
   [CAROL]: "卡罗",
 };
-const nameOf = (address) => people[address] || "成员";
+const nameOf = (address) => people[address] || T.memberFallback;
 
 const roomOne = hex(11);
 const roomTwo = hex(12);
@@ -497,9 +497,9 @@ export function installMock() {
               .replace(/^aoao:/i, "")
               .toLowerCase();
             if (!/^[0-9a-f]{64}$/.test(code)) {
-              throw new Error("恢复码应为 64 位十六进制");
+              throw new Error(T.recoveryInvalid);
             }
-            if (!empty) throw new Error("这台设备已有身份数据，不能导入恢复码");
+            if (!empty) throw new Error(T.recoveryTaken);
             identity.member = code;
             identity.display_name = "";
             identity.avatar = null;
@@ -570,13 +570,13 @@ export function installMock() {
           case "bind_home_ap": {
             const input = String(args.domain || "").trim();
             if (!input || !/^[\x21-\x7e]+$/.test(input)) {
-              throw new Error("请填写英文域名，例如 home-lab.aoao.app");
+              throw new Error(T.apAddressInvalid);
             }
             const host = input
               .replace(/^https?:\/\//, "")
               .replace(/[/?#].*$/, "")
               .toLowerCase();
-            if (!host) throw new Error("请填写英文域名，例如 home-lab.aoao.app");
+            if (!host) throw new Error(T.apAddressInvalid);
             const apId = hex(91);
             mockHomeAps = [
               { hint: hex(71), ap_id: apId, host, urls: [`https://${host}`] },

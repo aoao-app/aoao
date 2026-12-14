@@ -14,6 +14,8 @@
  */
 
 /// The protocol ceiling for one avatar object (§3.5).
+import { T } from "./terms.js";
+
 export const AVATAR_LIMIT_BYTES = 256 * 1024;
 /// What the file picker accepts before any re-encoding happens.
 export const AVATAR_INPUT_LIMIT_BYTES = 2 * 1024 * 1024;
@@ -107,7 +109,7 @@ function loadImage(file) {
     };
     image.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error("这张图片无法解码"));
+      reject(new Error(T.avatarDecodeFailed));
     };
     image.src = url;
   });
@@ -128,7 +130,7 @@ function encode(image, plan) {
   context.drawImage(image, 0, 0, canvas.width, canvas.height);
   return new Promise((resolve, reject) => {
     canvas.toBlob(
-      (blob) => (blob ? resolve(blob) : reject(new Error("这张图片无法编码"))),
+      (blob) => (blob ? resolve(blob) : reject(new Error(T.avatarEncodeFailed))),
       "image/jpeg",
       plan.quality,
     );
@@ -138,11 +140,11 @@ function encode(image, plan) {
 /// Turn one picked file into what the shell uploads: base64 bytes, the mime to
 /// record, and a preview URL the settings card shows before anything is saved.
 export async function prepareAvatarFile(file) {
-  if (!file) throw new Error("没有选择图片");
+  if (!file) throw new Error(T.avatarNoFile);
   const mime = avatarMimeOf(file);
-  if (!mime) throw new Error("头像只支持 PNG 或 JPEG");
+  if (!mime) throw new Error(T.avatarFormatOnly);
   if (Number(file.size) > AVATAR_INPUT_LIMIT_BYTES) {
-    throw new Error("图片超过 2 MB，请换一张更小的图片");
+    throw new Error(T.avatarTooLarge);
   }
   const raw = new Uint8Array(await file.arrayBuffer());
   if (raw.byteLength <= AVATAR_LIMIT_BYTES) {
@@ -157,5 +159,5 @@ export async function prepareAvatarFile(file) {
       return { data, mime: "image/jpeg", size: bytes.byteLength, preview: `data:image/jpeg;base64,${data}` };
     }
   }
-  throw new Error("图片压缩后仍超过 256 KB，请换一张更小的图片");
+  throw new Error(T.avatarStillTooLarge);
 }

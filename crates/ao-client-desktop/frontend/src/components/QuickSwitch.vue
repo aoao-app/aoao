@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import Avatar from "./Avatar.vue";
+import { T } from "../terms.js";
 import { closeQuick, select, sessions, ui } from "../store.js";
 
 const inputEl = ref(null);
@@ -66,18 +67,18 @@ onMounted(async () => {
 
 <template>
   <div class="quick-overlay" @mousedown.self="closeQuick">
-    <div class="quick" role="dialog" aria-modal="true" aria-label="切换会话">
+    <div class="quick" role="dialog" aria-modal="true" :aria-label="T.quickSwitchAria">
       <input
         ref="inputEl"
         v-model="query"
         class="quick-input"
         type="text"
-        placeholder="输入会话名切换"
-        aria-label="输入会话名切换"
+        :placeholder="T.quickSwitchPlaceholder"
+        :aria-label="T.quickSwitchPlaceholder"
         autocomplete="off"
         @keydown="onKeydown"
       />
-      <ul v-if="rows.length" class="quick-list" role="listbox" aria-label="会话">
+      <ul v-if="rows.length" class="quick-list" role="listbox" :aria-label="T.conversations">
         <li v-for="(row, index) in rows" :key="`${row.kind}-${row.id}`">
           <button
             type="button"
@@ -90,11 +91,11 @@ onMounted(async () => {
           >
             <Avatar :name="row.name" :seed="row.id" :size="26" />
             <span class="quick-name">{{ row.name }}</span>
-            <span class="quick-kind muted">{{ row.kind === "room" ? "群聊" : "单聊" }}</span>
+            <span class="quick-kind muted">{{ row.kind === 'room' ? T.kindRoom : T.kindDirect }}</span>
           </button>
         </li>
       </ul>
-      <p v-else class="quick-empty muted">没有匹配的会话。</p>
+      <p v-else class="quick-empty muted">{{ T.quickEmpty }}</p>
     </div>
   </div>
 </template>

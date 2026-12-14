@@ -20,7 +20,7 @@ import { registerSearchFocus } from "../interaction.js";
 const menuEl = ref(null);
 const searchEl = ref(null);
 
-const meName = computed(() => state.identity?.display_name || "我");
+const meName = computed(() => state.identity?.display_name || T.meFallback);
 // 「全部」 means the conversations actually in use: archived ones live only in
 // their own segment. 「未读」 keeps the old rule (unread count, archived or not).
 const visible = computed(() => {
@@ -52,11 +52,11 @@ function onSessionMenu(event, row) {
   event.preventDefault();
   const rows = [
     {
-      label: "标为已读",
+      label: T.markRead,
       disabled: row.unread === 0,
       run: () => {
         markSessionRead(row.kind, row.id);
-        toast("已标为已读");
+        toast(T.markedRead);
       },
     },
     {
@@ -64,7 +64,7 @@ function onSessionMenu(event, row) {
       disabled: row.kind !== "room",
       run: () => {
         const next = toggleMuteRoom(row.id);
-        toast(next ? "已静音" : "已取消静音");
+        toast(next ? T.mutedDone : T.unmutedDone);
       },
     },
     { separator: true },
@@ -98,7 +98,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <aside class="rail" aria-label="会话列表">
+  <aside class="rail" :aria-label="T.conversationsAria">
     <div class="rail-head">
       <div v-if="connectionText" class="conn" role="status" aria-live="polite">
         <span class="conn-dot" :class="state.connection"></span>
@@ -171,20 +171,20 @@ onBeforeUnmount(() => {
     <div class="rail-scroll">
       <div v-if="visible.length === 0" class="rail-empty">
         <template v-if="searching">
-          <p>本地没有匹配的会话或联系人。</p>
-          <button class="ghost small" @click="openDialog('add-contact')">用名片添加联系人</button>
+          <p>{{ T.noSearchResults }}</p>
+          <button class="ghost small" @click="openDialog('add-contact')">{{ T.addContactByCard }}</button>
         </template>
         <template v-else-if="state.folder === 'unread'">
-          <p>没有未读消息。</p>
+          <p>{{ T.noUnread }}</p>
         </template>
         <template v-else-if="state.folder === 'archived'">
-          <p>没有已归档的会话。</p>
+          <p>{{ T.noArchived }}</p>
         </template>
         <template v-else-if="hasArchived">
-          <p>没有进行中的会话，已归档的会话在「归档」里。</p>
+          <p>{{ T.noActiveChats }}</p>
         </template>
         <template v-else>
-          <p>{{ hasAny ? "还没有会话。" : "还没有会话，先添加联系人或创建房间。" }}</p>
+          <p>{{ hasAny ? T.noConversations : T.noConversationsHint }}</p>
         </template>
       </div>
 
@@ -193,7 +193,7 @@ onBeforeUnmount(() => {
         :key="`${row.kind}-${row.id}`"
         class="session"
         :class="{ active: state.selection.kind === row.kind && state.selection.id === row.id, archived: row.archived }"
-        :aria-label="`${row.name}，${row.preview}`"
+        :aria-label="T.sessionLabel(row.name, row.preview)"
         @click="open(row.kind, row.id)"
         @contextmenu="onSessionMenu($event, row)"
       >
@@ -222,7 +222,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="rail-foot">
-      <button class="me" :aria-label="`${T.myProfile}：${meName}`" @click="openSettings('profile')">
+      <button class="me" :aria-label="T.profileLabel(meName)" @click="openSettings('profile')">
         <Avatar
           :name="meName"
           :seed="state.identity?.address || meName"

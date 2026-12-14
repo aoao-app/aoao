@@ -431,7 +431,7 @@ function resize() {
 </script>
 
 <template>
-  <section v-if="session" class="chat" aria-label="消息">
+  <section v-if="session" class="chat" :aria-label="T.messagesAria">
     <div v-if="dragging" class="drop-veil" role="status">
       <div class="drop-card">{{ T.dropHint }}</div>
     </div>
@@ -462,7 +462,7 @@ function resize() {
       </button>
     </header>
 
-    <div v-if="session.archived" class="banner" role="status">房间已归档，历史仍可浏览。</div>
+    <div v-if="session.archived" class="banner" role="status">{{ T.roomArchivedBanner }}</div>
 
     <div v-if="pinned" class="pinned-bar">
       <button class="pinned-main" type="button" :title="pinnedLine" @click="jumpPinned">
@@ -494,7 +494,7 @@ function resize() {
         @click="onListClick"
       >
         <p v-if="combined.length === 0" class="chat-empty muted">
-          {{ state.loadingMessages ? "正在加载消息…" : "还没有消息，从一句问候开始吧。" }}
+          {{ state.loadingMessages ? T.loadingMessages : T.noMessagesHint }}
         </p>
         <template v-for="item in feed" :key="item.key">
           <div
@@ -522,7 +522,7 @@ function resize() {
         v-if="showJump"
         class="jump-bottom"
         type="button"
-        aria-label="回到最新消息"
+        :aria-label="T.toLatest"
         @click="scrollToBottom"
       >
         ↓
@@ -553,7 +553,7 @@ function resize() {
       </button>
     </div>
 
-    <div v-if="state.selecting.active" class="pick-bar" role="toolbar" aria-label="已选消息">
+    <div v-if="state.selecting.active" class="pick-bar" role="toolbar" :aria-label="T.selectedMessages">
       <span class="pick-count">{{ T.selectCount(pickedCount) }}</span>
       <button type="button" class="ghost small" :disabled="!pickedCount" @click="copyPicked">
         {{ T.selectCopy }}
@@ -572,15 +572,15 @@ function resize() {
         ref="inputEl"
         v-model="text"
         rows="1"
-        placeholder="写消息…"
-        aria-label="消息输入框"
+        :placeholder="T.composerPlaceholder"
+        :aria-label="T.composerAria"
         autocomplete="off"
         @keydown="onKeydown"
         @input="onInput"
         @paste="onPaste"
         @contextmenu="onFieldMenu"
       ></textarea>
-      <button class="send" type="submit" :disabled="!text.trim()" aria-label="发送消息">➤</button>
+      <button class="send" type="submit" :disabled="!text.trim()" :aria-label="T.sendAria">➤</button>
     </form>
   </section>
 </template>

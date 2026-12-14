@@ -9,7 +9,7 @@ const busy = ref(false);
 const done = ref(false);
 const error = ref("");
 
-const host = computed(() => payload.host || "这个服务节点");
+const host = computed(() => payload.host || T.removeNodeFallback);
 const last = computed(() => Boolean(payload.last));
 
 const doneText = computed(() => (last.value ? T.apRemoveLastDone : T.apRemoveDone));
@@ -46,11 +46,11 @@ async function confirm() {
     <div v-else class="note" role="status">{{ doneText }}</div>
 
     <template #actions>
-      <button v-if="!done" class="ghost" :disabled="busy" @click="closeDialog">取消</button>
+      <button v-if="!done" class="ghost" :disabled="busy" @click="closeDialog">{{ T.cancel }}</button>
       <button v-if="!done" class="danger" :disabled="busy" @click="confirm">
-        {{ busy ? "处理中…" : T.remove }}
+        {{ busy ? T.processing : T.remove }}
       </button>
-      <button v-else class="primary" @click="closeDialog">完成</button>
+      <button v-else class="primary" @click="closeDialog">{{ T.done }}</button>
     </template>
   </BaseDialog>
 </template>

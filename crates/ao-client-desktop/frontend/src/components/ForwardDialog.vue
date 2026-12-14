@@ -56,7 +56,7 @@ async function pick(row) {
     </div>
 
     <template #actions>
-      <button class="ghost" :disabled="Boolean(busy)" @click="closeDialog">取消</button>
+      <button class="ghost" :disabled="Boolean(busy)" @click="closeDialog">{{ T.cancel }}</button>
     </template>
   </BaseDialog>
 </template>

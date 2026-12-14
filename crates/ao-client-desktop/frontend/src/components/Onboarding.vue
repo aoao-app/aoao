@@ -37,7 +37,7 @@ const recoveryBusy = ref(false);
 const recoveryError = ref("");
 const recoveryDone = ref("");
 
-const previewName = computed(() => name.value.trim() || "你");
+const previewName = computed(() => name.value.trim() || T.youFallback);
 
 async function submitAp() {
   const value = domain.value.trim();
@@ -90,7 +90,7 @@ async function submitRecovery() {
 </script>
 
 <template>
-  <section class="wizard" aria-label="首次设置">
+  <section class="wizard" :aria-label="T.firstRunAria">
     <form v-if="needsApBinding" class="wizard-card" @submit.prevent="submitAp">
       <h1>{{ T.apTitle }}</h1>
       <p class="muted">{{ T.apIntro }}</p>
@@ -153,29 +153,29 @@ async function submitRecovery() {
 
     <form v-else class="wizard-card" @submit.prevent="submit">
       <Avatar :name="previewName" :seed="state.identity?.address || 'me'" :size="88" />
-      <h1>设置你的昵称</h1>
-      <p class="muted">昵称用来显示给联系人和房间成员，可以随时修改。</p>
+      <h1>{{ T.nicknameTitle }}</h1>
+      <p class="muted">{{ T.nicknameLead }}</p>
 
       <label class="field">
-        <span>昵称</span>
+        <span>{{ T.fieldName }}</span>
         <input
           v-model="name"
           data-autofocus
-          placeholder="例如：小满"
-          aria-label="昵称"
+          :placeholder="T.nicknamePlaceholder"
+          :aria-label="T.fieldName"
           maxlength="32"
           autocomplete="nickname"
         />
       </label>
 
       <div class="avatar-placeholder">
-        <span class="muted small">头像暂未开放，先用昵称首字母。</span>
+        <span class="muted small">{{ T.onboardingAvatarNote }}</span>
       </div>
 
       <div v-if="error" class="note danger" role="alert">{{ error }}</div>
 
       <button class="primary wide" type="submit" :disabled="!name.trim() || busy">
-        {{ busy ? "保存中…" : "开始使用" }}
+        {{ busy ? T.saving : T.startUsing }}
       </button>
     </form>
 

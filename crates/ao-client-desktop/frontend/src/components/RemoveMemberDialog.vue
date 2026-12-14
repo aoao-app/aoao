@@ -1,5 +1,6 @@
 <script setup>
 import BaseDialog from "./BaseDialog.vue";
+import { T } from "../terms.js";
 import { closeDialog, removeMember, state } from "../store.js";
 import { computed, ref } from "vue";
 
@@ -8,7 +9,7 @@ const busy = ref(false);
 const done = ref(false);
 const error = ref("");
 
-const displayName = computed(() => payload.name || "该成员");
+const displayName = computed(() => payload.name || T.removeMemberFallback);
 
 async function confirm() {
   if (busy.value) return;
@@ -27,25 +28,25 @@ async function confirm() {
 
 <template>
   <BaseDialog
-    title="移除成员"
-    :lead="`把 ${displayName} 移出房间？`"
+    :title="T.removeMemberTitle"
+    :lead="T.removeMemberLead(displayName)"
     :busy="busy"
     @close="closeDialog"
   >
     <div v-if="!done" class="stack">
       <div class="note danger">
-        移除后对方不再收到这个房间的新消息，其设备也会一起移出。历史消息不会被删除。
+        {{ T.removeMemberBody }}
       </div>
       <div v-if="error" class="note danger" role="alert">{{ error }}</div>
     </div>
-    <div v-else class="note" role="status">已移除 {{ displayName }}。</div>
+    <div v-else class="note" role="status">{{ T.removedMember(displayName) }}</div>
 
     <template #actions>
-      <button v-if="!done" class="ghost" :disabled="busy" @click="closeDialog">取消</button>
+      <button v-if="!done" class="ghost" :disabled="busy" @click="closeDialog">{{ T.cancel }}</button>
       <button v-if="!done" class="danger" :disabled="busy" @click="confirm">
-        {{ busy ? "处理中…" : "移除" }}
+        {{ busy ? T.processing : T.remove }}
       </button>
-      <button v-else class="primary" @click="closeDialog">完成</button>
+      <button v-else class="primary" @click="closeDialog">{{ T.done }}</button>
     </template>
   </BaseDialog>
 </template>

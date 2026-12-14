@@ -2,7 +2,7 @@
 import { computed, reactive, ref, watch } from "vue";
 import Avatar from "./Avatar.vue";
 import ApPicker from "./ApPicker.vue";
-import { T } from "../terms.js";
+import { LANGUAGES, T } from "../terms.js";
 import {
   appDataDir,
   apDomainChoices,
@@ -21,6 +21,10 @@ import {
   prepareAvatar,
   roomName,
   saveProfile,
+  setDensityPreference,
+  setFontPreference,
+  setLanguagePreference,
+  setThemePreference,
   stamp,
   state,
   syncNow,
@@ -31,7 +35,11 @@ import {
 } from "../store.js";
 import { textFieldMenu } from "../interaction.js";
 
-const sections = [
+// Recomputed on every language switch: the labels are read from the reactive
+// dictionary, so the page updates in place without a reload.
+const sections = computed(() => [
+  { id: "appearance", label: T.sectionAppearance },
+  { id: "language", label: T.sectionLanguage },
   { id: "profile", label: T.sectionProfile },
   { id: "card", label: T.sectionCard },
   { id: "devices", label: T.sectionDevices },
@@ -39,7 +47,26 @@ const sections = [
   { id: "backup", label: T.sectionBackup },
   { id: "advanced", label: T.sectionAdvanced },
   { id: "about", label: T.sectionAbout },
-];
+]);
+
+// The three appearance choices. Same shape as the settings sections: a list of
+// ids with a label that follows the interface language.
+const themeOptions = computed(() => [
+  { id: "light", label: T.themeLight },
+  { id: "dark", label: T.themeDark },
+  { id: "system", label: T.themeSystem },
+]);
+
+const fontOptions = computed(() => [
+  { id: "small", label: T.fontSmall },
+  { id: "standard", label: T.fontStandard },
+  { id: "large", label: T.fontLarge },
+]);
+
+const densityOptions = computed(() => [
+  { id: "compact", label: T.densityCompact },
+  { id: "standard", label: T.densityStandard },
+]);
 
 const profile = reactive({
   name: state.identity?.display_name || "",
@@ -58,8 +85,8 @@ const avatarError = ref("");
 const avatarInput = ref(null);
 
 /// Any picture is re-encoded to the protocol's ceiling (§3.5) as soon as it is
-/// picked: the reference caps at 256 KiB, so a phone photo would otherwise be
-/// refused after the user thinks they are done.
+/// picked: the reference caps at 256 KiB, so a photo would otherwise be refused
+/// after the user thinks they are done.
 async function onAvatarFile(event) {
   const input = event?.target;
   const file = input?.files?.[0];
@@ -72,7 +99,7 @@ async function onAvatarFile(event) {
     pickedAvatar.value = await prepareAvatar(file);
   } catch (e) {
     pickedAvatar.value = null;
-    avatarError.value = String(e?.message || e || "无法处理这张图片");
+    avatarError.value = String(e?.message || e || T.avatarFailed);
     toast(avatarError.value, "error");
   } finally {
     avatarBusy.value = false;
@@ -108,7 +135,7 @@ const exportError = ref("");
 
 const me = computed(() => state.identity || {});
 const lastSyncLabel = computed(() =>
-  prefs.lastSyncAt ? stamp(prefs.lastSyncAt / 1000) : "尚未同步",
+  prefs.lastSyncAt ? stamp(prefs.lastSyncAt / 1000) : T.neverSynced,
 );
 
 function choose(id) {
@@ -120,7 +147,7 @@ function onTextMenu(event, value) {
   openMenu(
     event.clientX,
     event.clientY,
-    [{ label: "复制", run: () => copy(String(value || ""), "已复制") }],
+    [{ label: T.copy, run: () => copy(String(value || ""), T.copied) }],
     "card",
   );
 }
@@ -138,7 +165,7 @@ function onBlockMenu(event) {
     .map((line) => line.trim())
     .filter(Boolean)
     .join(" ");
-  openMenu(event.clientX, event.clientY, [{ label: "复制信息", run: () => copy(text, "已复制") }], "diag");
+  openMenu(event.clientX, event.clientY, [{ label: T.copyInfo, run: () => copy(text, T.copied) }], "diag");
 }
 
 async function save() {
@@ -157,8 +184,8 @@ async function save() {
       uploaded = await uploadAvatar(pickedAvatar.value);
       reference = uploaded;
     } catch (e) {
-      avatarError.value = String(e?.message || e || "头像上传失败");
-      toast(`头像上传失败，保留原头像：${avatarError.value}`, "error");
+      avatarError.value = String(e?.message || e || T.avatarUploadFailed);
+      toast(T.avatarUploadKept(avatarError.value), "error");
       // Drop the preview so the profile shows the avatar that is still stored:
       // a picture that never reached an access point is not what peers see.
       pickedAvatar.value = null;
@@ -218,12 +245,12 @@ async function loadBackup() {
   backupError.value = "";
   try {
     const path = await appDataDir();
-    if (!path) throw new Error("后端没有返回应用数据目录");
+    if (!path) throw new Error(T.backupPathMissing);
     backupPath.value = String(path);
   } catch (e) {
     // A silent failure looks like a dead button: always say something.
-    backupError.value = String(e?.message || e || "读取失败");
-    toast(`读取备份位置失败：${backupError.value}`, "error");
+    backupError.value = String(e?.message || e || T.backupReadFailed);
+    toast(T.backupReadToast(backupError.value), "error");
   } finally {
     backupBusy.value = false;
   }
@@ -238,8 +265,8 @@ async function openBackupDir() {
     const path = await openDataDir();
     if (path) backupPath.value = String(path);
   } catch (e) {
-    backupError.value = String(e?.message || e || "打开失败");
-    toast(`打开备份目录失败：${backupError.value}`, "error");
+    backupError.value = String(e?.message || e || T.backupOpenFailed);
+    toast(T.backupOpenToast(backupError.value), "error");
   } finally {
     backupBusy.value = false;
   }
@@ -257,7 +284,7 @@ async function registerNode() {
     await attachServiceNode(value);
     nodeDomain.value = "";
   } catch (e) {
-    toast(`添加失败：${e}`, "error");
+    toast(T.serviceNodeAddFailed(e), "error");
   } finally {
     nodesBusy.value = false;
   }
@@ -269,7 +296,7 @@ async function runSync() {
   try {
     await syncNow();
   } catch (e) {
-    toast(`同步失败：${e}`, "error");
+    toast(T.syncFailed(e), "error");
   } finally {
     syncBusy.value = false;
   }
@@ -280,7 +307,7 @@ async function runExport() {
   exportError.value = "";
   try {
     exportPath.value = await exportHistory(exportRoomId.value);
-    await copy(exportPath.value, "导出路径已复制");
+    await copy(exportPath.value, T.exportPathCopied);
   } catch (e) {
     exportError.value = String(e);
   }
@@ -317,14 +344,14 @@ watch(
 </script>
 
 <template>
-  <section class="settings" aria-label="设置">
+  <section class="settings" :aria-label="T.settings">
     <header class="settings-head">
-      <button class="icon" aria-label="返回聊天" @click="closeSettings">‹</button>
+      <button class="icon" :aria-label="T.backToChat" @click="closeSettings">‹</button>
       <h1>{{ T.settings }}</h1>
     </header>
 
     <div class="settings-body">
-      <nav class="settings-nav" aria-label="设置分节">
+      <nav class="settings-nav" :aria-label="T.settingsSections">
         <button
           v-for="section in sections"
           :key="section.id"
@@ -338,18 +365,85 @@ watch(
       </nav>
 
       <div class="settings-content">
-        <section v-if="state.settingsSection === 'profile'" class="settings-card">
+        <section v-if="state.settingsSection === 'appearance'" class="settings-card">
+          <h2>{{ T.sectionAppearance }}</h2>
+
+          <h3 class="subhead">{{ T.appearanceTheme }}</h3>
+          <div class="choice-row" role="radiogroup" :aria-label="T.appearanceTheme">
+            <button
+              v-for="option in themeOptions"
+              :key="option.id"
+              class="choice"
+              :class="{ active: prefs.theme === option.id }"
+              role="radio"
+              :aria-checked="prefs.theme === option.id"
+              @click="setThemePreference(option.id)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+
+          <h3 class="subhead">{{ T.appearanceFont }}</h3>
+          <div class="choice-row" role="radiogroup" :aria-label="T.appearanceFont">
+            <button
+              v-for="option in fontOptions"
+              :key="option.id"
+              class="choice"
+              :class="{ active: prefs.font === option.id }"
+              role="radio"
+              :aria-checked="prefs.font === option.id"
+              @click="setFontPreference(option.id)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+
+          <h3 class="subhead">{{ T.appearanceDensity }}</h3>
+          <div class="choice-row" role="radiogroup" :aria-label="T.appearanceDensity">
+            <button
+              v-for="option in densityOptions"
+              :key="option.id"
+              class="choice"
+              :class="{ active: prefs.density === option.id }"
+              role="radio"
+              :aria-checked="prefs.density === option.id"
+              @click="setDensityPreference(option.id)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'language'" class="settings-card">
+          <h2>{{ T.sectionLanguage }}</h2>
+          <div class="choice-row" role="radiogroup" :aria-label="T.sectionLanguage">
+            <button
+              v-for="option in LANGUAGES"
+              :key="option.id"
+              class="choice"
+              :class="{ active: prefs.language === option.id }"
+              role="radio"
+              :aria-checked="prefs.language === option.id"
+              @click="setLanguagePreference(option.id)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <p class="muted small">{{ T.languageHint }}</p>
+        </section>
+
+        <section v-else-if="state.settingsSection === 'profile'" class="settings-card">
           <h2>{{ T.sectionProfile }}</h2>
           <div class="profile-head">
             <img
               v-if="pickedAvatar"
               class="avatar-edit-preview"
               :src="pickedAvatar.preview"
-              alt="新头像预览"
+              :alt="T.avatarPreviewAlt"
             />
             <Avatar
               v-else
-              :name="profile.name || '我'"
+              :name="profile.name || T.meFallback"
               :seed="me.address || 'me'"
               :size="76"
               :owner="me.address"
@@ -359,24 +453,24 @@ watch(
             />
             <div class="profile-avatar-actions">
               <button class="ghost small" :disabled="avatarBusy" @click="avatarInput?.click()">
-                {{ avatarBusy ? "处理中…" : pickedAvatar ? "更换图片" : "上传头像" }}
+                {{ avatarBusy ? T.processing : pickedAvatar ? T.avatarReplace : T.avatarUpload }}
               </button>
               <button
                 v-if="pickedAvatar || droppedAvatar"
                 class="ghost small"
                 @click="clearAvatarChoice"
               >
-                取消
+                {{ T.cancel }}
               </button>
               <button
                 v-else-if="state.identity?.avatar"
                 class="ghost small"
                 @click="removeAvatar"
               >
-                移除头像
+                {{ T.avatarRemove }}
               </button>
-              <span class="muted small">PNG 或 JPEG，大图会自动缩小到 256 KB 以内。</span>
-              <span v-if="pickedAvatar" class="muted small">保存后生效。</span>
+              <span class="muted small">{{ T.avatarHint }}</span>
+              <span v-if="pickedAvatar" class="muted small">{{ T.avatarSavedHint }}</span>
               <span v-if="avatarError" class="danger-text small">{{ avatarError }}</span>
             </div>
             <input
@@ -390,42 +484,42 @@ watch(
           </div>
 
           <label class="field">
-            <span>昵称</span>
-            <input v-model="profile.name" maxlength="32" data-autofocus aria-label="昵称" />
+            <span>{{ T.fieldName }}</span>
+            <input v-model="profile.name" maxlength="32" data-autofocus :aria-label="T.fieldName" />
           </label>
           <label class="field">
-            <span>简介</span>
-            <textarea v-model="profile.bio" rows="3" maxlength="140" aria-label="简介" placeholder="一句话介绍自己"></textarea>
+            <span>{{ T.fieldBio }}</span>
+            <textarea v-model="profile.bio" rows="3" maxlength="140" :aria-label="T.fieldBio" :placeholder="T.bioPlaceholder"></textarea>
           </label>
 
           <div v-if="profile.error" class="note danger" role="alert">{{ profile.error }}</div>
           <button class="primary" :disabled="!profile.name.trim() || profile.busy" @click="save">
-            {{ profile.busy ? "保存中…" : "保存" }}
+            {{ profile.busy ? T.saving : T.save }}
           </button>
         </section>
 
         <section v-else-if="state.settingsSection === 'card'" class="settings-card">
           <h2>{{ T.sectionCard }}</h2>
           <p class="muted">
-            把名片文本发给对方，对方粘贴后即可添加你。名片不含手机号或邮箱，也不需要二维码。
+            {{ T.cardIntro }}
           </p>
           <div class="copy-box">
             <textarea
               readonly
               :value="card"
-              aria-label="我的名片"
-              placeholder="正在生成…"
+              :aria-label="T.sectionCard"
+              :placeholder="T.cardGenerating"
               @contextmenu="onFieldMenu"
             ></textarea>
-            <button class="ghost" :disabled="!card" @click="copy(card, '名片已复制')">
+            <button class="ghost" :disabled="!card" @click="copy(card, T.cardCopied)">
               {{ T.copy }}
             </button>
           </div>
           <details class="fold">
-            <summary>显示身份地址</summary>
+            <summary>{{ T.showAddress }}</summary>
             <code class="addr-text selectable" @contextmenu="onTextMenu($event, me.address)">{{ me.address || "—" }}</code>
-            <button class="ghost small" :disabled="!me.address" @click="copy(me.address, '地址已复制')">
-              复制地址
+            <button class="ghost small" :disabled="!me.address" @click="copy(me.address, T.addressCopied)">
+              {{ T.copyAddress }}
             </button>
           </details>
         </section>
@@ -433,7 +527,7 @@ watch(
         <section v-else-if="state.settingsSection === 'devices'" class="settings-card">
           <h2>{{ T.sectionDevices }}</h2>
           <p class="muted">{{ T.deviceIntro }}</p>
-          <p v-if="devicesLoading" class="muted small">正在加载…</p>
+          <p v-if="devicesLoading" class="muted small">{{ T.loading }}</p>
           <ul v-else-if="devices.length" class="device-list">
             <li v-for="device in devices" :key="device.device" class="device-row">
               <Avatar :name="device.name" :seed="device.device" :size="40" />
@@ -458,18 +552,18 @@ watch(
         <section v-else-if="state.settingsSection === 'notifications'" class="settings-card">
           <h2>{{ T.sectionNotifications }}</h2>
           <p class="muted">
-            系统通知只显示「有新消息」，不显示正文或地址。
+            {{ T.notifyIntro }}
           </p>
 
-          <h3 class="subhead">房间静音</h3>
-          <p v-if="!state.rooms.length" class="muted small">还没有房间。</p>
+          <h3 class="subhead">{{ T.roomMuteSection }}</h3>
+          <p v-if="!state.rooms.length" class="muted small">{{ T.noRooms }}</p>
           <label v-for="room in state.rooms" :key="room.room_id" class="switch-row room-switch">
             <span class="switch-title">{{ roomName(room.room_id) }}</span>
             <input
               type="checkbox"
               role="switch"
               :checked="Boolean(prefs.mutedRooms[room.room_id])"
-              :aria-label="`静音 ${roomName(room.room_id)}`"
+              :aria-label="T.muteRoomAria(roomName(room.room_id))"
               @change="setMute(room.room_id)"
             />
           </label>
@@ -491,16 +585,16 @@ watch(
         <section v-else-if="state.settingsSection === 'backup'" class="settings-card">
           <h2>{{ T.sectionBackup }}</h2>
           <div class="note warn">
-            <strong>群主密钥丢失 = 房间停止更新。</strong>
-            历史仍可读，但成员变更、房间设置升级与加入审批都会停止。
+            <strong>{{ T.backupWarnTitle }}</strong>
+            {{ T.backupWarnBody }}
           </div>
           <p class="muted">
-            备份方式是退出应用后，离线复制本机应用数据目录中的身份文件。不要把密钥文件放进公开链接或聊天记录。
+            {{ T.backupIntro }}
           </p>
           <div class="copy-box">
-            <input readonly :value="backupPath" aria-label="应用数据目录" placeholder="点击下方按钮读取" />
-            <button class="ghost" :disabled="!backupPath" @click="copy(backupPath, '路径已复制')">
-              复制路径
+            <input readonly :value="backupPath" :aria-label="T.backupPathLabel" :placeholder="T.backupPathPlaceholder" />
+            <button class="ghost" :disabled="!backupPath" @click="copy(backupPath, T.pathCopied)">
+              {{ T.copyPath }}
             </button>
           </div>
           <div v-if="backupError" class="note danger" role="alert">{{ backupError }}</div>
@@ -508,11 +602,11 @@ watch(
             {{ backupBusy ? T.backupOpening : T.backupOpen }}
           </button>
           <p v-if="backupPath && !backupError" class="muted small">
-            退出应用后再复制上面的目录，密钥文件就在其中。
+            {{ T.backupHint }}
           </p>
           <ul class="plain-list">
-            <li>换机前先备份，再在新机恢复，最后用旧机确认房间状态。</li>
-            <li>密钥文件等同身份，不要发送给任何人。</li>
+            <li>{{ T.backupStepOne }}</li>
+            <li>{{ T.backupStepTwo }}</li>
           </ul>
         </section>
 
@@ -520,22 +614,22 @@ watch(
           <h2>{{ T.sectionAdvanced }}</h2>
 
           <details class="fold">
-            <summary>身份地址</summary>
+            <summary>{{ T.identityAddress }}</summary>
             <code class="addr-text selectable" @contextmenu="onTextMenu($event, me.address)">{{ me.address || "—" }}</code>
-            <button class="ghost small" :disabled="!me.address" @click="copy(me.address, '地址已复制')">
-              复制地址
+            <button class="ghost small" :disabled="!me.address" @click="copy(me.address, T.addressCopied)">
+              {{ T.copyAddress }}
             </button>
           </details>
 
           <h3 class="subhead">{{ T.serviceNodes }}</h3>
-          <p class="muted small">消息通过这里列出的服务节点投递。地址只在本页显示。</p>
+          <p class="muted small">{{ T.serviceNodesIntro }}</p>
           <ul v-if="state.homeAps.length" class="node-list">
             <li v-for="node in state.homeAps" :key="node.ap_id" class="node-row">
               <code>{{ nodeAddress(node) }}</code>
               <button
                 class="ghost small"
                 :disabled="!nodeAddress(node)"
-                @click="copy(nodeAddress(node), '服务地址已复制')"
+                @click="copy(nodeAddress(node), T.serviceAddressCopied)"
               >
                 {{ T.copy }}
               </button>
@@ -563,42 +657,42 @@ watch(
           </form>
           <p class="muted small">{{ T.apPickHint }}</p>
 
-          <h3 class="subhead">消息诊断</h3>
+          <h3 class="subhead">{{ T.diagnostics }}</h3>
           <div class="kv selectable" @contextmenu="onBlockMenu">
-            <span class="k">连接状态</span>
+            <span class="k">{{ T.kvConnection }}</span>
             <span class="v">
               {{ state.connection === "online" ? T.connectionOnline : state.connection === "connecting" ? T.connectionConnecting : T.connectionOffline }}
             </span>
-            <span class="k">队列</span><span class="v">{{ state.outboxLen }} 条</span>
-            <span class="k">最近同步</span><span class="v">{{ lastSyncLabel }}</span>
+            <span class="k">{{ T.kvQueue }}</span><span class="v">{{ T.queueCount(state.outboxLen) }}</span>
+            <span class="k">{{ T.kvLastSync }}</span><span class="v">{{ lastSyncLabel }}</span>
           </div>
           <button class="ghost" :disabled="syncBusy" @click="runSync">
-            {{ syncBusy ? "同步中…" : "立即同步" }}
+            {{ syncBusy ? T.syncing : T.syncNowButton }}
           </button>
 
-          <h3 class="subhead">导出房间历史</h3>
+          <h3 class="subhead">{{ T.exportSection }}</h3>
           <div class="inline-form">
-            <select v-model="exportRoomId" aria-label="选择要导出的房间">
+            <select v-model="exportRoomId" :aria-label="T.exportPick">
               <option v-for="room in state.rooms" :key="room.room_id" :value="room.room_id">
                 {{ roomName(room.room_id) }}
               </option>
             </select>
-            <button :disabled="!exportRoomId" @click="runExport">导出</button>
+            <button :disabled="!exportRoomId" @click="runExport">{{ T.exportAction }}</button>
           </div>
-          <p v-if="exportPath" class="muted small">已导出：{{ exportPath }}</p>
+          <p v-if="exportPath" class="muted small">{{ T.exportedPath(exportPath) }}</p>
           <p v-if="exportError" class="danger-text small">{{ exportError }}</p>
         </section>
 
         <section v-else class="settings-card">
           <h2>{{ T.sectionAbout }}</h2>
           <div class="about-mark">aoao</div>
-          <p class="muted">桌面预览版 · 本地优先</p>
+          <p class="muted">{{ T.aboutTagline }}</p>
           <ul class="plain-list">
-            <li>消息在参与者设备之间端到端加密。</li>
-            <li>身份与密钥只保存在本机，不设账号系统。</li>
-            <li>联系人靠名片或邀请码建立。</li>
+            <li>{{ T.aboutBulletOne }}</li>
+            <li>{{ T.aboutBulletTwo }}</li>
+            <li>{{ T.aboutBulletThree }}</li>
           </ul>
-          <p class="muted small">版本 {{ "0.0.0-preview" }}</p>
+          <p class="muted small">{{ T.aboutVersion("0.0.0-preview") }}</p>
         </section>
       </div>
     </div>

@@ -19,8 +19,8 @@ const author = computed(() => displayNameOf(message.value.writer));
 const system = computed(() => Number(message.value.kind) !== 0);
 
 const stateLabel = computed(() => {
-  if (system.value) return "房间动态";
-  if (!isMine(message.value) && !message.value.local) return "已收到";
+  if (system.value) return T.msgSystemKind;
+  if (!isMine(message.value) && !message.value.local) return T.msgReceived;
   const state = messageState(message.value);
   if (state === "sending") return T.statusSending;
   if (state === "failed") return T.statusFailed;
@@ -29,18 +29,18 @@ const stateLabel = computed(() => {
 </script>
 
 <template>
-  <BaseDialog title="消息详情" @close="closeDialog">
+  <BaseDialog :title="T.msgDetailTitle" @close="closeDialog">
     <div class="kv selectable">
-      <span class="k">发送者</span>
+      <span class="k">{{ T.msgSender }}</span>
       <span class="v">{{ author }}</span>
-      <span class="k">状态</span>
+      <span class="k">{{ T.msgStatus }}</span>
       <span class="v">{{ stateLabel }}</span>
-      <span class="k">会话</span>
-      <span class="v">{{ message.room ? "群聊" : "单聊" }}</span>
+      <span class="k">{{ T.msgSession }}</span>
+      <span class="v">{{ message.room ? T.kindRoom : T.kindDirect }}</span>
     </div>
     <p v-if="system" class="muted small">{{ systemText(message) }}</p>
     <template #actions>
-      <button class="primary" @click="closeDialog">关闭</button>
+      <button class="primary" @click="closeDialog">{{ T.close }}</button>
     </template>
   </BaseDialog>
 </template>

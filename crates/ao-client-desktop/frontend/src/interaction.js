@@ -13,6 +13,7 @@
  */
 
 import { select, sessions, state } from "./store.js";
+import { T } from "./terms.js";
 
 /* Anything inside these may be selected; everything else may not. */
 const SELECTABLE =
@@ -127,11 +128,11 @@ export function textFieldMenu(field) {
   if (!field) return [];
   const readOnly = Boolean(field.readOnly || field.disabled);
   return [
-    { label: "剪切", disabled: readOnly, run: () => runCommand(field, "cut") },
-    { label: "复制", run: () => runCommand(field, "copy") },
-    { label: "粘贴", disabled: readOnly, run: () => void pasteInto(field) },
+    { label: T.cut, disabled: readOnly, run: () => runCommand(field, "cut") },
+    { label: T.copy, run: () => runCommand(field, "copy") },
+    { label: T.paste, disabled: readOnly, run: () => void pasteInto(field) },
     {
-      label: "全选",
+      label: T.selectAll,
       run: () => {
         try {
           field.focus();

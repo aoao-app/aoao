@@ -1,10 +1,30 @@
 <!doctype html>
-<html lang="zh">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>aoao</title>
     <link rel="icon" href="data:," />
+    <script>
+      // Before the bundle runs: the stored appearance decides the first paint,
+      // so a light-theme profile never flashes the dark palette on start.
+      // Values the stylesheet does not know simply match no rule, which leaves
+      // the defaults in place; the bundle re-applies them authoritatively.
+      try {
+        var saved = JSON.parse(localStorage.getItem("aoao.ui.v2") || "{}");
+        var root = document.documentElement;
+        var fixed = saved.theme === "dark" || saved.theme === "light";
+        root.dataset.theme = fixed
+          ? saved.theme
+          : window.matchMedia("(prefers-color-scheme: light)").matches
+            ? "light"
+            : "dark";
+        if (saved.font) root.dataset.font = saved.font;
+        if (saved.density) root.dataset.density = saved.density;
+      } catch (e) {
+        /* a corrupt record must not block the app from starting */
+      }
+    </script>
   </head>
   <body>
     <div id="app"></div>
