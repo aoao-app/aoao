@@ -6,6 +6,7 @@
 
 use crate::cbor::{self, Value};
 use crate::rbsr::{Entry, Key};
+use crate::receipt::Typing;
 use sha2::{Digest, Sha256};
 
 pub const HELLO: u64 = 0;
@@ -64,6 +65,13 @@ pub const BLOB_PUT: u64 = 32;
 /// [`BlobReply`] with the stored bytes, or error `0x14` when unknown.
 pub const BLOB_GET: u64 = 33;
 pub const BLOB_REPLY: u64 = 34;
+/// Typing indicator (§5.6). Body: [`TypingNotice`]; reply body:
+/// [`TypingAck`]. Ephemeral: an access point forwards it to the recipients'
+/// queues and stores nothing — no event, no journal, no inbox row.
+pub const TYPING: u64 = 35;
+/// The same shape as [`TYPING`], meaning "stopped typing".
+pub const TYPING_STOP: u64 = 36;
+pub const TYPING_ACK: u64 = 37;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -303,34 +311,70 @@ impl Pull {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullReply {
     pub events: Vec<Vec<u8>>,
+    /// §5.6 typing signals queued for this recipient, as
+    /// `(frame kind, canonical typing_signal bytes)`. Ephemeral by contract:
+    /// the access point keeps them only until the next pull or a short TTL,
+    /// never in storage. Empty for every pull that brought no typing.
+    pub typing: Vec<(u64, Vec<u8>)>,
 }
 
 impl PullReply {
     pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
-        Frame::new(
-            PULL_REPLY,
-            Value::int_map(vec![(
-                0,
-                Value::Array(self.events.iter().cloned().map(Value::Bytes).collect()),
-            )]),
-        )
+        let events = Value::Array(self.events.iter().cloned().map(Value::Bytes).collect());
+        let mut entries = vec![(0u64, events)];
+        if !self.typing.is_empty() {
+            entries.push((
+                1,
+                Value::Array(
+                    self.typing
+                        .iter()
+                        .map(|(kind, bytes)| {
+                            Value::int_map(vec![
+                                (0, Value::Uint(*kind)),
+                                (1, Value::Bytes(bytes.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        Frame::new(PULL_REPLY, Value::int_map(entries))
     }
 
     pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
         let v = cbor::decode(&f.body)?;
-        Ok(Self {
-            events: v
-                .get(0)
-                .and_then(Value::as_array)
-                .ok_or(cbor::Error::UnsupportedType("events"))?
+        let events = v
+            .get(0)
+            .and_then(Value::as_array)
+            .ok_or(cbor::Error::UnsupportedType("events"))?
+            .iter()
+            .map(|e| {
+                e.as_bytes()
+                    .map(|b| b.to_vec())
+                    .ok_or(cbor::Error::UnsupportedType("event entry"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Field 1 is optional so a client of an older access point still
+        // decodes its replies; an empty or absent list means no typing.
+        let typing = match v.get(1).and_then(Value::as_array) {
+            Some(items) => items
                 .iter()
-                .map(|e| {
-                    e.as_bytes()
-                        .map(|b| b.to_vec())
-                        .ok_or(cbor::Error::UnsupportedType("event entry"))
+                .map(|item| {
+                    let kind = item
+                        .get(0)
+                        .and_then(Value::as_uint)
+                        .ok_or(cbor::Error::UnsupportedType("typing entry kind"))?;
+                    let bytes = item
+                        .get(1)
+                        .and_then(Value::as_bytes)
+                        .ok_or(cbor::Error::UnsupportedType("typing entry bytes"))?
+                        .to_vec();
+                    Ok((kind, bytes))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-        })
+            None => Vec::new(),
+        };
+        Ok(Self { events, typing })
     }
 }
 
@@ -1698,6 +1742,89 @@ impl BlobReply {
     }
 }
 
+/// §5.6 typing signal on the wire: the `typing_signal` bytes plus the people it
+/// is meant for.
+///
+/// The recipient list is explicit and mandatory: a direct-message scope is
+/// `session_id = SHA-256(min(a,b) || max(a,b))` and cannot be reversed, so an
+/// access point has no other way to tell whose pull should receive the signal.
+/// A room scope needs no list to *route*, but the same list states who must be
+/// members, so one frame shape serves both.
+///
+/// Nothing here is signed. The connection is already mutually authenticated
+/// (§3.2), the signal is worth a keystroke, and it never outlives the
+/// conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypingNotice {
+    /// [`TYPING`] or [`TYPING_STOP`]; also the frame kind.
+    pub kind: u64,
+    pub signal: Typing,
+    /// Identities whose clients should see this. The sender is never one.
+    pub to: Vec<[u8; 32]>,
+}
+
+impl TypingNotice {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(
+            self.kind,
+            Value::int_map(vec![
+                (0, Value::Bytes(self.signal.to_bytes()?)),
+                (
+                    1,
+                    Value::Array(
+                        self.to
+                            .iter()
+                            .map(|k| Value::Bytes(k.to_vec()))
+                            .collect::<Vec<_>>(),
+                    ),
+                ),
+            ]),
+        )
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        if f.kind != TYPING && f.kind != TYPING_STOP {
+            return Err(cbor::Error::UnsupportedType("typing.kind"));
+        }
+        let v = cbor::decode(&f.body)?;
+        let signal = Typing::from_bytes(
+            v.get(0)
+                .and_then(Value::as_bytes)
+                .ok_or(cbor::Error::UnsupportedType("typing.signal"))?,
+        )?;
+        let to = v
+            .get(1)
+            .and_then(Value::as_array)
+            .ok_or(cbor::Error::UnsupportedType("typing.to"))?
+            .iter()
+            .map(fixed32)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            kind: f.kind,
+            signal,
+            to,
+        })
+    }
+}
+
+/// Answer to [`TypingNotice`]: the access point queued (or dropped) the signal.
+/// A rejection is an `ERROR` frame instead.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TypingAck;
+
+impl TypingAck {
+    pub fn to_frame(&self) -> Result<Frame, cbor::Error> {
+        Frame::new(TYPING_ACK, Value::int_map(vec![]))
+    }
+
+    pub fn from_frame(f: &Frame) -> Result<Self, cbor::Error> {
+        if f.kind != TYPING_ACK {
+            return Err(cbor::Error::UnsupportedType("typing_ack.kind"));
+        }
+        Ok(Self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,9 +1898,82 @@ mod tests {
         assert_eq!(Pull::from_frame(&f).unwrap(), p);
         let r = PullReply {
             events: vec![vec![0xa0]],
+            typing: Vec::new(),
         };
         let f = r.to_frame().unwrap();
         assert_eq!(PullReply::from_frame(&f).unwrap(), r);
+    }
+
+    #[test]
+    fn pull_reply_carries_typing_and_tolerates_its_absence() {
+        let signal = Typing {
+            room_id: [4; 32],
+            member: [5; 32],
+            at: 17,
+        };
+        let r = PullReply {
+            events: vec![vec![0xa0]],
+            typing: vec![(TYPING, signal.to_bytes().unwrap())],
+        };
+        let f = r.to_frame().unwrap();
+        assert_eq!(PullReply::from_frame(&f).unwrap(), r);
+
+        // An access point that queues no typing omits the field entirely; a
+        // client still decodes the page (older APs never send it).
+        let bare = PullReply {
+            events: vec![vec![0xa0]],
+            typing: Vec::new(),
+        };
+        let f = bare.to_frame().unwrap();
+        let v = cbor::decode(&f.body).unwrap();
+        assert_eq!(v.as_map().unwrap().len(), 1);
+        assert_eq!(PullReply::from_frame(&f).unwrap(), bare);
+    }
+
+    #[test]
+    fn typing_frames_roundtrip_and_keep_three_field_signal() {
+        let signal = Typing {
+            room_id: [1; 32],
+            member: [2; 32],
+            at: 3,
+        };
+        let notice = TypingNotice {
+            kind: TYPING,
+            signal: signal.clone(),
+            to: vec![[9; 32]],
+        };
+        let frame = notice.to_frame().unwrap();
+        assert_eq!(frame.kind, TYPING);
+        let back = TypingNotice::from_frame(&frame).unwrap();
+        assert_eq!(back, notice);
+        assert_eq!(back.signal, signal);
+        // The signing domain is untouched: the signal itself stays three keys,
+        // unsigned.
+        let v = cbor::decode(&back.signal.to_bytes().unwrap()).unwrap();
+        assert_eq!(v.as_map().unwrap().len(), 3);
+
+        let stop = TypingNotice {
+            kind: TYPING_STOP,
+            signal,
+            to: vec![[9; 32], [8; 32]],
+        };
+        let frame = stop.to_frame().unwrap();
+        assert_eq!(frame.kind, TYPING_STOP);
+        assert_eq!(TypingNotice::from_frame(&frame).unwrap(), stop);
+
+        let ack = TypingAck;
+        let frame = ack.to_frame().unwrap();
+        assert_eq!(frame.kind, TYPING_ACK);
+        assert_eq!(TypingAck::from_frame(&frame).unwrap(), TypingAck);
+    }
+
+    #[test]
+    fn typing_frame_rejects_a_foreign_frame_kind() {
+        let frame = Frame {
+            kind: 34,
+            body: cbor::to_bytes(&Value::int_map(vec![])).unwrap(),
+        };
+        assert!(TypingNotice::from_frame(&frame).is_err());
     }
 
     #[test]

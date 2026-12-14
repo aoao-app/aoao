@@ -15,11 +15,11 @@ use ao_core::hint::EndpointHint;
 use ao_core::identity::DeviceCert;
 use ao_core::treaty::{ApDecl, JoinPolicy, Member, Misc, Treaty};
 use ao_runtime::ap_core::{HelloAuth, SyncState};
-use ao_runtime::transport::{PushOutcome, RoomAck, TcpWire, Wire};
+use ao_runtime::transport::{PullPage, PushOutcome, RoomAck, TcpWire, Wire};
 use ao_runtime::wire::{
     Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
     Reconcile, ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync,
-    RoomSyncReply,
+    RoomSyncReply, TypingNotice,
 };
 use ao_runtime::{start_ap_with, sync_pass, ApCore, ApHandle};
 use ed25519_dalek::SigningKey;
@@ -197,12 +197,16 @@ impl Wire for CountingWire {
         self.inner.push(endpoint, cert, push)
     }
 
-    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>> {
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<PullPage> {
         self.inner.pull(endpoint, cert, pull)
     }
 
     fn pull_ack(&self, endpoint: &[u8], cert: &DeviceCert, ack: &PullAck) -> io::Result<u64> {
         self.inner.pull_ack(endpoint, cert, ack)
+    }
+
+    fn typing(&self, endpoint: &[u8], cert: &DeviceCert, notice: &TypingNotice) -> io::Result<()> {
+        self.inner.typing(endpoint, cert, notice)
     }
 
     fn room_push(
@@ -219,7 +223,7 @@ impl Wire for CountingWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> io::Result<PullPage> {
         self.inner.room_pull(endpoint, cert, pull)
     }
 

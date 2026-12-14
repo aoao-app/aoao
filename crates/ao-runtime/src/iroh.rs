@@ -32,12 +32,13 @@ use crate::transport::{
     hello_bytes, parse_blob_put_reply, parse_blob_reply, parse_credential_reply, parse_join_reply,
     parse_peer_reply, parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply,
     parse_push_reply, parse_reconcile_reply, parse_room_ack, parse_room_head_reply,
-    parse_room_sync_reply, PushOutcome, RoomAck, Wire,
+    parse_room_sync_reply, parse_typing_ack, PullPage, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
     self, BlobGet, BlobPut, Credential, CredentialReply, Frame, Join, JoinReply, PeerEnvelope,
     PeerQuery, PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile,
     ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket,
+    TypingNotice,
 };
 
 /// One client request/reply exchange is bounded by this many seconds (§2.4).
@@ -859,7 +860,7 @@ impl Wire for IrohWire {
         parse_push_reply(&frame)
     }
 
-    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>> {
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<PullPage> {
         let request = pull
             .to_frame()
             .and_then(|f| f.encode())
@@ -902,7 +903,7 @@ impl Wire for IrohWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> io::Result<PullPage> {
         let request = pull
             .to_frame()
             .and_then(|f| f.encode())
@@ -911,6 +912,17 @@ impl Wire for IrohWire {
         let frame = Frame::decode(&reply)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pull_reply(&frame)
+    }
+
+    fn typing(&self, endpoint: &[u8], cert: &DeviceCert, notice: &TypingNotice) -> io::Result<()> {
+        let request = notice
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "typing"))?;
+        let reply = self.exchange(endpoint, cert, request)?;
+        let frame = Frame::decode(&reply)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_typing_ack(&frame)
     }
 
     fn peer_query(

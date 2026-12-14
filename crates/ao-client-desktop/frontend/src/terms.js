@@ -85,6 +85,10 @@ export const T = {
   // vocabulary: one or two readers are named, a crowd becomes a count.
   readByNames: (names) => `${names.join("、")}已读`,
   readByCount: (n) => `${n} 人已读`,
+  // Typing (§5.6): one typist is named, several are counted. The ellipsis is
+  // part of the sentence, not a loading state.
+  typingOne: (name) => `${name} 正在输入…`,
+  typingMany: (n) => `${n} 人正在输入…`,
   retry: "重试发送",
   // Not "删除": the protocol has no per-member delete and the message stays in
   // every other member's log. The menu must say what actually happens.

@@ -14,11 +14,24 @@ use crate::net::{read_frame, write_frame};
 use crate::wire::{
     self, BlobGet, BlobPut, BlobReply, Credential, CredentialReply, Frame, Hello, Join, JoinReply,
     PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push, Reconcile, ReconcileReply,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, TypingAck, TypingNotice,
 };
 
 /// Room push acknowledgement: accepted (writer, seq) pairs and reject codes.
 pub type RoomAck = (Vec<([u8; 32], u64)>, Vec<u64>);
+
+/// What one pull reply carries: events plus the ephemeral typing signals the
+/// access point had queued for this caller (§5.6).
+///
+/// Typing never rides in an event, so a pull is the only place a receiver can
+/// learn it; the signals are dropped by the access point after one delivery or
+/// a short TTL, whichever comes first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullPage {
+    pub events: Vec<Vec<u8>>,
+    /// `(frame kind, canonical typing_signal bytes)`; kind is 35 or 36.
+    pub typing: Vec<(u64, Vec<u8>)>,
+}
 
 /// Synchronous transport surface. It carries already-built frames, so the
 /// protocol logic in [`crate::Client`] is identical on both transports.
@@ -42,7 +55,7 @@ pub trait Wire: Send + Sync {
     fn push(&self, endpoint: &[u8], cert: &DeviceCert, push: &Push) -> io::Result<PushOutcome>;
 
     /// Events returned for the caller's cursors.
-    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>>;
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<PullPage>;
 
     /// Confirm inbox deliveries up to the caller's cursors; returns how many
     /// delivery rows the access point marked for the first time.
@@ -58,7 +71,12 @@ pub trait Wire: Send + Sync {
         endpoint: &[u8],
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> io::Result<Vec<Vec<u8>>>;
+    ) -> io::Result<PullPage>;
+
+    /// Hand one ephemeral typing signal to an access point (§5.6, frames
+    /// 35/36). The access point queues it for the recipients and stores
+    /// nothing; a refusal is an error frame.
+    fn typing(&self, endpoint: &[u8], cert: &DeviceCert, notice: &TypingNotice) -> io::Result<()>;
 
     /// Room checkpoint (tree_size, root, epoch) without pulling events (§11.3).
     fn room_head(
@@ -154,7 +172,7 @@ impl Wire for TcpWire {
         parse_push_reply(&reply)
     }
 
-    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>> {
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<PullPage> {
         let mut stream = connect(endpoint, cert)?;
         let bytes = pull
             .to_frame()
@@ -200,7 +218,7 @@ impl Wire for TcpWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> io::Result<PullPage> {
         let mut stream = connect(endpoint, cert)?;
         let bytes = pull
             .to_frame()
@@ -210,6 +228,18 @@ impl Wire for TcpWire {
         let reply = Frame::decode(&read_frame(&mut stream)?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
         parse_pull_reply(&reply)
+    }
+
+    fn typing(&self, endpoint: &[u8], cert: &DeviceCert, notice: &TypingNotice) -> io::Result<()> {
+        let mut stream = connect(endpoint, cert)?;
+        let bytes = notice
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "typing"))?;
+        write_frame(&mut stream, &bytes)?;
+        let reply = Frame::decode(&read_frame(&mut stream)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply"))?;
+        parse_typing_ack(&reply)
     }
 
     fn peer_query(
@@ -395,7 +425,7 @@ pub fn parse_push_reply(reply: &Frame) -> io::Result<PushOutcome> {
     }
 }
 
-pub fn parse_pull_reply(reply: &Frame) -> io::Result<Vec<Vec<u8>>> {
+pub fn parse_pull_reply(reply: &Frame) -> io::Result<PullPage> {
     if reply.kind != wire::PULL_REPLY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -403,8 +433,22 @@ pub fn parse_pull_reply(reply: &Frame) -> io::Result<Vec<Vec<u8>>> {
         ));
     }
     wire::PullReply::from_frame(reply)
-        .map(|r| r.events)
+        .map(|r| PullPage {
+            events: r.events,
+            typing: r.typing,
+        })
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull reply"))
+}
+
+/// Typing acknowledgement (§5.6, frame 37). A refusal arrives as an `ERROR`
+/// frame and is reported with its code.
+pub fn parse_typing_ack(reply: &Frame) -> io::Result<()> {
+    if let Some(code) = error_code_of(reply) {
+        return Err(io::Error::other(format!("rejected 0x{code:02x}")));
+    }
+    TypingAck::from_frame(reply)
+        .map(|_| ())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "typing ack"))
 }
 
 pub fn parse_pull_ack_reply(reply: &Frame) -> io::Result<u64> {

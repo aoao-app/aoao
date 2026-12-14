@@ -14,7 +14,7 @@ use ao_core::identity::{self, DeviceCert};
 use ao_core::join::{JoinApprove, KIND_JOIN_APPROVE, KIND_JOIN_REJECT};
 use ao_core::media::{self, ContentPayload, Manifest, Source, MEDIA_KEY_LABEL};
 use ao_core::profile::{Avatar, Profile};
-use ao_core::receipt::{Receipt, RECEIPT_DELIVERED, RECEIPT_READ};
+use ao_core::receipt::{Receipt, Typing, RECEIPT_DELIVERED, RECEIPT_READ};
 use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::session::{
     session_id, ContactCard, SessionAnswer, SessionOffer, ANSWER_CONFLICT, ANSWER_OK, ANSWER_STALE,
@@ -22,7 +22,8 @@ use ao_core::session::{
 };
 use ao_core::treaty::{Treaty, ROLE_ADMIN, ROLE_OWNER};
 use ao_core::wire::{
-    BlobGet, BlobPut, Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomPull, RoomPush,
+    self as wire, BlobGet, BlobPut, Credential, PeerQuery, Pull, PullAck, Push, RoomHead, RoomPull,
+    RoomPush, TypingNotice,
 };
 use ed25519_dalek::SigningKey;
 
@@ -582,6 +583,26 @@ struct MlsState {
     groups: HashMap<host::Key32, ao_mls::Group>,
 }
 
+/// How long a typing hint stays visible (§5.6). The UI clears at 3.5 s; the
+/// core keeps one extra half second so a render that lands late still shows it.
+pub const TYPING_HOLD_SECS: u64 = 4;
+/// Minimum seconds between two typing frames for one conversation. Keystrokes
+/// come far faster than anybody can act on them, and one frame per interval is
+/// all the receiver needs to keep the hint alive.
+pub const TYPING_THROTTLE_SECS: u64 = 3;
+
+/// One live typing signal as this client knows it (§5.6). Memory only: it is
+/// rebuilt by the next pull and disappears when it goes stale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypingSeen {
+    /// Room id or direct `session_id`.
+    pub scope: host::Key32,
+    /// Identity that is typing.
+    pub member: host::Key32,
+    /// Local clock when the signal arrived.
+    pub at: u64,
+}
+
 pub struct Client {
     storage: Arc<dyn Storage>,
     /// Seeds live here, never in the storage rows: opening reads them and a
@@ -597,6 +618,11 @@ pub struct Client {
     device_id: host::Key32,
     display_name: String,
     mls: MlsState,
+    /// §5.6 typing: scopes where somebody other than us is typing right now.
+    /// In memory only — a typing hint old enough to persist is a lie.
+    typing_seen: Vec<TypingSeen>,
+    /// Last time this device sent a typing frame per scope, for the throttle.
+    typing_sent: HashMap<host::Key32, u64>,
 }
 
 impl Client {
@@ -646,6 +672,8 @@ impl Client {
             device_id,
             display_name,
             mls,
+            typing_seen: Vec::new(),
+            typing_sent: HashMap::new(),
         })
     }
 
@@ -1445,6 +1473,180 @@ impl Client {
         Ok(events)
     }
 
+    /// Signal "typing" in one conversation (§5.6).
+    ///
+    /// Throttled to one frame per [`TYPING_THROTTLE_SECS`] per conversation, so
+    /// five keystrokes inside a second still produce one frame. Returns how
+    /// many access points took the signal; zero is not an error — a typing hint
+    /// that cannot be delivered is dropped, never queued and never surfaced as
+    /// a failure (`send` owns that role for messages).
+    pub fn send_typing(&mut self, conv: Conversation, now: u64) -> usize {
+        if !self.typing_due(conv, now) {
+            return 0;
+        }
+        self.typing_signal(conv, wire::TYPING, now)
+    }
+
+    /// Signal "stopped typing" in one conversation (§5.6). Never throttled: the
+    /// receiver should clear the hint immediately, not after its own timeout.
+    pub fn send_typing_stop(&mut self, conv: Conversation, now: u64) -> usize {
+        self.typing_signal(conv, wire::TYPING_STOP, now)
+    }
+
+    /// Who is currently typing in one conversation (§5.6), ourselves excluded.
+    pub fn typing_in(&self, conv: Conversation, now: u64) -> Vec<host::Key32> {
+        let scope = self.scope_of(conv);
+        let cutoff = now.saturating_sub(TYPING_HOLD_SECS);
+        let mut out: Vec<host::Key32> = Vec::new();
+        for seen in &self.typing_seen {
+            if seen.scope == scope
+                && seen.member != self.member
+                && seen.at >= cutoff
+                && !out.contains(&seen.member)
+            {
+                out.push(seen.member);
+            }
+        }
+        out
+    }
+
+    /// Which conversations have somebody typing right now, keyed by the
+    /// conversation itself (§5.6). A host re-emits this whole map after a pull
+    /// instead of diffing, so a hint that went stale simply disappears.
+    pub fn typing_conversations(&self, now: u64) -> Vec<(Conversation, Vec<host::Key32>)> {
+        let cutoff = now.saturating_sub(TYPING_HOLD_SECS);
+        let mut scopes: Vec<host::Key32> = Vec::new();
+        for seen in &self.typing_seen {
+            if seen.member != self.member && seen.at >= cutoff && !scopes.contains(&seen.scope) {
+                scopes.push(seen.scope);
+            }
+        }
+        let mut out = Vec::new();
+        for scope in scopes {
+            // Only scopes this client can render: a room it holds, or a direct
+            // session whose peer is in the contact list.
+            let conv = match self.storage.room(&scope) {
+                Ok(Some(_)) => Conversation::Room(scope),
+                _ => match self.session_peer(scope) {
+                    Ok(Some(peer)) => Conversation::Direct(peer),
+                    _ => continue,
+                },
+            };
+            let members: Vec<host::Key32> = self
+                .typing_seen
+                .iter()
+                .filter(|t| t.scope == scope && t.member != self.member && t.at >= cutoff)
+                .map(|t| t.member)
+                .collect();
+            out.push((conv, members));
+        }
+        out
+    }
+
+    fn typing_due(&self, conv: Conversation, now: u64) -> bool {
+        let scope = self.scope_of(conv);
+        match self.typing_sent.get(&scope) {
+            Some(last) => now.saturating_sub(*last) >= TYPING_THROTTLE_SECS,
+            None => true,
+        }
+    }
+
+    fn typing_signal(&mut self, conv: Conversation, kind: u64, now: u64) -> usize {
+        let (scope, to, targets) = match conv {
+            Conversation::Direct(peer) => {
+                let Ok(targets) = self.targets_for(&peer) else {
+                    return 0;
+                };
+                (session_id(&self.member, &peer), vec![peer], targets)
+            }
+            Conversation::Room(room_id) => {
+                let Ok(targets) = self.room_targets(&room_id) else {
+                    return 0;
+                };
+                let Ok(members) = self.room_member_idents(&room_id) else {
+                    return 0;
+                };
+                (room_id, members, targets)
+            }
+        };
+        let to: Vec<host::Key32> = to.into_iter().filter(|m| *m != self.member).collect();
+        if to.is_empty() || targets.is_empty() {
+            return 0;
+        }
+        let Ok(cert) = self.device_cert(now) else {
+            return 0;
+        };
+        let notice = TypingNotice {
+            kind,
+            signal: Typing {
+                room_id: scope,
+                member: self.member,
+                at: now,
+            },
+            to,
+        };
+        let mut sent = 0;
+        for target in &targets {
+            let ep = Endpoint::from_hint(target);
+            if self.transport.typing(&ep, &cert, &notice).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.typing_sent.insert(scope, now);
+        }
+        sent
+    }
+
+    /// Members of one room as identities, read from the stored treaty revision.
+    fn room_member_idents(&self, room_id: &host::Key32) -> Result<Vec<host::Key32>> {
+        let Some(row) = self.storage.room(room_id)? else {
+            return Err(ClientError::NoRoom(*room_id));
+        };
+        let treaty = Treaty::from_bytes(&row.treaty_raw).map_err(protocol)?;
+        Ok(treaty.members.iter().map(|m| m.identity).collect())
+    }
+
+    /// Fold one pull's typing signals into the local view (§5.6).
+    ///
+    /// A signal is accepted only when its scope is something this client can
+    /// render — a room it holds, or a direct session whose peer is in the
+    /// contact list — and never when it names us: our own signal round-tripping
+    /// through a shared access point would otherwise show us typing to
+    /// ourselves.
+    fn absorb_typing(&mut self, typing: &[(u64, Vec<u8>)], now: u64) {
+        for (kind, raw) in typing {
+            let Ok(signal) = Typing::from_bytes(raw) else {
+                continue;
+            };
+            if signal.member == self.member {
+                continue;
+            }
+            match self.typing_scope_known(signal.room_id) {
+                Ok(true) => {}
+                _ => continue,
+            }
+            self.typing_seen
+                .retain(|t| t.scope != signal.room_id || t.member != signal.member);
+            if *kind == wire::TYPING {
+                self.typing_seen.push(TypingSeen {
+                    scope: signal.room_id,
+                    member: signal.member,
+                    at: now,
+                });
+            }
+        }
+        let cutoff = now.saturating_sub(TYPING_HOLD_SECS);
+        self.typing_seen.retain(|t| t.at >= cutoff);
+    }
+
+    fn typing_scope_known(&self, scope: host::Key32) -> Result<bool> {
+        if self.storage.room(&scope)?.is_some() {
+            return Ok(true);
+        }
+        Ok(self.session_peer(scope)?.is_some())
+    }
+
     /// Pull from every access point of the peer's ap_set, merge by
     /// (writer, seq), then confirm deliveries with the new cursors.
     pub fn pull(&mut self, peer: host::Key32, now: u64) -> Result<PullOutcome> {
@@ -1469,11 +1671,12 @@ impl Client {
                 recipient: self.member,
                 cursors: cursors.clone(),
             };
-            let Ok(frames) = self.transport.pull(&ep, &cert, &pull) else {
+            let Ok(page) = self.transport.pull(&ep, &cert, &pull) else {
                 continue;
             };
             out.sources += 1;
-            for raw in frames {
+            self.absorb_typing(&page.typing, now);
+            for raw in page.events {
                 if let Ok(d) = event::decode_and_verify(&raw) {
                     let applied = match self.absorb(&d, None, now) {
                         Ok(Append::Applied) => true,
@@ -1820,11 +2023,12 @@ impl Client {
                 room_id,
                 cursors: cursors.clone(),
             };
-            let Ok(frames) = self.transport.room_pull(&ep, &cert, &pull) else {
+            let Ok(page) = self.transport.room_pull(&ep, &cert, &pull) else {
                 continue;
             };
             out.sources += 1;
-            for raw in frames {
+            self.absorb_typing(&page.typing, now);
+            for raw in page.events {
                 let Ok(d) = event::decode_and_verify(&raw) else {
                     continue;
                 };

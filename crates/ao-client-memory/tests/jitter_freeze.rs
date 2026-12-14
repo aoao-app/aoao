@@ -30,7 +30,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ao_client_core::host::{Endpoint, PushReply, RoomAck, Transport, TransportResult};
+use ao_client_core::host::{Endpoint, PullPage, PushReply, RoomAck, Transport, TransportResult};
 use ao_client_core::{Client, Deps};
 use ao_client_memory::{
     CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
@@ -38,7 +38,7 @@ use ao_client_memory::{
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
     Credential, CredentialReply, PeerQuery, PendingJoins, PendingJoinsReply, Pull, PullAck, Push,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, TypingNotice,
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -89,7 +89,7 @@ impl Transport for StallingTransport {
         self.inner.push(ep, cert, push)
     }
 
-    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<Vec<Vec<u8>>> {
+    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<PullPage> {
         self.entered.fetch_add(1, Ordering::SeqCst);
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -102,6 +102,15 @@ impl Transport for StallingTransport {
     fn pull_ack(&self, ep: &Endpoint, cert: &DeviceCert, ack: &PullAck) -> TransportResult<u64> {
         self.acks.fetch_add(1, Ordering::SeqCst);
         self.inner.pull_ack(ep, cert, ack)
+    }
+
+    fn typing(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        notice: &TypingNotice,
+    ) -> TransportResult<()> {
+        self.inner.typing(ep, cert, notice)
     }
 
     fn room_push(
@@ -118,7 +127,7 @@ impl Transport for StallingTransport {
         ep: &Endpoint,
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> TransportResult<Vec<Vec<u8>>> {
+    ) -> TransportResult<PullPage> {
         self.inner.room_pull(ep, cert, pull)
     }
 

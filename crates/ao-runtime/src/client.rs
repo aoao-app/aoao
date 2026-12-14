@@ -369,9 +369,11 @@ impl Client {
                 recipient: to,
                 cursors: cursors.clone(),
             };
-            if let Ok(frames) = self.wire.pull(ep, &cert, &pull) {
+            if let Ok(page) = self.wire.pull(ep, &cert, &pull) {
                 report.sources += 1;
-                for raw in frames {
+                // Typing is a client-UI concern; this harness keeps the event
+                // path only (§5.6 signals never become events).
+                for raw in page.events {
                     if let Ok(d) = event::decode_and_verify(&raw) {
                         match self.store.accept(&d) {
                             Ok(ao_core::log::Outcome::Applied) => report.applied += 1,
@@ -561,9 +563,9 @@ impl Client {
                 room_id,
                 cursors: cursors.clone(),
             };
-            if let Ok(frames) = self.wire.room_pull(ep, &cert, &pull) {
+            if let Ok(page) = self.wire.room_pull(ep, &cert, &pull) {
                 report.sources += 1;
-                for raw in frames {
+                for raw in page.events {
                     if let Ok(d) = event::decode_and_verify(&raw) {
                         if d.event.kind == 11 {
                             if let Ok(p) =

@@ -1552,6 +1552,71 @@ async fn mark_read(state: State<'_, AppState>, kind: String, id: String) -> Resu
     .await
 }
 
+/// Signal "typing" in one conversation (§5.6).
+///
+/// Failure is silent by contract: a typing hint that could not be delivered is
+/// not an error the surface shows, and it is never queued for retry. The return
+/// value is how many access points took it, for diagnostics only.
+#[tauri::command]
+async fn send_typing(
+    state: State<'_, AppState>,
+    kind: String,
+    id: String,
+) -> Result<usize, String> {
+    let conv = conversation_of(&kind, &id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        Ok(c.send_typing(conv, now))
+    })
+    .await
+}
+
+/// Signal "stopped typing" (§5.6): sent when the user clears the box, sends the
+/// message, switches conversation or the window loses focus.
+#[tauri::command]
+async fn typing_stop(
+    state: State<'_, AppState>,
+    kind: String,
+    id: String,
+) -> Result<usize, String> {
+    let conv = conversation_of(&kind, &id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        Ok(c.send_typing_stop(conv, now))
+    })
+    .await
+}
+
+/// Every conversation with somebody typing right now, keyed by the IPC
+/// conversation key (`room:<hex>` / `contact:<address>`).
+#[tauri::command]
+async fn typing_state(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    submit(state.worker.clone(), |c| Ok(typing_json(c))).await
+}
+
+/// Typing hints as `{ "<kind>:<id>": ["<address>", ...] }`, the shape the
+/// surface keeps in `state.typing`.
+fn typing_json(c: &Client) -> serde_json::Value {
+    let now = c.now();
+    let mut map = serde_json::Map::new();
+    for (conv, members) in c.typing_conversations(now) {
+        let key = match conv {
+            Conversation::Room(id) => format!("room:{}", hex(&id)),
+            Conversation::Direct(peer) => {
+                format!("contact:{}", ao_core::identity::address(&peer))
+            }
+        };
+        map.insert(
+            key,
+            serde_json::json!(members
+                .iter()
+                .map(|m| ao_core::identity::address(m))
+                .collect::<Vec<_>>()),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
 /// IPC conversation key → the core's [`Conversation`]: a room id or a contact
 /// address, the same two shapes the transcript uses.
 fn conversation_of(kind: &str, id: &str) -> Result<Conversation, String> {
@@ -2824,14 +2889,19 @@ fn main() {
                         } else {
                             session_targets(c, &events)
                         };
-                        Ok((events, targets, pulled_ok, error))
+                        // §5.6: typing has no push channel, so the pass that
+                        // pulled it is what tells the surface. The whole map is
+                        // re-emitted; a hint that went stale is simply gone.
+                        let typing = typing_json(c);
+                        Ok((events, targets, pulled_ok, error, typing))
                     });
                     match pass {
-                        Ok(Some((events, targets, pulled_ok, error))) => {
+                        Ok(Some((events, targets, pulled_ok, error, typing))) => {
                             for (event, target) in events.iter().zip(targets) {
                                 let _ = handle.emit("aoao://core-event", core_event_json(event));
                                 notify_inbound(&handle, &worker, event, target, catch_up);
                             }
+                            let _ = handle.emit("aoao://typing", typing);
                             runtime_loop
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -2894,6 +2964,9 @@ fn main() {
             room_messages,
             room_treaty,
             mark_read,
+            send_typing,
+            typing_stop,
+            typing_state,
             room_devices,
             announce_device,
             add_device,

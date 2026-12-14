@@ -32,13 +32,13 @@ use crate::transport::{
     hello_bytes, parse_blob_put_reply, parse_blob_reply, parse_credential_reply, parse_join_reply,
     parse_peer_reply, parse_pending_joins_reply, parse_pull_ack_reply, parse_pull_reply,
     parse_push_reply, parse_reconcile_reply, parse_room_ack, parse_room_head_reply,
-    parse_room_sync_reply, PushOutcome, RoomAck, Wire,
+    parse_room_sync_reply, parse_typing_ack, PullPage, PushOutcome, RoomAck, Wire,
 };
 use crate::wire::{
     BlobGet, BlobPut, Challenge, Credential, CredentialReply, Frame, Join, JoinReply, PeerQuery,
     PendingJoins, PendingJoinsReply, Proof, Pull, PullAck, Push, Reconcile, ReconcileReply,
-    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket, CHALLENGE,
-    REF_NONCE, REF_TICKET, TICKET,
+    RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync, RoomSyncReply, Ticket, TypingNotice,
+    CHALLENGE, REF_NONCE, REF_TICKET, TICKET,
 };
 
 /// One POST is bounded by this many seconds (§2.4). The HTTP client has no
@@ -437,7 +437,7 @@ impl Wire for HttpWire {
         parse_push_reply(&self.exchange(endpoint, cert, &frame)?)
     }
 
-    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>> {
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<PullPage> {
         let frame = pull
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pull"))?;
@@ -468,7 +468,7 @@ impl Wire for HttpWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> io::Result<PullPage> {
         let frame = pull
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "room pull"))?;
@@ -566,6 +566,13 @@ impl Wire for HttpWire {
             .to_frame()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "blob get"))?;
         parse_blob_reply(&self.exchange(endpoint, cert, &frame)?)
+    }
+
+    fn typing(&self, endpoint: &[u8], cert: &DeviceCert, notice: &TypingNotice) -> io::Result<()> {
+        let frame = notice
+            .to_frame()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "typing"))?;
+        parse_typing_ack(&self.exchange(endpoint, cert, &frame)?)
     }
 }
 
@@ -667,7 +674,7 @@ impl Wire for RoutingWire {
         }
     }
 
-    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<Vec<Vec<u8>>> {
+    fn pull(&self, endpoint: &[u8], cert: &DeviceCert, pull: &Pull) -> io::Result<PullPage> {
         if Self::is_http(endpoint) {
             self.http.pull(endpoint, cert, pull)
         } else {
@@ -701,7 +708,7 @@ impl Wire for RoutingWire {
         endpoint: &[u8],
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> io::Result<PullPage> {
         if Self::is_http(endpoint) {
             self.http.room_pull(endpoint, cert, pull)
         } else {
@@ -808,6 +815,14 @@ impl Wire for RoutingWire {
             self.http.blob_get(endpoint, cert, get)
         } else {
             self.iroh.blob_get(endpoint, cert, get)
+        }
+    }
+
+    fn typing(&self, endpoint: &[u8], cert: &DeviceCert, notice: &TypingNotice) -> io::Result<()> {
+        if Self::is_http(endpoint) {
+            self.http.typing(endpoint, cert, notice)
+        } else {
+            self.iroh.typing(endpoint, cert, notice)
         }
     }
 }

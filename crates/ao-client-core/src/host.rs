@@ -10,6 +10,7 @@ use ao_core::identity::DeviceCert;
 use ao_core::wire::{
     BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins,
     PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    TypingNotice,
 };
 
 pub type Key32 = [u8; 32];
@@ -312,6 +313,18 @@ pub struct RoomAck {
     pub rejected: Vec<u64>,
 }
 
+/// One pull answer: the events for the caller's cursors plus any ephemeral
+/// typing signals the access point had queued for it (§5.6).
+///
+/// Typing has no push channel, so a pull is where a receiver learns it; the
+/// signals are not events and never appear in `events`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullPage {
+    pub events: Vec<Vec<u8>>,
+    /// `(frame kind, canonical typing_signal bytes)`; 35 = typing, 36 = stop.
+    pub typing: Vec<(u64, Vec<u8>)>,
+}
+
 /// Transport failures, classified so callers never invent their own policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportError {
@@ -342,8 +355,17 @@ pub type TransportResult<T> = std::result::Result<T, TransportError>;
 /// HTTP in the order the routing policy defines; the core only sees outcomes.
 pub trait Transport: Send + Sync {
     fn push(&self, ep: &Endpoint, cert: &DeviceCert, push: &Push) -> TransportResult<PushReply>;
-    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<Vec<Vec<u8>>>;
+    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<PullPage>;
     fn pull_ack(&self, ep: &Endpoint, cert: &DeviceCert, ack: &PullAck) -> TransportResult<u64>;
+    /// Hand one ephemeral typing signal to an access point (§5.6, frames
+    /// 35/36). Nothing is queued for retry: a lost typing signal is a lost
+    /// keystroke, never a lost message.
+    fn typing(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        notice: &TypingNotice,
+    ) -> TransportResult<()>;
     fn room_push(
         &self,
         ep: &Endpoint,
@@ -355,7 +377,7 @@ pub trait Transport: Send + Sync {
         ep: &Endpoint,
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> TransportResult<Vec<Vec<u8>>>;
+    ) -> TransportResult<PullPage>;
     fn peer_query(&self, ep: &Endpoint, cert: &DeviceCert, q: &PeerQuery) -> TransportResult<bool>;
     /// Room checkpoint, so the core can pick one source before pulling (§11.3).
     fn room_head(

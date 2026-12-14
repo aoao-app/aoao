@@ -10,12 +10,13 @@ use std::io;
 use std::time::Duration;
 
 use ao_client_core::host::{
-    Endpoint, PushReply, RoomAck, Transport, TransportError, TransportResult,
+    Endpoint, PullPage, PushReply, RoomAck, Transport, TransportError, TransportResult,
 };
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
     BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoins,
     PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull, RoomPush,
+    TypingNotice,
 };
 use ao_runtime::{RoutingWire, Wire};
 use ed25519_dalek::SigningKey;
@@ -128,12 +129,25 @@ impl Transport for NativeTransport {
             })
     }
 
-    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<Vec<Vec<u8>>> {
+    fn pull(&self, ep: &Endpoint, cert: &DeviceCert, pull: &Pull) -> TransportResult<PullPage> {
         self.with_carriers(ep, |bytes| self.wire.pull(bytes, cert, pull))
+            .map(|page| PullPage {
+                events: page.events,
+                typing: page.typing,
+            })
     }
 
     fn pull_ack(&self, ep: &Endpoint, cert: &DeviceCert, ack: &PullAck) -> TransportResult<u64> {
         self.with_carriers(ep, |bytes| self.wire.pull_ack(bytes, cert, ack))
+    }
+
+    fn typing(
+        &self,
+        ep: &Endpoint,
+        cert: &DeviceCert,
+        notice: &TypingNotice,
+    ) -> TransportResult<()> {
+        self.with_carriers(ep, |bytes| self.wire.typing(bytes, cert, notice))
     }
 
     fn room_push(
@@ -151,8 +165,12 @@ impl Transport for NativeTransport {
         ep: &Endpoint,
         cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> TransportResult<Vec<Vec<u8>>> {
+    ) -> TransportResult<PullPage> {
         self.with_carriers(ep, |bytes| self.wire.room_pull(bytes, cert, pull))
+            .map(|page| PullPage {
+                events: page.events,
+                typing: page.typing,
+            })
     }
 
     fn peer_query(&self, ep: &Endpoint, cert: &DeviceCert, q: &PeerQuery) -> TransportResult<bool> {

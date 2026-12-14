@@ -5,6 +5,8 @@ import MessageItem from "./MessageItem.vue";
 import { T } from "../terms.js";
 import {
   activeSession,
+  displayNameOf,
+  noteTyping,
   openDrawer,
   openMenu,
   pickMedia,
@@ -12,8 +14,11 @@ import {
   sendPastedFile,
   sendText,
   state,
+  stopTyping,
+  typingMembers,
 } from "../store.js";
 import { sortMessages } from "../order.js";
+import { typingHint } from "../typing.js";
 import { registerComposerFocus, textFieldMenu } from "../interaction.js";
 
 const listEl = ref(null);
@@ -65,6 +70,14 @@ const feed = computed(() => {
   return rows;
 });
 
+/// §5.6: who is typing in the conversation on screen. One name reads as a
+/// sentence, several fold into a count; the line is absent when nobody is.
+const typingText = computed(() => {
+  const { kind, id } = state.selection;
+  if (!kind || !id) return "";
+  return typingHint(typingMembers(kind, id), displayNameOf);
+});
+
 const connectionText = computed(() => {
   if (state.connection === "connecting") return T.connectionConnecting;
   if (state.connection === "offline") return T.connectionOffline;
@@ -108,6 +121,8 @@ onMounted(() => {
   void listenDrops();
 });
 onBeforeUnmount(() => {
+  // Leaving the chat stops our own hint instead of letting it linger.
+  stopTyping();
   if (typeof unregisterComposer === "function") unregisterComposer();
   for (const off of unlistenDrop) {
     try {
@@ -181,6 +196,14 @@ function submit() {
   text.value = "";
   resize();
   nextTick(scrollToBottom);
+}
+
+/// Every input event is a typing signal, throttled by the store (§5.6).
+function onInput() {
+  resize();
+  // A space is still someone typing; only an empty box stops the hint.
+  if (text.value) noteTyping();
+  else stopTyping();
 }
 
 function onKeydown(event) {
@@ -269,6 +292,10 @@ function resize() {
       {{ T.retrying(state.outboxLen) }}
     </div>
 
+    <div v-if="typingText" class="typing-hint" role="status" aria-live="polite">
+      {{ typingText }}
+    </div>
+
     <form class="composer" @submit.prevent="submit">
       <button class="attach-btn" type="button" :aria-label="T.attach" :title="T.attach" @click="attach">
         ＋
@@ -281,7 +308,7 @@ function resize() {
         aria-label="消息输入框"
         autocomplete="off"
         @keydown="onKeydown"
-        @input="resize"
+        @input="onInput"
         @paste="onPaste"
         @contextmenu="onFieldMenu"
       ></textarea>

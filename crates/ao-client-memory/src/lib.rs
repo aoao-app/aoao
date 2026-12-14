@@ -11,15 +11,15 @@ use std::sync::Mutex;
 
 use ao_client_core::host::{
     Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, MediaRow, Objects, OutboxRow,
-    PushReply, Random, RoomAck, RoomDeviceRow, RoomRow, Storage, Transport, TransportError,
-    TransportResult,
+    PullPage, PushReply, Random, RoomAck, RoomDeviceRow, RoomRow, Storage, Transport,
+    TransportError, TransportResult,
 };
 use ao_core::event;
 use ao_core::identity::DeviceCert;
 use ao_core::wire::{
     BlobGet, BlobPut, Credential, CredentialReply, Join, JoinReply, PeerQuery, PendingJoinRow,
     PendingJoins, PendingJoinsReply, Pull, PullAck, Push, RoomHead, RoomHeadReply, RoomPull,
-    RoomPush,
+    RoomPush, TypingNotice,
 };
 
 pub type Key32 = [u8; 32];
@@ -510,6 +510,10 @@ struct Ap {
     join_replies: HashMap<Key32, JoinReply>,
     /// object_hash -> opaque body (§9.3), what BLOB_GET answers with.
     blobs: HashMap<Key32, Vec<u8>>,
+    /// recipient -> typing signals queued for its next pull (§5.6), as
+    /// `(frame kind, canonical typing_signal bytes)`. Nothing here is an event:
+    /// the in-memory access point keeps them only until they are pulled.
+    typing: HashMap<Key32, Vec<(u64, Vec<u8>)>>,
 }
 
 #[derive(Default)]
@@ -525,6 +529,9 @@ struct MemState {
     /// BLOB_GET calls served, so a test can prove a cached object was not
     /// fetched again.
     blob_gets: usize,
+    /// TYPING/TYPING_STOP frames the transport received, so a test can prove a
+    /// typist throttles instead of sending one frame per keystroke.
+    typing_frames: usize,
 }
 
 #[derive(Default)]
@@ -643,6 +650,12 @@ impl MemTransport {
         self.lock().blob_gets
     }
 
+    /// TYPING/TYPING_STOP frames received so far (one per `Transport::typing`
+    /// call, whatever the number of access points it was aimed at).
+    pub fn typing_frames(&self) -> usize {
+        self.lock().typing_frames
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -668,21 +681,29 @@ impl Transport for MemTransport {
         Ok(reply)
     }
 
-    fn pull(
-        &self,
-        ep: &Endpoint,
-        _cert: &DeviceCert,
-        pull: &Pull,
-    ) -> TransportResult<Vec<Vec<u8>>> {
-        let s = self.lock();
+    fn pull(&self, ep: &Endpoint, _cert: &DeviceCert, pull: &Pull) -> TransportResult<PullPage> {
+        let mut s = self.lock();
         if s.down.contains(&ep.bytes) {
             return Err(TransportError::Unreachable);
         }
+        // Typing is taken from the queue even when the inbox is empty: a
+        // receiver pulls for both, and consuming it once is the contract.
+        let typing = s
+            .aps
+            .get_mut(&ep.bytes)
+            .and_then(|ap| ap.typing.remove(&pull.recipient))
+            .unwrap_or_default();
         let Some(ap) = s.aps.get(&ep.bytes) else {
-            return Ok(Vec::new());
+            return Ok(PullPage {
+                events: Vec::new(),
+                typing,
+            });
         };
         let Some(inbox) = ap.inbox.get(&pull.recipient) else {
-            return Ok(Vec::new());
+            return Ok(PullPage {
+                events: Vec::new(),
+                typing,
+            });
         };
         let cursors: HashMap<Key32, u64> = pull.cursors.iter().copied().collect();
         let mut out: Vec<((Key32, u64), Vec<u8>)> = inbox
@@ -691,7 +712,37 @@ impl Transport for MemTransport {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         out.sort_by_key(|a| a.0);
-        Ok(out.into_iter().map(|(_, raw)| raw).collect())
+        Ok(PullPage {
+            events: out.into_iter().map(|(_, raw)| raw).collect(),
+            typing,
+        })
+    }
+
+    fn typing(
+        &self,
+        ep: &Endpoint,
+        _cert: &DeviceCert,
+        notice: &TypingNotice,
+    ) -> TransportResult<()> {
+        let mut s = self.lock();
+        if s.down.contains(&ep.bytes) {
+            return Err(TransportError::Unreachable);
+        }
+        let Ok(signal) = notice.signal.to_bytes() else {
+            return Err(TransportError::Fatal("bad typing signal".into()));
+        };
+        s.typing_frames += 1;
+        let ap = s.aps.entry(ep.bytes.clone()).or_default();
+        for to in &notice.to {
+            if *to == notice.signal.member {
+                continue;
+            }
+            ap.typing
+                .entry(*to)
+                .or_default()
+                .push((notice.kind, signal.clone()));
+        }
+        Ok(())
     }
 
     fn pull_ack(&self, ep: &Endpoint, _cert: &DeviceCert, ack: &PullAck) -> TransportResult<u64> {
@@ -736,20 +787,28 @@ impl Transport for MemTransport {
     fn room_pull(
         &self,
         ep: &Endpoint,
-        _cert: &DeviceCert,
+        cert: &DeviceCert,
         pull: &RoomPull,
-    ) -> TransportResult<Vec<Vec<u8>>> {
+    ) -> TransportResult<PullPage> {
         let mut s = self.lock();
         if s.down.contains(&ep.bytes) {
             return Err(TransportError::Unreachable);
         }
         s.room_pulls.insert(ep.bytes.clone(), pull.clone());
+        let typing = s
+            .aps
+            .get_mut(&ep.bytes)
+            .and_then(|a| a.typing.remove(&cert.identity_pub))
+            .unwrap_or_default();
         let Some(room) = s
             .aps
             .get(&ep.bytes)
             .and_then(|a| a.rooms.get(&pull.room_id))
         else {
-            return Ok(Vec::new());
+            return Ok(PullPage {
+                events: Vec::new(),
+                typing,
+            });
         };
         let cursors: HashMap<Key32, u64> = pull.cursors.iter().copied().collect();
         let mut out = Vec::new();
@@ -760,7 +819,10 @@ impl Transport for MemTransport {
                 }
             }
         }
-        Ok(out)
+        Ok(PullPage {
+            events: out,
+            typing,
+        })
     }
 
     fn peer_query(

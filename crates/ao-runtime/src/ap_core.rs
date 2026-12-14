@@ -17,6 +17,7 @@ use ao_core::{
     peer::{ApInvite, ApPeer, ApUnpeer},
     profile::Profile,
     rbsr,
+    receipt::Typing,
     treaty::Treaty,
     ErrorCode,
 };
@@ -30,7 +31,7 @@ use crate::wire::{
     Hello, Join, JoinReply, PeerEnvelope, PeerQuery, PeerReply, PendingJoinRow, PendingJoins,
     PendingJoinsReply, Proof, Pull, PullAck, PullAckReply, PullReply, Push, PushAck, Range,
     Reconcile, ReconcileReply, RoomHead, RoomHeadReply, RoomPull, RoomPush, RoomSync,
-    RoomSyncReply, Ticket,
+    RoomSyncReply, Ticket, TypingAck, TypingNotice,
 };
 
 /// How many outstanding HTTP challenges one access point keeps. Each is at
@@ -57,6 +58,15 @@ pub const JOIN_PENDING_RETENTION_DAYS: u64 = 30;
 
 const DAY_SECS: u64 = 86_400;
 
+/// How long an access point keeps an undelivered typing signal (§5.6). It only
+/// has to survive until the recipient's next pull; anything older is stale and
+/// the signal was never worth more than a keystroke.
+pub const TYPING_TTL_SECS: u64 = 30;
+/// Cap per recipient, so a busy typist cannot grow one queue without bound.
+pub const TYPING_QUEUE_MAX: usize = 64;
+/// Cap across all recipients, so many senders cannot grow the map together.
+pub const TYPING_TOTAL_MAX: usize = 4096;
+
 /// Publish a kind=12 checkpoint after this many new events in a room (§7.3).
 pub const CHECKPOINT_EVENT_INTERVAL: u64 = 100;
 /// ... or after this many seconds without one, whichever comes first (§7.3).
@@ -70,6 +80,19 @@ pub struct SyncStats {
     pub rejected: usize,
     /// RBSR probes this pass spent reaching the peer's id lists (§8.2).
     pub rounds: usize,
+}
+
+/// One typing signal waiting for its recipient's next pull (§5.6).
+///
+/// Ephemeral by construction: it lives in this process only, is dropped after
+/// one delivery or `TYPING_TTL_SECS`, and never reaches storage or a room log.
+#[derive(Clone, Debug)]
+pub struct TypingQueued {
+    /// `wire::TYPING` or `wire::TYPING_STOP`.
+    pub kind: u64,
+    pub signal: Typing,
+    /// Access point clock when the signal arrived, for the TTL.
+    pub at: u64,
 }
 
 pub struct ApCore {
@@ -106,6 +129,9 @@ pub struct ApCore {
     /// Alerts the checkpoint monitor raised (rollback, split view, bad
     /// consistency), newest last. Diagnostics; they do not change a room phase.
     checkpoint_alerts: Vec<String>,
+    /// §5.6 typing: recipient identity → signals queued for its next pull.
+    /// Memory only; the map is pruned on every use and never persisted.
+    typing: HashMap<[u8; 32], Vec<TypingQueued>>,
 }
 
 impl ApCore {
@@ -129,6 +155,7 @@ impl ApCore {
             checkpoint_state: HashMap::new(),
             checkpoint_trackers: HashMap::new(),
             checkpoint_alerts: Vec::new(),
+            typing: HashMap::new(),
         };
         if let Some(dir) = &data_dir {
             let store = ao_storage::SqliteStorage::open(&dir.join("ap.db"))
@@ -645,7 +672,10 @@ impl ApCore {
             .get(&pull.room_id)
             .ok_or(ErrorCode::NotAttached.as_u8())?;
         let events = room.since(&auth.identity, &pull.cursors)?;
-        PullReply { events }
+        // The same queue serves room pulls: whichever pull runs first delivers
+        // the signal, and the TTL keeps a stale one from arriving later.
+        let typing = self.drain_typing(&auth.identity);
+        PullReply { events, typing }
             .to_frame()
             .and_then(|f| f.encode())
             .map_err(|_| ErrorCode::BadEncoding.as_u8())
@@ -1029,6 +1059,7 @@ impl ApCore {
             room.rotation_tick(now);
         }
         self.prune_join_pending(now, false);
+        self.prune_typing(now);
     }
 
     /// Delete decided join presentations older than the retention window.
@@ -1550,7 +1581,7 @@ impl ApCore {
     /// Handle a PULL frame body and return the encoded reply frame.
     /// Only the identity the deliveries are addressed to may read them: a
     /// copied device certificate must not open someone else's inbox.
-    pub fn pull(&self, auth: &HelloAuth, pull: &Pull) -> Result<Vec<u8>, u8> {
+    pub fn pull(&mut self, auth: &HelloAuth, pull: &Pull) -> Result<Vec<u8>, u8> {
         if pull.recipient != auth.identity {
             return Err(ErrorCode::NotAttached.as_u8());
         }
@@ -1561,7 +1592,10 @@ impl ApCore {
         let events = store
             .pull_events(&pull.recipient, &pull.cursors, PULL_LIMIT)
             .map_err(|_| ErrorCode::NotAttached.as_u8())?;
-        PullReply { events }
+        // §5.6: typing has no push channel — a receiver only ever learns it on
+        // its own pull, so the signals queued for this identity ride along.
+        let typing = self.drain_typing(&auth.identity);
+        PullReply { events, typing }
             .to_frame()
             .and_then(|f| f.encode())
             .map_err(|_| ErrorCode::BadEncoding.as_u8())
@@ -1585,6 +1619,94 @@ impl ApCore {
             .to_frame()
             .and_then(|f| f.encode())
             .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Handle one typing signal (§5.6, frames 35/36).
+    ///
+    /// Nothing is written: the signal is queued in memory for each recipient
+    /// and delivered on that recipient's next pull. A room scope is checked
+    /// against the treaty — sender and receivers must be members — only when
+    /// this access point holds that room; a scope it does not hold (including
+    /// every direct scope, a one-way hash it cannot resolve) is taken as given
+    /// from the recipients list.
+    pub fn typing(&mut self, auth: &HelloAuth, notice: &TypingNotice) -> Result<Vec<u8>, u8> {
+        if notice.kind != wire::TYPING && notice.kind != wire::TYPING_STOP {
+            return Err(ErrorCode::UnsupportedKind.as_u8());
+        }
+        // The signal names its sender; a connection may only speak for itself.
+        if notice.signal.member != auth.identity {
+            return Err(ErrorCode::NotAttached.as_u8());
+        }
+        if notice.to.is_empty() {
+            return Err(ErrorCode::BadEncoding.as_u8());
+        }
+        if let Some(room) = self.rooms.get(&notice.signal.room_id) {
+            if !room.is_member(&auth.identity) {
+                return Err(ErrorCode::NotMember.as_u8());
+            }
+            for to in &notice.to {
+                if !room.is_member(to) {
+                    return Err(ErrorCode::NotMember.as_u8());
+                }
+            }
+        }
+        let now = self.now();
+        self.prune_typing(now);
+        for to in &notice.to {
+            if *to == auth.identity {
+                continue;
+            }
+            if !self.typing.contains_key(to) && self.typing_total_queued() >= TYPING_TOTAL_MAX {
+                return Err(ErrorCode::QuotaExceeded.as_u8());
+            }
+            let queue = self.typing.entry(*to).or_default();
+            // One live entry per (scope, sender): a newer signal replaces the
+            // older one, so a fast typist cannot stack a queue full of noise.
+            queue.retain(|e| {
+                e.signal.room_id != notice.signal.room_id || e.signal.member != auth.identity
+            });
+            queue.push(TypingQueued {
+                kind: notice.kind,
+                signal: notice.signal.clone(),
+                at: now,
+            });
+            if queue.len() > TYPING_QUEUE_MAX {
+                let excess = queue.len() - TYPING_QUEUE_MAX;
+                queue.drain(0..excess);
+            }
+        }
+        TypingAck
+            .to_frame()
+            .and_then(|f| f.encode())
+            .map_err(|_| ErrorCode::BadEncoding.as_u8())
+    }
+
+    /// Drop typing entries older than `TYPING_TTL_SECS` (§5.6).
+    fn prune_typing(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(TYPING_TTL_SECS);
+        self.typing.retain(|_, queue| {
+            queue.retain(|e| e.at >= cutoff);
+            !queue.is_empty()
+        });
+    }
+
+    fn typing_total_queued(&self) -> usize {
+        self.typing.values().map(Vec::len).sum()
+    }
+
+    /// Take everything queued for `recipient`, as `(frame kind, signal bytes)`.
+    /// Pulling is consuming: a signal that was delivered is not repeated.
+    pub fn drain_typing(&mut self, recipient: &[u8; 32]) -> Vec<(u64, Vec<u8>)> {
+        let Some(queue) = self.typing.remove(recipient) else {
+            return Vec::new();
+        };
+        let now = self.now();
+        let cutoff = now.saturating_sub(TYPING_TTL_SECS);
+        queue
+            .into_iter()
+            .filter(|e| e.at >= cutoff)
+            .filter_map(|e| e.signal.to_bytes().ok().map(|b| (e.kind, b)))
+            .collect()
     }
 
     /// Run one retention pass. Room events are purged here, not in storage,
@@ -2116,6 +2238,13 @@ impl ApCore {
             },
             wire::PULL => match Pull::from_frame(&frame) {
                 Ok(p) => match self.pull(auth, &p) {
+                    Ok(reply) => RequestReply::Frame(reply),
+                    Err(code) => RequestReply::Error(code),
+                },
+                Err(_) => RequestReply::Error(ao_core::ErrorCode::BadEncoding.as_u8()),
+            },
+            wire::TYPING | wire::TYPING_STOP => match TypingNotice::from_frame(&frame) {
+                Ok(n) => match self.typing(auth, &n) {
                     Ok(reply) => RequestReply::Frame(reply),
                     Err(code) => RequestReply::Error(code),
                 },

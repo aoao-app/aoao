@@ -1073,6 +1073,17 @@ code,
   background: rgba(230, 181, 102, 0.08);
 }
 
+/* §5.6 typing: one quiet line above the composer, never a bubble and never a
+   modal. It has no background so the feed keeps its full height. */
+.typing-hint {
+  flex: none;
+  padding: 2px 20px 0;
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 18px;
+  transition: opacity 120ms ease;
+}
+
 .composer {
   flex: none;
   display: flex;

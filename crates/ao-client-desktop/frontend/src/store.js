@@ -1,5 +1,6 @@
 import { computed, reactive, shallowReactive, watch } from "vue";
 import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
+import { TYPING_HOLD_MS, TYPING_THROTTLE_MS } from "./typing.js";
 
 /*
  * Single source of truth for the desktop surface.
@@ -117,6 +118,10 @@ export const state = reactive({
   failStreak: 0,
   refreshing: false,
   toast: { text: "", kind: "info", at: 0 },
+  // §5.6 typing: `<kind>:<id>` → addresses typing there right now. Filled by
+  // the shell's `aoao://typing` event and cleared by the hold timer, so a lost
+  // signal cannot leave the line on screen.
+  typing: {},
 });
 
 /// When this surface started. Before the first maintenance pass completes there
@@ -432,8 +437,105 @@ export function openSessionFromShell(payload) {
   return true;
 }
 
+let unlistenTyping = null;
+const typingTimers = new Map();
+/// Last time this surface handed a typing hint per conversation. The core
+/// throttles too; this one keeps the IPC calls down to the same cadence.
+const typingSentAt = new Map();
+
+/**
+ * Whether somebody is typing in one conversation. Empty for a session the shell
+ * has no hint about, which is the normal state.
+ */
+export function typingMembers(kind, id) {
+  if (!kind || !id) return [];
+  return state.typing[`${kind}:${id}`] || [];
+}
+
+function forgetTyping(key) {
+  const timer = typingTimers.get(key);
+  if (timer) clearTimeout(timer);
+  typingTimers.delete(key);
+  delete state.typing[key];
+}
+
+/**
+ * Apply one `aoao://typing` payload: the whole map of live hints. A key the
+ * shell no longer sends is dropped at once (the core let it expire), and every
+ * key it does send gets a fresh hold timer.
+ */
+export function applyTyping(map) {
+  const incoming = map && typeof map === "object" ? map : {};
+  for (const key of Object.keys(state.typing)) {
+    if (!incoming[key]) forgetTyping(key);
+  }
+  for (const [key, members] of Object.entries(incoming)) {
+    const list = Array.isArray(members) ? members.filter(Boolean) : [];
+    if (!list.length) {
+      forgetTyping(key);
+      continue;
+    }
+    state.typing[key] = list;
+    const timer = typingTimers.get(key);
+    if (timer) clearTimeout(timer);
+    typingTimers.set(
+      key,
+      setTimeout(() => forgetTyping(key), TYPING_HOLD_MS),
+    );
+  }
+}
+
+async function subscribeTyping() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen || unlistenTyping) return;
+  try {
+    const registration = listen("aoao://typing", (event) =>
+      applyTyping(event?.payload ?? event),
+    );
+    unlistenTyping = await withTimeout(registration, 3000);
+  } catch {
+    /* an older host has no typing channel; the line simply never appears */
+  }
+}
+
+let typingBlurBound = false;
+
+/// §5.6: leaving the window stops our hint at once, instead of letting the
+/// receiver keep it alive for another hold window.
+function bindTypingBlur() {
+  if (typingBlurBound || typeof window === "undefined") return;
+  typingBlurBound = true;
+  window.addEventListener("blur", () => stopTyping());
+}
+
+/**
+ * Tell the shell this user is typing (§5.6). Called on every input event; the
+ * throttle window is what turns keystrokes into one hint. A failure is silent:
+ * a hint that could not be delivered is not a message.
+ */
+export function noteTyping() {
+  const { kind, id } = state.selection;
+  if (!kind || !id || state.previewMode) return;
+  const key = `${kind}:${id}`;
+  const now = Date.now();
+  const last = typingSentAt.get(key) || 0;
+  if (last && now - last < TYPING_THROTTLE_MS) return;
+  typingSentAt.set(key, now);
+  void call("send_typing", { kind, id }).catch(() => {});
+}
+
+/**
+ * Stop the hint (§5.6): sent when the message goes out, the box is emptied, the
+ * conversation is switched away from, or the window loses focus.
+ */
+export function stopTyping(kind = state.selection.kind, id = state.selection.id) {
+  if (!kind || !id) return;
+  typingSentAt.delete(`${kind}:${id}`);
+  void call("typing_stop", { kind, id }).catch(() => {});
+}
+
 export function stopCoreEvents() {
-  for (const off of [unlistenCore, unlistenOpen]) {
+  for (const off of [unlistenCore, unlistenOpen, unlistenTyping]) {
     if (typeof off === "function") {
       try {
         off();
@@ -444,6 +546,7 @@ export function stopCoreEvents() {
   }
   unlistenCore = null;
   unlistenOpen = null;
+  unlistenTyping = null;
 }
 
 const HIDDEN_LIMIT = 500;
@@ -522,6 +625,8 @@ export async function boot() {
   void call("ui_ready").catch(() => {});
   await subscribeCoreEvents();
   await subscribeOpenSession();
+  await subscribeTyping();
+  bindTypingBlur();
   // The shell decides on toasts and draws the unread count; both need this
   // window's preferences, which live in localStorage.
   void pushNotificationPrefs();
@@ -965,6 +1070,12 @@ let messageRequest = 0;
 let messagesLoadingFor = "";
 
 export function select(kind, id) {
+  // §5.6: leaving a conversation stops our hint and forgets what it showed;
+  // coming back must not resurrect a hint that expired while we were away.
+  if (state.selection.kind) {
+    stopTyping(state.selection.kind, state.selection.id);
+    forgetTyping(`${state.selection.kind}:${state.selection.id}`);
+  }
   state.selection = { kind, id };
   state.messages = [];
   state.messagesFor = null;
@@ -1239,6 +1350,9 @@ export function sendText(text) {
   const local = makeLocal(value, kind, id);
   state.optimistic.push(local);
   state.lastBySession[sessionKey(kind, id)] = local;
+  // The box just emptied: the receiver should drop the hint now, not after its
+  // hold window.
+  stopTyping(kind, id);
   void deliver(local, kind, id);
   return true;
 }
