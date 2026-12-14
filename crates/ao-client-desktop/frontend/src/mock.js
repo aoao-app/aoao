@@ -77,13 +77,21 @@ const identity = {
   member: hex(81),
   device: hex(61),
   display_name: empty ? "" : "林小满",
-  avatar: null,
+  // A reference, not bytes: the preview resolves it through
+  // `avatar_local_path` exactly like a live shell (§3.5).
+  avatar: empty ? null : { object_hash_hex: hex(229), mime: "image/png", size: 4096 },
 };
 
 const contacts = empty
   ? []
   : [
-      { address: ALICE, display_name: "艾琳", avatar: null, endpoints: 2 },
+      {
+        address: ALICE,
+        display_name: "艾琳",
+        avatar: { object_hash_hex: hex(230), mime: "image/png", size: 4096 },
+        endpoints: 2,
+      },
+      // No picture on purpose: the preview exercises the initial-letter fallback.
       { address: BOB, display_name: "鲍勃", avatar: null, endpoints: 1 },
     ];
 
@@ -782,6 +790,17 @@ export function installMock() {
             return args.saveAs
               ? "C:\\Users\\Public\\Downloads\\aoao.png"
               : "C:\\Users\\Public\\Pictures\\sample.png";
+          case "upload_avatar":
+            // The shell hands back the reference it stored; the preview renders
+            // the sample picture for every avatar so the layout can be checked.
+            if (mediafail === "send") {
+              throw new Error("media: avatar upload reached no access point");
+            }
+            return { object_hash_hex: hex(231), mime: String(args.mime || "image/png"), size: 4096 };
+          case "avatar_local_path":
+            return SAMPLE_IMAGE;
+          case "set_room_avatar":
+            return SAMPLE_IMAGE;
           case "open_local":
             return null;
           case "send_card":

@@ -18,6 +18,7 @@ import {
   openDialog,
   openMenu,
   prefs,
+  prepareAvatar,
   roomName,
   saveProfile,
   stamp,
@@ -26,6 +27,7 @@ import {
   toast,
   toggleMuteRoom,
   toggleQuitOnClose,
+  uploadAvatar,
 } from "../store.js";
 import { textFieldMenu } from "../interaction.js";
 
@@ -45,6 +47,49 @@ const profile = reactive({
   busy: false,
   error: "",
 });
+
+/// A picture the user picked but has not saved yet (`{data, mime, size,
+/// preview}`). Showing it before saving is what makes the button feel like it
+/// worked; the profile still points at the old avatar until 保存.
+const pickedAvatar = ref(null);
+const droppedAvatar = ref(false);
+const avatarBusy = ref(false);
+const avatarError = ref("");
+const avatarInput = ref(null);
+
+/// Any picture is re-encoded to the protocol's ceiling (§3.5) as soon as it is
+/// picked: the reference caps at 256 KiB, so a phone photo would otherwise be
+/// refused after the user thinks they are done.
+async function onAvatarFile(event) {
+  const input = event?.target;
+  const file = input?.files?.[0];
+  if (input) input.value = "";
+  if (!file) return;
+  avatarBusy.value = true;
+  avatarError.value = "";
+  droppedAvatar.value = false;
+  try {
+    pickedAvatar.value = await prepareAvatar(file);
+  } catch (e) {
+    pickedAvatar.value = null;
+    avatarError.value = String(e?.message || e || "无法处理这张图片");
+    toast(avatarError.value, "error");
+  } finally {
+    avatarBusy.value = false;
+  }
+}
+
+function removeAvatar() {
+  pickedAvatar.value = null;
+  droppedAvatar.value = true;
+  avatarError.value = "";
+}
+
+function clearAvatarChoice() {
+  pickedAvatar.value = null;
+  droppedAvatar.value = false;
+  avatarError.value = "";
+}
 
 const card = ref("");
 const cardLoading = ref(false);
@@ -100,8 +145,29 @@ async function save() {
   if (profile.busy) return;
   profile.busy = true;
   profile.error = "";
+  avatarError.value = "";
+  // Upload first: `set_profile` only records the reference. An upload that
+  // reaches no access point leaves the old avatar in place — and the name is
+  // still saved, because losing a nickname edit to a picture problem would be
+  // the wrong trade.
+  let reference = droppedAvatar.value ? null : (state.identity?.avatar ?? null);
+  let uploaded = null;
+  if (pickedAvatar.value) {
+    try {
+      uploaded = await uploadAvatar(pickedAvatar.value);
+      reference = uploaded;
+    } catch (e) {
+      avatarError.value = String(e?.message || e || "头像上传失败");
+      toast(`头像上传失败，保留原头像：${avatarError.value}`, "error");
+      // Drop the preview so the profile shows the avatar that is still stored:
+      // a picture that never reached an access point is not what peers see.
+      pickedAvatar.value = null;
+    }
+  }
   try {
-    await saveProfile(profile.name, profile.bio);
+    await saveProfile(profile.name, profile.bio, reference);
+    if (uploaded) pickedAvatar.value = null;
+    droppedAvatar.value = false;
   } catch (e) {
     profile.error = String(e);
   } finally {
@@ -275,10 +341,52 @@ watch(
         <section v-if="state.settingsSection === 'profile'" class="settings-card">
           <h2>{{ T.sectionProfile }}</h2>
           <div class="profile-head">
-            <Avatar :name="profile.name || '我'" :seed="me.address || 'me'" :size="76" />
+            <img
+              v-if="pickedAvatar"
+              class="avatar-edit-preview"
+              :src="pickedAvatar.preview"
+              alt="新头像预览"
+            />
+            <Avatar
+              v-else
+              :name="profile.name || '我'"
+              :seed="me.address || 'me'"
+              :size="76"
+              :owner="me.address"
+              :object-hash="state.identity?.avatar?.object_hash_hex || ''"
+              :mime="state.identity?.avatar?.mime || ''"
+              :object-size="state.identity?.avatar?.size || 0"
+            />
             <div class="profile-avatar-actions">
-              <span class="muted small">头像暂未开放，先用昵称首字母。</span>
+              <button class="ghost small" :disabled="avatarBusy" @click="avatarInput?.click()">
+                {{ avatarBusy ? "处理中…" : pickedAvatar ? "更换图片" : "上传头像" }}
+              </button>
+              <button
+                v-if="pickedAvatar || droppedAvatar"
+                class="ghost small"
+                @click="clearAvatarChoice"
+              >
+                取消
+              </button>
+              <button
+                v-else-if="state.identity?.avatar"
+                class="ghost small"
+                @click="removeAvatar"
+              >
+                移除头像
+              </button>
+              <span class="muted small">PNG 或 JPEG，大图会自动缩小到 256 KB 以内。</span>
+              <span v-if="pickedAvatar" class="muted small">保存后生效。</span>
+              <span v-if="avatarError" class="danger-text small">{{ avatarError }}</span>
             </div>
+            <input
+              ref="avatarInput"
+              type="file"
+              accept="image/png,image/jpeg"
+              hidden
+              aria-hidden="true"
+              @change="onAvatarFile"
+            />
           </div>
 
           <label class="field">

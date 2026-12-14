@@ -902,19 +902,22 @@ fn file_label(path: &Path) -> String {
         .to_string()
 }
 
-/// Write the plaintext of one object beside the object store as a file the OS
-/// can open: `<media dir>/<hash>.<suffix>`.
+/// Write bytes beside the object store as a file the OS or the WebView can
+/// open: `<media dir>/<stem>.<suffix>`.
 ///
+/// The stem is the object hash for a message attachment or an avatar, and
+/// `room-<id>` for a local room label — the caller decides, since not every
+/// picture this shell shows is a content-addressed object.
 /// Written to a temporary name and renamed, so a half-written file is never
 /// handed to the opener.
 fn write_presentation_file(
     dir: &Path,
-    object: &[u8; 32],
+    stem: &str,
     mime: &str,
     bytes: &[u8],
 ) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("媒体目录不可用: {e}"))?;
-    let path = dir.join(format!("{}.{}", hex(object), media_extension(mime)));
+    let path = dir.join(format!("{stem}.{}", media_extension(mime)));
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(|e| format!("写入文件失败: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("写入文件失败: {e}"))?;
@@ -1022,7 +1025,7 @@ async fn media_local_path(
     let dir = state.data_dir.join("media");
     let path = submit(state.worker.clone(), move |c| {
         let bytes = c.fetch_media(&object).map_err(|e| e.to_string())?;
-        write_presentation_file(&dir, &object, &mime, &bytes)
+        write_presentation_file(&dir, &hex(&object), &mime, &bytes)
     })
     .await?;
 
@@ -1049,6 +1052,162 @@ async fn media_local_path(
     let target = target.into_path().map_err(|e| e.to_string())?;
     std::fs::copy(&path, &target).map_err(|e| format!("保存失败: {e}"))?;
     Ok(Some(target.to_string_lossy().into_owned()))
+}
+
+/// Largest avatar the protocol allows (§3.5): the profile's `avatar.size` and
+/// the object both cap at 256 KiB, so a bigger picture is refused here instead
+/// of producing a profile every peer would reject.
+const MAX_AVATAR_BYTES: u64 = ao_core::profile::MAX_AVATAR_BYTES;
+
+/// Read one avatar picture from either a picked file or a clipboard/base64
+/// payload, and refuse anything that is not a picture this build accepts.
+fn read_avatar_bytes(
+    path: Option<String>,
+    mime: Option<String>,
+    data: Option<String>,
+) -> Result<(Vec<u8>, String), String> {
+    let (bytes, mime) = match (path.as_deref(), data.as_deref()) {
+        (Some(path), _) if !path.is_empty() => {
+            let path = Path::new(path);
+            let meta = std::fs::metadata(path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+            if meta.len() > MAX_AVATAR_BYTES {
+                return Err(avatar_too_large(meta.len()));
+            }
+            let bytes = std::fs::read(path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+            let mime = mime.unwrap_or_else(|| mime_for_path(path));
+            (bytes, mime)
+        }
+        (_, Some(data)) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| format!("头像数据无法读取: {e}"))?;
+            if bytes.len() as u64 > MAX_AVATAR_BYTES {
+                return Err(avatar_too_large(bytes.len() as u64));
+            }
+            let mime = mime.ok_or_else(|| "头像没有类型".to_string())?;
+            (bytes, mime)
+        }
+        _ => return Err("没有选择头像图片".into()),
+    };
+    let mime: String = mime.split(';').next().unwrap_or("").trim().to_string();
+    if mime != "image/png" && mime != "image/jpeg" {
+        return Err("头像只支持 PNG 或 JPEG".into());
+    }
+    Ok((bytes, mime))
+}
+
+fn avatar_too_large(size: u64) -> String {
+    format!(
+        "头像 {:.0} KB，超过协议上限 {} KB",
+        size as f64 / 1024.0,
+        MAX_AVATAR_BYTES / 1024
+    )
+}
+
+/// Store one avatar object on this client's home access points and hand back
+/// the reference to write into the profile (§3.5).
+///
+/// The window asks for this before `set_profile`: the profile carries only the
+/// reference, so an upload that reaches no access point must not be written
+/// into it. No event is created — an avatar is display data, not a message.
+#[tauri::command]
+async fn upload_avatar(
+    state: State<'_, AppState>,
+    path: Option<String>,
+    mime: Option<String>,
+    data: Option<String>,
+) -> Result<AvatarView, String> {
+    let (bytes, mime) = read_avatar_bytes(path, mime, data)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        let avatar = c
+            .set_avatar(&bytes, &mime, now)
+            .map_err(|e| e.to_string())?;
+        Ok(AvatarView {
+            object_hash_hex: hex(&avatar.object_hash),
+            mime: avatar.mime,
+            size: avatar.size,
+        })
+    })
+    .await
+}
+
+/// Materialise one avatar as a picture the WebView can render.
+///
+/// `owner` is the identity whose profile carries the reference: this client for
+/// its own avatar, the contact's address for somebody else's. The bytes come
+/// from the local cache or from the owner's home access points, decrypted and
+/// checked against the reference before anything is written.
+#[tauri::command]
+async fn avatar_local_path(
+    state: State<'_, AppState>,
+    owner: String,
+    hash: String,
+    mime: String,
+    size: u64,
+) -> Result<Option<String>, String> {
+    let owner = ao_core::identity::parse_address(&owner).map_err(|e| e.to_string())?;
+    let object = key32(&hash)?;
+    let dir = state.data_dir.join("media");
+    let path = submit(state.worker.clone(), move |c| {
+        let avatar = ao_core::profile::Avatar {
+            object_hash: object,
+            mime: mime.clone(),
+            size,
+        };
+        let bytes = c.avatar_bytes(&owner, &avatar).map_err(|e| e.to_string())?;
+        write_presentation_file(&dir, &hex(&object), &mime, &bytes)
+    })
+    .await?;
+    Ok(Some(path))
+}
+
+/// Keep one locally chosen room avatar (§6.1 has no room avatar field).
+///
+/// The picture is copied beside the media cache and its path is remembered by
+/// the window's own preferences; it never reaches the treaty, an access point
+/// or another member. A room avatar is therefore a local label, exactly like
+/// this device's room note.
+#[tauri::command]
+async fn set_room_avatar(
+    state: State<'_, AppState>,
+    id: String,
+    path: Option<String>,
+    mime: Option<String>,
+    data: Option<String>,
+) -> Result<String, String> {
+    let room = key32(&id)?;
+    let (bytes, mime) = match (path.as_deref(), data.as_deref()) {
+        (Some(path), _) if !path.is_empty() => {
+            let path = Path::new(path);
+            let meta = std::fs::metadata(path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+            if meta.len() > MAX_MEDIA_BYTES {
+                return Err(too_large(meta.len()));
+            }
+            let bytes = std::fs::read(path).map_err(|e| format!("无法读取所选文件: {e}"))?;
+            let mime = mime.unwrap_or_else(|| mime_for_path(path));
+            (bytes, mime)
+        }
+        (_, Some(data)) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| format!("图片数据无法读取: {e}"))?;
+            if bytes.len() as u64 > MAX_MEDIA_BYTES {
+                return Err(too_large(bytes.len() as u64));
+            }
+            let mime = mime.ok_or_else(|| "图片没有类型".to_string())?;
+            (bytes, mime)
+        }
+        _ => return Err("没有选择图片".into()),
+    };
+    let mime: String = mime.split(';').next().unwrap_or("").trim().to_string();
+    if !mime.starts_with("image/") {
+        return Err("房间头像只支持图片".into());
+    }
+    let dir = state.data_dir.join("media");
+    // `room-` keeps a local label out of the content-addressed namespace: an
+    // object hash and a room id are both 32 bytes and must never look alike.
+    write_presentation_file(&dir, &format!("room-{}", hex(&room)), &mime, &bytes)
 }
 
 /// Open a file this shell materialised, with the OS default application.
@@ -3143,6 +3302,9 @@ fn main() {
             pick_media,
             send_media,
             media_local_path,
+            upload_avatar,
+            avatar_local_path,
+            set_room_avatar,
             open_local,
             open_url,
             add_member,

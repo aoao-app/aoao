@@ -11,6 +11,7 @@ import {
   listTime,
   makeInvite,
   openDialog,
+  pickRoomAvatar,
   prefs,
   rejectJoin,
   renameRoom,
@@ -31,6 +32,7 @@ const noteEl = ref(null);
 const inviteBusy = ref(false);
 const cardBusy = ref(false);
 const busyRequest = ref("");
+const avatarBusy = ref(false);
 const confirmLeave = ref(false);
 // Inline rename of the shared room name (§6.1 misc key 2). The revision is
 // owner-signed and travels as a policy event, so members see it on their next
@@ -177,6 +179,21 @@ function cancelNote() {
   noteDraft.value = "";
 }
 
+/// Room picture: a local label, like the note. The protocol has no room avatar
+/// field (§6.1), so the choice is copied into this device's media directory and
+/// only this device ever shows it.
+async function chooseRoomAvatar() {
+  if (!session.value || avatarBusy.value) return;
+  avatarBusy.value = true;
+  try {
+    await pickRoomAvatar(session.value.id);
+  } catch (e) {
+    toast(`设置房间头像失败：${e}`, "error");
+  } finally {
+    avatarBusy.value = false;
+  }
+}
+
 function toggleArchive() {
   const next = toggleArchiveRoom(session.value.id);
   toast(next ? "已归档" : "已取消归档");
@@ -221,7 +238,16 @@ async function doLeave() {
     >
       <template v-if="session">
         <header class="drawer-head">
-          <Avatar :name="session.name" :seed="session.id" :size="54" />
+          <Avatar
+            :name="session.name"
+            :seed="session.id"
+            :size="54"
+            :photo="session.photo || ''"
+            :owner="session.kind === 'contact' ? session.id : ''"
+            :object-hash="session.avatar?.object_hash_hex || ''"
+            :mime="session.avatar?.mime || ''"
+            :object-size="session.avatar?.size || 0"
+          />
           <div class="drawer-title">
             <h2>{{ session.name }}</h2>
             <p>{{ session.sub }}</p>
@@ -278,11 +304,32 @@ async function doLeave() {
             </section>
 
             <section class="drawer-section">
+              <div class="section-head">
+                <h3>房间头像</h3>
+                <button class="ghost small" :disabled="avatarBusy" @click="chooseRoomAvatar">
+                  {{ avatarBusy ? "处理中…" : session.photo ? "更换" : "设置" }}
+                </button>
+              </div>
+              <p class="muted small">
+                {{ session.photo ? "已设置，只显示在本机。" : "未设置，先用房间名首字。" }}
+              </p>
+              <p class="muted small">协议里没有房间头像，所以选了也只在这个设备上显示。</p>
+            </section>
+
+            <section class="drawer-section">
               <h3>{{ T.members }}</h3>
               <p v-if="state.drawer.loading && !treaty" class="muted small">正在加载…</p>
               <ul v-else-if="treaty" class="member-list">
                 <li v-for="m in treaty.members" :key="m.address" class="member-row">
-                  <Avatar :name="m.display_name || '成员'" :seed="m.address" :size="38" />
+                  <Avatar
+                    :name="m.display_name || '成员'"
+                    :seed="m.address"
+                    :size="38"
+                    :owner="m.address"
+                    :object-hash="m.avatar?.object_hash_hex || ''"
+                    :mime="m.avatar?.mime || ''"
+                    :object-size="m.avatar?.size || 0"
+                  />
                   <div class="member-meta">
                     <span class="member-name">
                       {{ m.display_name || "成员" }}

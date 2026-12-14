@@ -436,7 +436,16 @@ function resize() {
       <div class="drop-card">{{ T.dropHint }}</div>
     </div>
     <header class="chat-head">
-      <Avatar :name="session.name" :seed="session.id" :size="42" />
+      <Avatar
+        :name="session.name"
+        :seed="session.id"
+        :size="42"
+        :photo="session.photo || ''"
+        :owner="session.kind === 'contact' ? session.id : ''"
+        :object-hash="session.avatar?.object_hash_hex || ''"
+        :mime="session.avatar?.mime || ''"
+        :object-size="session.avatar?.size || 0"
+      />
       <div class="chat-title">
         <div class="chat-name">{{ session.name }}</div>
         <div class="chat-sub">{{ session.sub }}</div>

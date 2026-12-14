@@ -3,6 +3,7 @@ import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
 import { TYPING_HOLD_MS, TYPING_THROTTLE_MS } from "./typing.js";
 import { isOpenableUrl } from "./linkify.js";
 import { selectionText } from "./selection.js";
+import { avatarCacheKey, prepareAvatarFile } from "./avatar.js";
 
 /*
  * Single source of truth for the desktop surface.
@@ -46,6 +47,10 @@ export const prefs = reactive({
   mutedRooms: asObject(saved.mutedRooms),
   lastReadAt: asObject(saved.lastReadAt),
   archivedRooms: asObject(saved.archivedRooms),
+  // Room pictures this device chose. The protocol has no room avatar field
+  // (§6.1), so this is a local label like a room note: `room id -> file under
+  // the client's media directory`. Another member never sees it.
+  roomAvatars: asObject(saved.roomAvatars),
   // Event ids the user hid on this device. They live in prefs because "delete"
   // is a local-only action: the message still exists on the wire and at other
   // members, it must just not come back after a restart.
@@ -995,6 +1000,9 @@ export const sessions = computed(() => {
         unread: unreadCount("room", id),
         muted: Boolean(prefs.mutedRooms[id]),
         archived: Boolean(room.archived || prefs.archivedRooms[id]),
+        // §6.1 has no room avatar field: this is the picture this device chose,
+        // so a room keeps it across restarts without telling anybody.
+        photo: roomAvatarSrc(id),
         search: `${roomName(id)} ${roomNote(id)}`.toLowerCase(),
       };
     }),
@@ -1010,6 +1018,8 @@ export const sessions = computed(() => {
         unread: unreadCount("contact", id),
         muted: false,
         archived: false,
+        // The contact's own profile picture, carried by the card it handed over.
+        avatar: contact.avatar || null,
         search: `${contact.display_name || ""}`.toLowerCase(),
       };
     }),
@@ -1041,6 +1051,7 @@ export const activeSession = computed(() => {
       id,
       name: roomLabel(id),
       room,
+      photo: roomAvatarSrc(id),
       sub: `${room.members} 位成员`,
       archived: Boolean(room.archived || prefs.archivedRooms[id]),
     };
@@ -1053,6 +1064,7 @@ export const activeSession = computed(() => {
       id,
       name: contact.display_name || "联系人",
       contact,
+      avatar: contact.avatar || null,
       sub: "单聊",
       archived: false,
     };
@@ -1830,6 +1842,87 @@ export function mediaSrc(path) {
   return typeof convert === "function" ? convert(path) : path;
 }
 
+/* ---- avatars (§3.5) ---------------------------------------------------- */
+
+// One resolved picture per (owner, object hash). A failed read is not cached:
+// the owner's access point may simply be unreachable right now, and the next
+// render is allowed to try again.
+const avatarSrcs = new Map();
+const avatarJobs = new Map();
+
+/// URL for one avatar reference (`{object_hash_hex, mime, size}`) belonging to
+/// `owner`. Empty means "draw the initial instead" — missing, still loading, or
+/// unreadable all land there, so a broken picture never shows up as an icon.
+export async function avatarSrc(owner, avatar) {
+  const hash = String(avatar?.object_hash_hex || "");
+  const key = avatarCacheKey(owner, hash);
+  if (!key) return "";
+  const cached = avatarSrcs.get(key);
+  if (cached) return cached;
+  if (avatarJobs.has(key)) return avatarJobs.get(key);
+  const job = (async () => {
+    try {
+      const path = await call("avatar_local_path", {
+        owner,
+        hash,
+        mime: avatar?.mime || "",
+        size: Number(avatar?.size) || 0,
+      });
+      const src = mediaSrc(path);
+      if (src) avatarSrcs.set(key, src);
+      return src;
+    } catch (error) {
+      console.warn("[avatar] fetch failed", error);
+      return "";
+    } finally {
+      avatarJobs.delete(key);
+    }
+  })();
+  avatarJobs.set(key, job);
+  return job;
+}
+
+/// Re-encode a picked picture to the protocol's ceiling (§3.5) and keep it as a
+/// preview. Nothing is uploaded yet: the settings card shows this first.
+export async function prepareAvatar(file) {
+  return prepareAvatarFile(file);
+}
+
+/// Upload one prepared avatar and hand back the reference `saveProfile` writes.
+export async function uploadAvatar(prepared) {
+  if (!prepared?.data) throw new Error("没有可上传的头像");
+  const view = await call("upload_avatar", { data: prepared.data, mime: prepared.mime });
+  return {
+    object_hash_hex: String(view?.object_hash_hex || ""),
+    mime: String(view?.mime || prepared.mime || ""),
+    size: Number(view?.size || prepared.size || 0),
+  };
+}
+
+/// Local room picture (§6.1 has no room avatar field): ask the OS for an image,
+/// copy it beside the media cache, and remember the path on this device only.
+export async function pickRoomAvatar(roomId) {
+  const picked = await call("pick_media");
+  if (!picked) return "";
+  if (!String(picked.mime || "").startsWith("image/")) {
+    toast("房间头像只支持图片", "error");
+    return "";
+  }
+  const path = await call("set_room_avatar", {
+    id: roomId,
+    path: picked.path,
+    mime: picked.mime,
+  });
+  prefs.roomAvatars[roomId] = String(path || "");
+  savePrefs();
+  return prefs.roomAvatars[roomId];
+}
+
+/// Picture this device chose for one room, or empty when it has none.
+export function roomAvatarSrc(roomId) {
+  return mediaSrc(prefs.roomAvatars[roomId] || "");
+}
+
 export function retryMessage(message) {
   if (!message?.local) {
     return sendText(message?.text);
@@ -1854,22 +1947,26 @@ export async function retryOutbox() {
 
 /* ---- profile / card -------------------------------------------------- */
 
-export async function saveProfile(displayName, bio) {
+export async function saveProfile(displayName, bio, avatar) {
   const name = String(displayName || "").trim();
   if (!name) throw new Error("昵称不能为空");
-  const avatar = state.identity?.avatar ?? null;
+  // `undefined` keeps the avatar this device already has; `null` clears it.
+  const reference = avatar === undefined ? (state.identity?.avatar ?? null) : avatar;
   try {
     // `displayName`, not `display_name`: tauri's command macro maps each Rust
     // parameter to its lowerCamelCase key (default `argument_case: Camel`) and
     // deserializes arguments one key at a time, so the snake_case spelling is
     // never read.
-    await call("set_profile", { displayName: name, avatar });
+    await call("set_profile", { displayName: name, avatar: reference });
   } catch (error) {
     if (!isUnknownCommand(error)) throw error;
     // Compatibility with the older single-field command.
     await call("set_display_name", { name });
   }
-  if (state.identity) state.identity.display_name = name;
+  if (state.identity) {
+    state.identity.display_name = name;
+    state.identity.avatar = reference;
+  }
   prefs.bio = String(bio || "");
   savePrefs();
   toast("资料已更新");

@@ -197,7 +197,16 @@ onBeforeUnmount(() => {
         @click="open(row.kind, row.id)"
         @contextmenu="onSessionMenu($event, row)"
       >
-        <Avatar :name="row.name" :seed="row.id" :size="52" />
+        <Avatar
+          :name="row.name"
+          :seed="row.id"
+          :size="52"
+          :photo="row.photo || ''"
+          :owner="row.kind === 'contact' ? row.id : ''"
+          :object-hash="row.avatar?.object_hash_hex || ''"
+          :mime="row.avatar?.mime || ''"
+          :object-size="row.avatar?.size || 0"
+        />
         <span class="session-meta">
           <span class="session-line">
             <span class="session-name">{{ row.name }}</span>
@@ -214,7 +223,15 @@ onBeforeUnmount(() => {
 
     <div class="rail-foot">
       <button class="me" :aria-label="`${T.myProfile}：${meName}`" @click="openSettings('profile')">
-        <Avatar :name="meName" :seed="state.identity?.address || meName" :size="38" />
+        <Avatar
+          :name="meName"
+          :seed="state.identity?.address || meName"
+          :size="38"
+          :owner="state.identity?.address || ''"
+          :object-hash="state.identity?.avatar?.object_hash_hex || ''"
+          :mime="state.identity?.avatar?.mime || ''"
+          :object-size="state.identity?.avatar?.size || 0"
+        />
         <span class="me-meta">
           <span class="me-name">{{ meName }}</span>
           <span class="me-sub">{{ T.myProfile }}</span>

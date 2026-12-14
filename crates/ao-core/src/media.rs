@@ -209,6 +209,10 @@ impl Manifest {
 /// [`session_media_key`]).
 pub const MEDIA_KEY_LABEL: &str = "aoao media key";
 
+/// Label of the key that seals a profile avatar object (§3.5). See
+/// [`avatar_media_key`] for why an avatar's key is derived rather than wrapped.
+pub const AVATAR_KEY_LABEL: &str = "aoao avatar key";
+
 /// kind=0 payload map keys (§9.1). An event without key 1 is a text message
 /// and byte-compatible with the pre-media format, whose payload was the raw
 /// UTF-8 text.
@@ -441,6 +445,29 @@ pub fn session_media_key(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     hasher.update(MEDIA_KEY_LABEL.as_bytes());
     hasher.update(lo);
     hasher.update(hi);
+    *hasher.finalize().as_bytes()
+}
+
+/// Key that seals a profile avatar object (§3.5).
+///
+/// An avatar reference carries `object_hash`, `mime` and `size` only — there is
+/// no key_blob field — so the key cannot travel with the reference. It is
+/// derived instead from the owner's member key and the object hash, both of
+/// which the profile already carries: a reader holding the profile derives it,
+/// and one object can serve every contact without a second upload (an address
+/// keeps the first ciphertext it was given, §9.3, so per-recipient keys would
+/// fight over the same address).
+///
+/// This is obfuscation, not confidentiality, and §9.2 documents the same
+/// posture for `session_media_key`: the inputs are public values, so anything
+/// that can see them can derive the key. What it does buy is the §9.3 rule that
+/// a store only ever holds opaque bytes: an access point cannot read an avatar
+/// without a profile that names its owner.
+pub fn avatar_media_key(member: &[u8; 32], object_hash: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AVATAR_KEY_LABEL.as_bytes());
+    hasher.update(member);
+    hasher.update(object_hash);
     *hasher.finalize().as_bytes()
 }
 
@@ -718,5 +745,29 @@ mod tests {
         let b = [2u8; 32];
         assert_eq!(session_media_key(&a, &b), session_media_key(&b, &a));
         assert_eq!(session_media_key(&a, &a), session_media_key(&a, &a));
+    }
+
+    #[test]
+    fn avatar_media_key_binds_owner_and_object() {
+        let member = [7u8; 32];
+        let one = avatar_media_key(&member, &crate::object_hash(b"one"));
+        assert_eq!(one, avatar_media_key(&member, &crate::object_hash(b"one")));
+        // A different object under the same owner is a different key, so §9.2's
+        // "never seal two objects with one key" holds by construction.
+        assert_ne!(one, avatar_media_key(&member, &crate::object_hash(b"two")));
+        // And a different owner cannot open somebody else's avatar object.
+        assert_ne!(
+            one,
+            avatar_media_key(&[8u8; 32], &crate::object_hash(b"one"))
+        );
+        let mut nonce = [0u8; NONCE_LEN as usize];
+        nonce[0] = 9;
+        let sealed = seal_object(&one, b"avatar bytes", &nonce).unwrap();
+        assert_eq!(open_object(&one, &sealed).unwrap(), b"avatar bytes");
+        assert!(open_object(
+            &avatar_media_key(&[8u8; 32], &crate::object_hash(b"one")),
+            &sealed
+        )
+        .is_err());
     }
 }

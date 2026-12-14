@@ -1366,6 +1366,183 @@ impl Client {
         )))
     }
 
+    /// Upload this client's avatar object and return the reference to write
+    /// into the profile (§3.5).
+    ///
+    /// The bytes are sealed with [`media::avatar_media_key`]: a profile carries
+    /// no key, so every reader derives the same one. They go to this client's
+    /// own home access points, which a contact learns from the contact card —
+    /// one upload serves every contact, and the object is still there after a
+    /// local cache wipe.
+    ///
+    /// No event is written: an avatar is display data, not a log entry. An
+    /// upload that reaches no access point is an error, and the caller is
+    /// expected to keep the previous avatar (§3.5 replaces the profile
+    /// wholesale, so a half-applied one would strand every reader).
+    pub fn set_avatar(&mut self, bytes: &[u8], mime: &str, now: u64) -> Result<Avatar> {
+        let size = bytes.len() as u64;
+        if size > ao_core::profile::MAX_AVATAR_BYTES {
+            return Err(protocol(format!(
+                "avatar is {size} bytes, max {}",
+                ao_core::profile::MAX_AVATAR_BYTES
+            )));
+        }
+        let mime = mime.trim();
+        if mime.is_empty() {
+            return Err(protocol("avatar has no mime type"));
+        }
+        let targets = self.home_aps()?;
+        if targets.is_empty() {
+            return Err(ClientError::Media(
+                "avatar upload needs a home access point".into(),
+            ));
+        }
+
+        let object_hash = ao_core::object_hash(bytes);
+        // One object hash, one key: an address keeps the first ciphertext it
+        // was given, so a per-contact key would only serve the first contact.
+        let key = media::avatar_media_key(&self.member, &object_hash);
+        let mut nonce = [0u8; media::NONCE_LEN as usize];
+        self.random.fill(&mut nonce);
+        let ciphertext = media::seal_object(&key, bytes, &nonce).map_err(protocol)?;
+
+        let cert = self.device_cert(now)?;
+        let mut stored = 0usize;
+        let mut errors = Vec::new();
+        for hint in &targets {
+            let ep = Endpoint::from_hint(hint);
+            match self.transport.blob_put(
+                &ep,
+                &cert,
+                &BlobPut {
+                    object_hash,
+                    body: ciphertext.clone(),
+                },
+            ) {
+                Ok(()) => stored += 1,
+                Err(e) => errors.push(format!("{}: {e}", ep.label())),
+            }
+        }
+        if stored == 0 {
+            return Err(ClientError::Media(format!(
+                "avatar upload reached no access point ({})",
+                errors.join("; ")
+            )));
+        }
+
+        // The owner keeps its own plaintext: the avatar renders without a fetch
+        // and survives a restart even with every access point unreachable.
+        let path = self.objects.put(&object_hash, bytes)?;
+        let mime = mime.to_string();
+        match self.storage.media(&object_hash)? {
+            // A row written by a message fetch owns its own key; only the
+            // locator is ours to fill in.
+            Some(_) => self.storage.set_media_path(&object_hash, &path)?,
+            None => self.storage.put_media(&MediaRow {
+                object_hash,
+                size,
+                mime: mime.clone(),
+                key_blob: Vec::new(),
+                manifest: Vec::new(),
+                key: Some(key.to_vec()),
+                path: Some(path),
+            })?,
+        }
+        Ok(Avatar {
+            object_hash,
+            mime,
+            size,
+        })
+    }
+
+    /// Bytes of one avatar reference (§3.5): this device's cached plaintext,
+    /// else the object as stored on the owner's home access points.
+    ///
+    /// The owner's endpoints come from the contact card that carried the
+    /// profile; for this client's own avatar they are its current home access
+    /// points. Every answer is checked against `size` and `object_hash` before
+    /// it is cached or returned, so a source that answers with the wrong bytes
+    /// is dropped the same way §9.3 drops a bad media source.
+    pub fn avatar_bytes(&mut self, owner: &host::Key32, avatar: &Avatar) -> Result<Vec<u8>> {
+        if let Some(row) = self.storage.media(&avatar.object_hash)? {
+            if let Some(path) = &row.path {
+                if let Ok(Some(bytes)) = self.objects.get(path) {
+                    if bytes.len() as u64 == avatar.size
+                        && ao_core::object_hash(&bytes) == avatar.object_hash
+                    {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+        let endpoints = if owner == &self.member {
+            self.home_aps()?
+        } else {
+            self.contact(owner)?
+                .map(|c| c.card.home_ap_endpoints)
+                .ok_or_else(|| protocol("no contact card for the avatar owner"))?
+        };
+        let key = media::avatar_media_key(owner, &avatar.object_hash);
+        let cert = self.device_cert(self.clock.now())?;
+        let mut errors = Vec::new();
+        for hint in &endpoints {
+            let ep = Endpoint::from_hint(hint);
+            let ciphertext = match self.transport.blob_get(
+                &ep,
+                &cert,
+                &BlobGet {
+                    object_hash: avatar.object_hash,
+                },
+            ) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", ep.label()));
+                    continue;
+                }
+            };
+            let plaintext = match media::open_object(&key, &ciphertext) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(format!("{} decrypt: {e}", ep.label()));
+                    continue;
+                }
+            };
+            if plaintext.len() as u64 != avatar.size {
+                errors.push(format!(
+                    "{} size {} != {}",
+                    ep.label(),
+                    plaintext.len(),
+                    avatar.size
+                ));
+                continue;
+            }
+            if ao_core::object_hash(&plaintext) != avatar.object_hash {
+                errors.push(format!("{} hash mismatch", ep.label()));
+                continue;
+            }
+            let path = self.objects.put(&avatar.object_hash, &plaintext)?;
+            if self.storage.media(&avatar.object_hash)?.is_some() {
+                self.storage.set_media_path(&avatar.object_hash, &path)?;
+            } else {
+                self.storage.put_media(&MediaRow {
+                    object_hash: avatar.object_hash,
+                    size: avatar.size,
+                    mime: avatar.mime.clone(),
+                    key_blob: Vec::new(),
+                    manifest: Vec::new(),
+                    key: Some(key.to_vec()),
+                    path: Some(path),
+                })?;
+            }
+            return Ok(plaintext);
+        }
+        Err(ClientError::Media(format!(
+            "avatar {} is not available ({})",
+            hex(&avatar.object_hash),
+            errors.join("; ")
+        )))
+    }
+
     /// Wrap key for a room's current epoch, plus that epoch (§9.2). A room
     /// without MLS state (legacy plaintext room) falls back to a key both
     /// members derive from the room id, so the object stays opaque to the

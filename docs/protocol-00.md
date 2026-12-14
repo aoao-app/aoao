@@ -260,6 +260,21 @@
     2: uint,          ; size：MUST ≤ 256 KiB
   }
 
+  avatar 的对象走 §9 的媒体通道，但引用里没有 manifest 与 key_blob（只有
+  object_hash、mime、size），密钥无法随引用传输，故由 owner 的 member 公钥与
+  object_hash 确定性派生：
+
+    key = BLAKE3("aoao avatar key" || member || object_hash)
+
+  member 与 object_hash 都在 profile 里，读者据此派生密钥并解封；一个对象因此
+  只上传一次即可服务所有联系人——§9.3 的地址首写胜出，按收件人分别派生密钥会在
+  同一地址上互相冲突。派生输入都是公开值，性质同 §9.2 的单聊封装：只让对象存储
+  （含 OSS）看到不透明字节，不构成对能读到该 profile 的一方的保密。
+  上传 MUST 落到 owner 名片 home_ap_endpoints（§11.1）所列的接入点；取数方按该
+  列表逐个 BLOB_GET，取到后 MUST 校验 BLAKE3(明文) = object_hash 且长度 = size，
+  不符即丢弃该源。上传 MUST NOT 产生事件：头像是展示数据，不是日志条目，profile
+  的整体替换是它唯一的更新路径。
+
   org_claim = {
     0: pubkey,        ; org，须是条约 org 列表（§6.1）中的公钥
     1: tstr,          ; 显示用组织名

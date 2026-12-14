@@ -270,6 +270,19 @@ code,
   user-select: none;
 }
 
+/* A resolved picture fills the same round frame the initial used. */
+.avatar-photo {
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.avatar-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 /* ---- app shell ------------------------------------------------------- */
 
 /* Boot error page: the shell answered nothing, so there is no chat to show. */
@@ -1494,6 +1507,16 @@ code,
   flex-direction: column;
   gap: 6px;
   align-items: flex-start;
+}
+
+/* The picked-but-unsaved picture, drawn exactly like the saved one. */
+.avatar-edit-preview {
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  background: var(--panel-2);
 }
 
 .field {
