@@ -31,6 +31,7 @@ import {
   closeMenu,
   closeQuick,
   closeSettings,
+  exitSelect,
   localOnlyMode,
   needsOnboarding,
   openQuick,
@@ -109,6 +110,12 @@ function onKeydown(event) {
   }
   if (state.dialog) {
     closeDialog();
+    return;
+  }
+  // Selection mode sits inside the transcript: Esc drops the batch before it
+  // would close the drawer behind it.
+  if (state.selecting.active) {
+    exitSelect();
     return;
   }
   if (state.drawer.open) {

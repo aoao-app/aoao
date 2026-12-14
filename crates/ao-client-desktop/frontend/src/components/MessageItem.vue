@@ -1,21 +1,30 @@
 <script setup>
 import { computed, ref } from "vue";
 import {
+  beginSelect,
   copy,
   dismissMessage,
   displayNameOf,
   isMine,
+  isPinnedMessage,
+  isSelected,
   locateMessage,
   messageState,
   openDialog,
+  openExternal,
   openMenu,
+  pinMessage,
   retryMessage,
   startReply,
+  state,
   systemText,
   toast,
+  toggleSelected,
+  unpinMessage,
 } from "../store.js";
 import { T } from "../terms.js";
 import { canJump, forwardLine, quoteHead, quoteLine } from "../quote.js";
+import { linkify } from "../linkify.js";
 import { readState } from "../receipt.js";
 import Attachment from "./Attachment.vue";
 
@@ -46,7 +55,21 @@ const quoteName = computed(() => quoteHead(quote.value, displayNameOf));
 const quoteText = computed(() => quoteLine(quote.value));
 const forwardFrom = computed(() => forwardLine(props.message.forward_from));
 
+/// A body is remote input: only web links are turned into clickable runs, so a
+/// peer cannot hand any other scheme to the system browser.
+const bodyRuns = computed(() => linkify(props.message.text || ""));
+
+// Selection mode picks log rows; a bubble still in flight has no event id yet.
+const picking = computed(() => state.selecting.active);
+const picked = computed(() => picking.value && isSelected(props.message.event_id));
+
 function jumpToQuote() {
+  // While selecting, a click anywhere on the bubble picks the row instead of
+  // running the bubble's own actions.
+  if (picking.value) {
+    toggleSelected(props.message.event_id);
+    return;
+  }
   if (!canJump(quote.value)) return;
   locateMessage(quote.value.event_id);
 }
@@ -65,11 +88,23 @@ function openForward() {
     toast(T.forwardMediaUnsupported, "error");
     return;
   }
-  openDialog("forward", { message: props.message });
+  openDialog("forward", { messages: [props.message] });
+}
+
+const pinnedHere = computed(() => isPinnedMessage(props.message));
+
+function togglePin() {
+  if (pinnedHere.value) unpinMessage();
+  else pinMessage(props.message);
 }
 
 function menuEntries() {
   const rows = [{ label: "复制文本", run: () => copy(props.message.text || "") }];
+  // Selecting needs a log row too: a bubble still in flight has no event id to
+  // name in a batch.
+  if (props.message.event_id) {
+    rows.push({ label: T.menuSelect, run: () => beginSelect(props.message.event_id) });
+  }
   // A reply quotes a log row, so only rows that exist can be quoted: a bubble
   // still in flight has no (writer, seq) yet.
   if (props.message.event_writer) {
@@ -77,6 +112,9 @@ function menuEntries() {
   }
   rows.push({ label: T.menuForward, run: openForward });
   rows.push({ label: "查看详情", run: () => openDialog("message-info", { message: props.message }) });
+  if (props.message.event_id) {
+    rows.push({ label: pinnedHere.value ? T.pinClear : T.pinAdd, run: togglePin });
+  }
   if (mine.value) {
     rows.push({ separator: true });
     if (status.value === "failed") {
@@ -93,6 +131,7 @@ function showMenuAt(x, y) {
 
 function onContextMenu(event) {
   event.preventDefault();
+  if (picking.value) return;
   showMenuAt(event.clientX, event.clientY);
 }
 
@@ -100,6 +139,67 @@ function onFailClick(event) {
   event.preventDefault();
   const rect = event.currentTarget.getBoundingClientRect();
   showMenuAt(rect.left, rect.bottom + 4);
+}
+
+/// A click on the bubble while selecting toggles this row instead of running the
+/// bubble's normal actions.
+function onPick() {
+  if (suppressClick) {
+    suppressClick = false;
+    return;
+  }
+  if (!picking.value) return;
+  toggleSelected(props.message.event_id);
+}
+
+function openLink(href) {
+  if (picking.value) {
+    toggleSelected(props.message.event_id);
+    return;
+  }
+  void openExternal(href);
+}
+
+/*
+ * Long press is the touch half of 「选择」: pointer down starts the timer, any
+ * move or release cancels it. The click that follows a fired long press is
+ * swallowed so the row it just picked does not get toggled straight back off.
+ */
+const LONG_PRESS_MS = 500;
+let pressTimer = 0;
+let suppressClick = false;
+
+function clearPress() {
+  if (pressTimer) {
+    window.clearTimeout(pressTimer);
+    pressTimer = 0;
+  }
+}
+
+function onPointerDown(event) {
+  // Long press is the touch half of 「选择」; a mouse already has right-click, and
+  // holding the button over text is how a person starts a selection.
+  if (event.button !== 0 || picking.value || event.pointerType === "mouse") return;
+  clearPress();
+  pressTimer = window.setTimeout(() => {
+    pressTimer = 0;
+    suppressClick = true;
+    beginSelect(props.message.event_id);
+    // A long press has no click of its own to swallow if the finger lifts
+    // somewhere else; clear the guard so the next tap is not lost.
+    window.setTimeout(() => {
+      suppressClick = false;
+    }, 800);
+  }, LONG_PRESS_MS);
+}
+
+function onPointerUp() {
+  clearPress();
+}
+
+function onPointerLeave() {
+  clearPress();
+  suppressClick = false;
 }
 </script>
 
@@ -110,10 +210,16 @@ function onFailClick(event) {
     v-else
     ref="rootEl"
     class="msg"
-    :class="{ mine, grouped, failed: status === 'failed' }"
+    :class="{ mine, grouped, failed: status === 'failed', picking, picked }"
     :data-event-id="message.event_id"
     @contextmenu="onContextMenu"
+    @click="onPick"
+    @pointerdown="onPointerDown"
+    @pointerup="onPointerUp"
+    @pointercancel="onPointerLeave"
+    @pointerleave="onPointerLeave"
   >
+    <span v-if="picking && message.event_id" class="pick-box" :class="{ on: picked }" aria-hidden="true"></span>
     <div class="bubble">
       <div v-if="showName" class="msg-author">{{ author }}</div>
       <div v-if="message.forward_from" class="forward-from">{{ forwardFrom }}</div>
@@ -130,7 +236,20 @@ function onFailClick(event) {
         <div v-if="quoteText" class="quote-text">{{ quoteText }}</div>
       </div>
       <Attachment v-if="message.attachment" :message="message" />
-      <div v-if="message.text" class="msg-text">{{ message.text }}</div>
+      <div v-if="message.text" class="msg-text">
+        <template v-for="(run, index) in bodyRuns" :key="index">
+          <span v-if="run.type === 'text'">{{ run.text }}</span>
+          <span
+            v-else
+            class="msg-link"
+            role="link"
+            tabindex="0"
+            :title="run.href"
+            @click.stop="openLink(run.href)"
+            @keydown.enter.prevent="openLink(run.href)"
+          >{{ run.text }}</span>
+        </template>
+      </div>
       <div v-if="message.error && status === 'failed'" class="msg-error">{{ message.error }}</div>
       <div class="msg-meta">
         <template v-if="mine && status">

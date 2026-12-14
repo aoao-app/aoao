@@ -2470,3 +2470,190 @@ button:active:not(:disabled) {
   color: var(--text);
   background: var(--hover);
 }
+
+/*
+ * Pinned message bar: this device's own bookmark above the feed. A single line,
+ * cut with an ellipsis; the whole bar is the jump target and the ✕ unpins.
+ */
+.pinned-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.pinned-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pinned-title {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.pinned-text {
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pinned-main:hover .pinned-text {
+  color: var(--text);
+}
+
+.pinned-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pinned-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/*
+ * Links in a message body. Only web links are clickable, and the underline is
+ * what says so; the bubble keeps `white-space: pre-wrap`, so the surrounding
+ * text is untouched.
+ */
+.msg-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  word-break: break-all;
+}
+
+.msg.mine .msg-link {
+  color: #d8e8ff;
+}
+
+.msg-link:hover {
+  filter: brightness(1.15);
+}
+
+/* 「未读」 divider: one centred line, drawn once per open of the conversation. */
+.unread-divider {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 2px;
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.unread-divider::before,
+.unread-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+/* The floating way back to the first unread message. */
+.jump-unread {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel-2);
+  color: var(--accent);
+  font-size: 12px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  animation: fade-in 120ms ease-out;
+}
+
+.jump-unread:hover {
+  background: var(--hover);
+}
+
+/* Selection mode: the bubble stays a bubble, a picked row gets a ring, and the
+   checkbox is the only affordance outside it. */
+.msg.picking {
+  cursor: pointer;
+}
+
+.msg.picking .bubble :is(button, a, .msg-link) {
+  pointer-events: none;
+}
+
+.msg.picked .bubble {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.pick-box {
+  position: absolute;
+  top: 8px;
+  left: -26px;
+  width: 18px;
+  height: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.msg.mine .pick-box {
+  left: auto;
+  right: -26px;
+}
+
+.pick-box.on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.pick-box.on::after {
+  content: "✓";
+  display: block;
+  color: #0b1220;
+  font-size: 12px;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* The batch bar, where the composer would be: it counts and acts on picked rows. */
+.pick-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.pick-count {
+  flex: 1;
+  font-size: 12.5px;
+  color: var(--muted);
+}

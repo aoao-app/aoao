@@ -112,11 +112,34 @@ export const T = {
   forwardEmpty: "还没有可以转发到的会话。",
   forwardFrom: (name) => `转发自 ${name}`,
   forwardDone: (name) => `已转发到 ${name}`,
+  forwardPartial: (sent, skipped) => `已转发 ${sent} 条，${skipped} 条未转发`,
   forwardFailed: "没能转发出去",
   // Forwarding a media object would need the object key re-wrapped for the new
   // recipients; until that lands the action says so instead of sending an empty
   // bubble.
   forwardMediaUnsupported: "媒体消息暂不支持转发",
+  // Selection mode: a batch of rows picked for a copy or a forward. Nothing in
+  // the bar names a protocol object — it counts messages.
+  menuSelect: "选择",
+  selectCount: (n) => `已选 ${n} 条`,
+  selectCopy: "复制",
+  selectForward: "转发",
+  selectCancel: "取消",
+  selectCopied: (n) => `已复制 ${n} 条`,
+  selectCopyEmpty: "选中的消息没有可复制的文字",
+  // Pinning is this device's own bookmark; the bar only ever shows what this
+  // machine stored.
+  pinAdd: "置顶",
+  pinClear: "取消置顶",
+  pinnedTitle: "置顶消息",
+  pinnedDone: "已置顶",
+  unpinnedDone: "已取消置顶",
+  // The unread marker in the transcript and the button that jumps to it.
+  unreadDivider: "未读消息",
+  jumpUnread: "跳到未读",
+  // A link in a message body opens in the system browser. Only web links are
+  // clickable, so a message can never hand another scheme to the OS.
+  linkOpenFailed: "没能在浏览器中打开链接",
   // Media: a picture bubble or a file card. No protocol detail is named here;
   // the type label is the only format hint a person sees.
   attach: "发送图片或文件",

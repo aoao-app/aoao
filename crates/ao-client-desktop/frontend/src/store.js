@@ -1,6 +1,8 @@
 import { computed, reactive, shallowReactive, watch } from "vue";
 import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
 import { TYPING_HOLD_MS, TYPING_THROTTLE_MS } from "./typing.js";
+import { isOpenableUrl } from "./linkify.js";
+import { selectionText } from "./selection.js";
 
 /*
  * Single source of truth for the desktop surface.
@@ -64,6 +66,14 @@ export const prefs = reactive({
   // to the notification area and the client keeps receiving — the resident
   // notification-centre default.
   quitOnClose: saved.quitOnClose === true,
+  // Unsent composer text per conversation. A draft is not a message: it never
+  // leaves this device and must not look like one, so it lives here and not in
+  // the log.
+  drafts: asObject(saved.drafts),
+  // Pinned message per conversation: `{event_id, text, name, has_media, at}`.
+  // The protocol has no pin, so this is this device's own bookmark — another
+  // member never learns about it, and the bar is drawn from prefs only.
+  pinned: asObject(saved.pinned),
 });
 
 export function savePrefs() {
@@ -129,6 +139,14 @@ export const state = reactive({
   // the shell's `aoao://typing` event and cleared by the hold timer, so a lost
   // signal cannot leave the line on screen.
   typing: {},
+  // Selection mode over transcript rows: `ids` is an event-id map so a toggle
+  // is one property write. Purely local — a picked row is not a protocol
+  // object, it only feeds 「复制」 and 「转发」.
+  selecting: { active: false, ids: {} },
+  // The read mark this conversation had before it was opened, captured in
+  // `select()` before `markRead` moves it. The transcript places its 「未读」
+  // divider from this frozen value; it is never persisted.
+  unreadSince: 0,
 });
 
 /// When this surface started. Before the first maintenance pass completes there
@@ -1091,6 +1109,10 @@ export function select(kind, id) {
   state.replyTo = null;
   state.drawer.open = false;
   state.view = "chat";
+  // Capture the previous read mark first: 「未读」 is what arrived since the last
+  // time this conversation was open, and `markRead` is about to move it.
+  state.unreadSince = Number(prefs.lastReadAt[sessionKey(kind, id)] || 0);
+  exitSelect();
   markRead(kind, id);
   void loadMessages();
 }
@@ -1101,11 +1123,133 @@ export function closeSelection() {
   state.messagesFor = null;
   state.replyTo = null;
   state.drawer.open = false;
+  state.unreadSince = 0;
+  exitSelect();
 }
 
 function markRead(kind, id) {
   prefs.lastReadAt[sessionKey(kind, id)] = Math.floor(Date.now() / 1000);
   savePrefs();
+}
+
+/* ---- selection mode -------------------------------------------------- */
+
+/*
+ * Multi-select over the transcript. Right-click 「选择」 or a long press starts
+ * it, a click on a bubble toggles that bubble, and the bar at the bottom copies
+ * or forwards the batch. Nothing here touches the protocol: a picked row only
+ * names a log row this device already holds.
+ */
+
+export function beginSelect(eventId) {
+  const id = String(eventId || "");
+  state.selecting.active = true;
+  state.selecting.ids = id ? { [id]: true } : {};
+  closeMenu();
+}
+
+export function toggleSelected(eventId) {
+  const id = String(eventId || "");
+  if (!state.selecting.active || !id) return;
+  if (state.selecting.ids[id]) delete state.selecting.ids[id];
+  else state.selecting.ids[id] = true;
+}
+
+export function isSelected(eventId) {
+  const id = String(eventId || "");
+  return Boolean(id && state.selecting.ids[id]);
+}
+
+export function exitSelect() {
+  if (!state.selecting.active) return;
+  state.selecting.active = false;
+  state.selecting.ids = {};
+}
+
+/// Clipboard text of the batch, one message per line.
+export function copySelected(messages) {
+  const rows = (messages || []).filter(Boolean);
+  const text = selectionText(rows);
+  if (!text) {
+    toast(T.selectCopyEmpty, "error");
+    return false;
+  }
+  const count = rows.filter((row) => String(row.text || "").trim()).length;
+  void copy(text, T.selectCopied(count));
+  return true;
+}
+
+/* ---- drafts ---------------------------------------------------------- */
+
+/// Unsent text of one conversation, restored when it is reopened.
+export function draftFor(kind, id) {
+  if (!kind || !id) return "";
+  return String(prefs.drafts[sessionKey(kind, id)] || "");
+}
+
+/// Store (or drop, when empty) the draft. Whitespace-only text is not kept: an
+/// empty box and a box holding a space look the same, and the second one would
+/// keep a draft forever.
+export function saveDraft(kind, id, value) {
+  if (!kind || !id) return;
+  const key = sessionKey(kind, id);
+  const text = String(value ?? "");
+  if (text.trim()) prefs.drafts[key] = text;
+  else delete prefs.drafts[key];
+  savePrefs();
+}
+
+/// Sending clears the draft: the text is a message now, not unsent input.
+export function clearDraft(kind, id) {
+  if (!kind || !id) return;
+  const key = sessionKey(kind, id);
+  if (!prefs.drafts[key]) return;
+  delete prefs.drafts[key];
+  savePrefs();
+}
+
+/* ---- pinned message -------------------------------------------------- */
+
+/// The pinned row of one conversation, or null.
+export function pinnedFor(kind, id) {
+  if (!kind || !id) return null;
+  const row = prefs.pinned[sessionKey(kind, id)];
+  return row && row.event_id ? row : null;
+}
+
+/// Whether this bubble is the one pinned in the conversation on screen.
+export function isPinnedMessage(message) {
+  const row = pinnedFor(state.selection.kind, state.selection.id);
+  return Boolean(row && message && row.event_id === message.event_id);
+}
+
+/// Pin one row of the conversation on screen. Only rows that exist in the log
+/// can be pinned: the bar jumps to a `(writer, seq)` row, and a bubble still in
+/// flight has none yet.
+export function pinMessage(message) {
+  const { kind, id } = state.selection;
+  if (!kind || !id || !message?.event_id) return false;
+  prefs.pinned[sessionKey(kind, id)] = {
+    event_id: message.event_id,
+    text: String(message.text || ""),
+    name: displayNameOf(message.writer),
+    has_media: Boolean(message.attachment),
+    at: Date.now(),
+  };
+  savePrefs();
+  toast(T.pinnedDone);
+  return true;
+}
+
+export function unpinMessage() {
+  const { kind, id } = state.selection;
+  if (!kind || !id) return false;
+  const key = sessionKey(kind, id);
+  if (!prefs.pinned[key]) return false;
+  delete prefs.pinned[key];
+  savePrefs();
+  toast(T.unpinnedDone);
+  return true;
 }
 
 /*
@@ -1430,6 +1574,26 @@ export function locateMessage(eventId) {
   return true;
 }
 
+/// One forwarded copy: a new event this device signs, carrying the original text
+/// and the original author's display name. Returns whether the wire accepted it;
+/// the caller decides what to say about a failure.
+async function postForward(message, target) {
+  const from = displayNameOf(message.writer);
+  const out = await call("forward_message", {
+    kind: target.kind,
+    id: target.id,
+    text: message.text || "",
+    from,
+  });
+  return !(out.state === "failed" || out.accepted === 0);
+}
+
+function reloadIfForwardedHere(target) {
+  if (target.kind === state.selection.kind && target.id === state.selection.id) {
+    void loadMessages();
+  }
+}
+
 /// Forward one message into another conversation.
 ///
 /// A forward is a new event this device signs (§5.2 key 3): it carries the
@@ -1442,26 +1606,66 @@ export async function forwardMessage(message, target) {
     toast(T.forwardMediaUnsupported, "error");
     return false;
   }
-  const from = displayNameOf(message.writer);
   try {
-    const out = await call("forward_message", {
-      kind: target.kind,
-      id: target.id,
-      text: message.text || "",
-      from,
-    });
-    if (out.state === "failed" || out.accepted === 0) {
+    if (!(await postForward(message, target))) {
       toast(T.forwardFailed, "error");
       return false;
     }
     toast(T.forwardDone(target.name || T.forwardTitle));
-    if (target.kind === state.selection.kind && target.id === state.selection.id) {
-      void loadMessages();
-    }
+    reloadIfForwardedHere(target);
     return true;
   } catch (error) {
     console.warn("[forward] failed", error);
     toast(T.forwardFailed, "error");
+    return false;
+  }
+}
+
+/// Forward a batch picked in selection mode, one event per message and in the
+/// order they appear on screen. Media rows are skipped, not silently dropped:
+/// the toast counts what did not go out so the batch never looks complete when
+/// it is not.
+export async function forwardMany(messages, target) {
+  const rows = (messages || []).filter(Boolean);
+  if (!rows.length || !target?.kind || !target?.id) return false;
+  const sendable = rows.filter((message) => !message.attachment);
+  if (!sendable.length) {
+    toast(T.forwardMediaUnsupported, "error");
+    return false;
+  }
+  let sent = 0;
+  for (const message of sendable) {
+    try {
+      if (await postForward(message, target)) sent += 1;
+    } catch (error) {
+      console.warn("[forward] failed", error);
+    }
+  }
+  if (!sent) {
+    toast(T.forwardFailed, "error");
+    return false;
+  }
+  reloadIfForwardedHere(target);
+  const skipped = rows.length - sent;
+  if (skipped) toast(T.forwardPartial(sent, skipped), "error");
+  else toast(T.forwardDone(target.name || T.forwardTitle));
+  return true;
+}
+
+/// Open a link from a message body in the system browser.
+///
+/// The scheme is checked twice — here and in the shell — because a body is
+/// remote input: only `http`/`https` may reach the OS handler, and a failure is
+/// reported instead of pretending the browser opened.
+export async function openExternal(url) {
+  const target = String(url || "").trim();
+  if (!isOpenableUrl(target)) return false;
+  try {
+    await call("open_url", { url: target });
+    return true;
+  } catch (error) {
+    console.warn("[link] failed", error);
+    toast(T.linkOpenFailed, "error");
     return false;
   }
 }

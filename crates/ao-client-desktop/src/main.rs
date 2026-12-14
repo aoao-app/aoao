@@ -1067,6 +1067,22 @@ async fn open_local(state: State<'_, AppState>, path: String) -> Result<(), Stri
     tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|e| format!("无法打开文件: {e}"))
 }
 
+/// Open a web link from a message body in the system browser.
+///
+/// A body is remote input, so the scheme is decided here as well as in the
+/// window: only `http`/`https` reach the OS handler. Anything else (`file:`,
+/// `ms-settings:`, a custom protocol registered by some other program) is
+/// refused rather than handed to the shell on a peer's behalf.
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    let target = url.trim();
+    let lower = target.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("只能打开网页链接".into());
+    }
+    tauri_plugin_opener::open_url(target, None::<&str>).map_err(|e| format!("无法打开链接: {e}"))
+}
+
 #[tauri::command]
 async fn send_card(state: State<'_, AppState>, to: String) -> Result<SendView, String> {
     let member = ao_core::identity::parse_address(&to).map_err(|e| e.to_string())?;
@@ -3083,6 +3099,7 @@ fn main() {
             send_media,
             media_local_path,
             open_local,
+            open_url,
             add_member,
             remove_member,
             accept_invite,
