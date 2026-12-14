@@ -13,12 +13,12 @@ import Onboarding from "./components/Onboarding.vue";
 import QuickSwitch from "./components/QuickSwitch.vue";
 import RemoveMemberDialog from "./components/RemoveMemberDialog.vue";
 import RemoveServiceNodeDialog from "./components/RemoveServiceNodeDialog.vue";
+import SearchOverlay from "./components/SearchOverlay.vue";
 import SessionList from "./components/SessionList.vue";
 import SettingsPage from "./components/SettingsPage.vue";
 import Toast from "./components/Toast.vue";
 import { T } from "./terms.js";
 import {
-  focusSearch,
   installShellGuards,
   isSelectable,
   stepSession,
@@ -30,11 +30,13 @@ import {
   closeDrawer,
   closeMenu,
   closeQuick,
+  closeSearch,
   closeSettings,
   exitSelect,
   localOnlyMode,
   needsOnboarding,
   openQuick,
+  openSearch,
   openSettings,
   retryBoot,
   state,
@@ -80,7 +82,7 @@ function onKeydown(event) {
 
   if (mod && lower === "f") {
     event.preventDefault();
-    focusSearch();
+    openSearch();
     return;
   }
 
@@ -98,8 +100,12 @@ function onKeydown(event) {
   }
 
   if (key !== "Escape") return;
-  // Esc closes one layer at a time: menu, then switcher, then dialog, drawer,
-  // the new-session menu and finally the settings page.
+  // Esc closes one layer at a time: the search overlay is modal and sits above
+  // everything, so it goes first.
+  if (state.searchOpen) {
+    closeSearch();
+    return;
+  }
   if (ui.menu.open) {
     closeMenu();
     return;
@@ -185,6 +191,7 @@ onBeforeUnmount(() => {
     <ForwardDialog v-if="state.dialog === 'forward'" />
 
     <QuickSwitch v-if="ui.quickOpen" />
+    <SearchOverlay v-if="state.searchOpen" />
     <ContextMenu />
 
     <Toast />

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ao_client_core::host::{
-    Append, ContactRow, Error, EventRow, MediaRow, OutboxRow, Result, RoomDeviceRow, RoomRow,
-    Storage,
+    snippet, Append, ContactRow, Error, EventRow, MediaRow, MessageHit, MessageIndexRow, OutboxRow,
+    Result, RoomDeviceRow, RoomRow, SessionKind, Storage,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -112,6 +112,10 @@ const MIGRATIONS: &[&str] = &[
 
 pub struct SqliteClientStorage {
     conn: Mutex<Connection>,
+    /// Whether the trigram FTS index exists. Search falls back to a plain
+    /// substring scan when it does not (SQLite without FTS5, or an older build
+    /// without the trigram tokenizer) — the same rows, only slower.
+    fts: bool,
 }
 
 impl SqliteClientStorage {
@@ -143,14 +147,172 @@ impl SqliteClientStorage {
                 .map_err(db)?;
             tx.commit().map_err(db)?;
         }
+        let fts = Self::enable_search_index(&mut conn);
         Ok(Self {
             conn: Mutex::new(conn),
+            fts,
         })
+    }
+
+    /// Create the plain `message_index` table and the trigram FTS index over it
+    /// and the triggers that keep it in step. Returns false when this SQLite
+    /// build has no FTS5 or no trigram tokenizer; the plain table still answers
+    /// every query.
+    ///
+    /// Why this is not a migration: the index is a local, rebuildable cache of
+    /// text this device already holds, so it is installed idempotently on every
+    /// open instead of advancing `user_version` (which tracks the protocol-side
+    /// schema). A store written before search existed gains the table here, and
+    /// the core's backfill marker decides whether the log is replayed into it.
+    ///
+    /// Why trigram: `unicode61` tokenizes a Chinese run as one token, so only
+    /// prefix matches would work ("你好" would miss "世界" inside "你好世界").
+    /// Trigram indexes every 3-character sequence, which makes an arbitrary
+    /// substring a phrase match. Queries shorter than three characters cannot
+    /// use the index and are answered by a LIKE scan instead.
+    fn enable_search_index(conn: &mut Connection) -> bool {
+        if conn
+            .execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS message_index(
+                    kind       TEXT    NOT NULL, -- "room" | "contact"
+                    session_id BLOB    NOT NULL, -- room id or peer identity
+                    event_id   BLOB    NOT NULL UNIQUE,
+                    text       TEXT    NOT NULL,
+                    sent_at    INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS message_index_sent
+                    ON message_index(sent_at DESC);
+            "#,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let existing: Option<String> = match conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message_index_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(_) => return false,
+        };
+        let ddl = r#"
+            BEGIN;
+            CREATE VIRTUAL TABLE IF NOT EXISTS message_index_fts USING fts5(
+                text, kind UNINDEXED, session_id UNINDEXED, event_id UNINDEXED, sent_at UNINDEXED,
+                content = 'message_index', content_rowid = 'rowid', tokenize = 'trigram');
+            CREATE TRIGGER IF NOT EXISTS message_index_ai AFTER INSERT ON message_index BEGIN
+              INSERT INTO message_index_fts(rowid, text, kind, session_id, event_id, sent_at)
+              VALUES (new.rowid, new.text, new.kind, new.session_id, new.event_id, new.sent_at);
+            END;
+            CREATE TRIGGER IF NOT EXISTS message_index_ad AFTER DELETE ON message_index BEGIN
+              INSERT INTO message_index_fts(message_index_fts, rowid, text, kind, session_id, event_id, sent_at)
+              VALUES ('delete', old.rowid, old.text, old.kind, old.session_id, old.event_id, old.sent_at);
+            END;
+            COMMIT;
+        "#;
+        if conn.execute_batch(ddl).is_err() {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return false;
+        }
+        if existing.is_none() {
+            // Fresh index over rows the table already holds (a store written
+            // before search existed, or a first run).
+            if conn
+                .execute_batch("INSERT INTO message_index_fts(message_index_fts) VALUES('rebuild')")
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Longest query a search will run. A pasted document is not a search term, and
+/// a phrase that long only costs parse time.
+const SEARCH_QUERY_MAX_CHARS: usize = 128;
+
+/// Columns every search answer returns, before the snippet window is cut.
+type RawHit = (SessionKind, Key32, Key32, String, u64);
+
+/// Substring search through the trigram index: a quoted phrase of three or more
+/// characters is an exact substring under that tokenizer, case-insensitively.
+///
+/// The phrase is quoted so `%`, `_`, `*`, `-`, `AND` and `OR` stay literal, and
+/// an embedded double quote is doubled — the same semantics as the LIKE scan.
+fn search_indexed(conn: &Connection, query: &str, limit: usize) -> Result<Vec<RawHit>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.kind, m.session_id, m.event_id, m.text, m.sent_at
+             FROM message_index_fts JOIN message_index m ON m.rowid = message_index_fts.rowid
+             WHERE message_index_fts MATCH ?1
+             ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?2",
+        )
+        .map_err(db)?;
+    let rows = stmt
+        .query_map(params![fts_phrase(query), limit as i64], hit_row)
+        .map_err(db)?;
+    collect(rows)
+}
+
+/// Substring search with a LIKE scan over `message_index`. Used when the query
+/// is shorter than one trigram, or when this SQLite build has no trigram index.
+/// `%` and `_` are escaped, so typing them finds a message that contains them.
+fn search_scanned(conn: &Connection, query: &str, limit: usize) -> Result<Vec<RawHit>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT kind, session_id, event_id, text, sent_at FROM message_index
+             WHERE text LIKE ?1 ESCAPE '\\'
+             ORDER BY sent_at DESC, rowid DESC LIMIT ?2",
+        )
+        .map_err(db)?;
+    let rows = stmt
+        .query_map(params![like_pattern(query), limit as i64], hit_row)
+        .map_err(db)?;
+    collect(rows)
+}
+
+fn hit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawHit> {
+    let kind: String = r.get(0)?;
+    let session: Vec<u8> = r.get(1)?;
+    let event: Vec<u8> = r.get(2)?;
+    Ok((
+        // An unknown kind cannot come from this store; keeping the row visible
+        // as a direct hit beats dropping it.
+        SessionKind::from_wire(&kind).unwrap_or(SessionKind::Contact),
+        fixed32(&session)?,
+        fixed32(&event)?,
+        r.get(3)?,
+        r.get::<_, i64>(4)? as u64,
+    ))
+}
+
+/// `%query%` with the LIKE metacharacters escaped for `ESCAPE '\'`.
+fn like_pattern(query: &str) -> String {
+    let mut out = String::with_capacity(query.len() + 2);
+    out.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+/// A quoted FTS5 phrase: embedded quotes are doubled, everything else is text.
+fn fts_phrase(query: &str) -> String {
+    format!("\"{}\"", query.replace('"', "\"\""))
 }
 
 fn db(e: rusqlite::Error) -> Error {
@@ -276,12 +438,48 @@ impl Storage for SqliteClientStorage {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
+                // The id tie-break is what makes the first screen continuous
+                // with `direct_events_before`: one `pull` stamps a whole batch
+                // with the same `received_at`, so without it the boundary row
+                // sits inside the tie group and the next page repeats rows.
                 "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
-                 FROM events WHERE scope = X'' ORDER BY received_at DESC LIMIT ?1",
+                 FROM events WHERE scope = X''
+                 ORDER BY received_at DESC, id DESC LIMIT ?1",
             )
             .map_err(db)?;
         let rows = stmt
             .query_map(params![limit as i64], event_from_row)
+            .map_err(db)?;
+        collect(rows)
+    }
+
+    fn direct_events_before(
+        &self,
+        limit: usize,
+        before_received_at: u64,
+        before_id: &Key32,
+    ) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
+                 FROM events
+                 WHERE scope = X''
+                   AND (received_at < ?1 OR (received_at = ?1 AND id < ?2))
+                 ORDER BY received_at DESC, id DESC LIMIT ?3",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    // The initial cursor is u64::MAX; clamp it to the largest
+                    // INTEGER SQLite can compare instead of wrapping negative.
+                    before_received_at.min(i64::MAX as u64) as i64,
+                    before_id.as_slice(),
+                    limit as i64
+                ],
+                event_from_row,
+            )
             .map_err(db)?;
         collect(rows)
     }
@@ -431,6 +629,41 @@ impl Storage for SqliteClientStorage {
             .query_map(params![room_id.as_slice(), limit as i64], event_from_row)
             .map_err(db)?;
         collect(rows)
+    }
+
+    fn room_events_before(
+        &self,
+        room_id: &Key32,
+        limit: usize,
+        before_writer: &Key32,
+        before_seq: u64,
+    ) -> Result<Vec<EventRow>> {
+        let conn = self.lock();
+        // Walk backwards from the cursor so the page is the window that ends
+        // right before it, then hand it back in log order (ascending).
+        let mut stmt = conn
+            .prepare(
+                "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
+                 FROM events
+                 WHERE scope = ?1
+                   AND (writer < ?2 OR (writer = ?2 AND seq < ?3))
+                 ORDER BY writer DESC, seq DESC LIMIT ?4",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    room_id.as_slice(),
+                    before_writer.as_slice(),
+                    before_seq.min(i64::MAX as u64) as i64,
+                    limit as i64
+                ],
+                event_from_row,
+            )
+            .map_err(db)?;
+        let mut page = collect(rows)?;
+        page.reverse();
+        Ok(page)
     }
 
     fn room_log(&self, room_id: &Key32) -> Result<Vec<EventRow>> {
@@ -707,6 +940,58 @@ impl Storage for SqliteClientStorage {
             )
             .map_err(db)?;
         Ok(())
+    }
+
+    fn put_message_index(&self, row: &MessageIndexRow) -> Result<()> {
+        // INSERT OR REPLACE fires the delete trigger (dropping the stale FTS
+        // entry) before the insert trigger adds the new text, so re-indexing an
+        // event never leaves a duplicate hit.
+        self.lock()
+            .execute(
+                "INSERT OR REPLACE INTO message_index(kind, session_id, event_id, text, sent_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row.kind.as_str(),
+                    row.session_id.as_slice(),
+                    row.event_id.as_slice(),
+                    row.text.as_str(),
+                    row.sent_at as i64
+                ],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageHit>> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        // A query longer than any real message only costs parse time; keep the
+        // request bounded so a pasted document cannot turn into a giant phrase.
+        let query: String = query.chars().take(SEARCH_QUERY_MAX_CHARS).collect();
+        let conn = self.lock();
+        let rows = if self.fts && query.chars().count() >= 3 {
+            match search_indexed(&conn, &query, limit) {
+                Ok(rows) => rows,
+                // The trigram phrase could not be parsed (all punctuation, or
+                // a tokenizer limit): answer with the scan instead of failing.
+                Err(_) => search_scanned(&conn, &query, limit)?,
+            }
+        } else {
+            // Under three characters a trigram index cannot match; SQLite
+            // answers a LIKE pattern that short by scanning anyway.
+            search_scanned(&conn, &query, limit)?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(kind, session_id, event_id, text, sent_at)| MessageHit {
+                kind,
+                session_id,
+                event_id,
+                snippet: snippet(&text, &query),
+                sent_at,
+            })
+            .collect())
     }
 }
 

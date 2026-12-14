@@ -117,6 +117,101 @@ pub struct OutboxRow {
     pub room: Option<Key32>,
 }
 
+/// Which transcript a message hit belongs to. The store keeps the wire shape
+/// (`"room"` / `"contact"`) so a result row names the same session the surface
+/// selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    Room,
+    Contact,
+}
+
+impl SessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Room => "room",
+            SessionKind::Contact => "contact",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "room" => Some(SessionKind::Room),
+            "contact" => Some(SessionKind::Contact),
+            _ => None,
+        }
+    }
+}
+
+/// One message body indexed for local search: the plaintext a UI can match.
+/// Room bodies are stored sealed, so a row only exists once the client opened
+/// one; sealed rows it cannot open are never indexed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageIndexRow {
+    pub kind: SessionKind,
+    /// Room id for a room, the peer's identity for a direct conversation.
+    pub session_id: Key32,
+    pub event_id: Key32,
+    /// Plaintext body. A message whose body is empty (a media-only bubble) has
+    /// nothing to search and is not indexed.
+    pub text: String,
+    /// When this client learned the event; the search order, newest first.
+    pub sent_at: u64,
+}
+
+/// One search result: the session to switch to, the event to reveal, and a
+/// context line around the match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageHit {
+    pub kind: SessionKind,
+    pub session_id: Key32,
+    pub event_id: Key32,
+    pub snippet: String,
+    pub sent_at: u64,
+}
+
+/// One context window around the first match of `query` in `text`.
+///
+/// Matching is case-insensitive (ASCII folding, and general lowercasing for the
+/// rest) so it agrees with the SQLite `LIKE` the store falls back to. The window
+/// is expressed in characters, not bytes, and newlines become spaces so a
+/// result row stays one line.
+pub fn snippet(text: &str, query: &str) -> String {
+    const BEFORE: usize = 16;
+    const AFTER: usize = 24;
+    if query.is_empty() {
+        return String::new();
+    }
+    let lowered_text = text.to_lowercase();
+    let lowered_query = query.to_lowercase();
+    let chars: Vec<char> = text.chars().collect();
+    let start = match lowered_text.find(&lowered_query) {
+        Some(byte_at) => lowered_text[..byte_at].chars().count(),
+        // The store already matched this row; a miss here only means the
+        // case-folding changed character counts (rare). Show the head instead
+        // of failing the row.
+        None => 0,
+    };
+    let take = lowered_query.chars().count().max(1);
+    let begin = start.saturating_sub(BEFORE);
+    let end = (start + take + AFTER).min(chars.len());
+    let mut out = String::with_capacity(end - begin + 2);
+    if begin > 0 {
+        out.push('…');
+    }
+    for ch in &chars[begin..end] {
+        out.push(if matches!(ch, '\n' | '\r' | '\t') {
+            ' '
+        } else {
+            *ch
+        });
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
 /// One media object this client knows about (§9): the manifest identity, the
 /// wrapped object key it received with the message, and the local plaintext
 /// locator once fetched.
@@ -157,7 +252,31 @@ pub trait Storage: Send + Sync {
     fn writers(&self) -> Result<Vec<(Key32, u64)>>;
 
     /// Most recently received events across the direct log, newest first.
+    ///
+    /// Rows are ordered by `(received_at, id)` descending — the same order
+    /// [`Storage::direct_events_before`] pages in — so the last row of this
+    /// window is a valid cursor and the initial cursor `(u64::MAX, [0xff; 32])`
+    /// returns this same page. One pull stamps every event it absorbs with the
+    /// same `received_at`, so ties are the normal case and the id tie-break is
+    /// what keeps paging exact.
     fn recent_events(&self, limit: usize) -> Result<Vec<EventRow>>;
+
+    /// One page of the direct log older than the cursor
+    /// `(before_received_at, before_id)`, still newest first.
+    ///
+    /// Rows are ordered by `(received_at, id)` descending; a row is returned
+    /// only when that pair sorts strictly below the cursor, so a page never
+    /// repeats the row it was anchored on. Continue with the last row of the
+    /// returned page as the new cursor, and stop on an empty page. The initial
+    /// cursor is `(u64::MAX, [0xff; 32])`, which sorts after every stored row:
+    /// this is the same window [`Storage::recent_events`] returns. The cursor
+    /// columns live on the event row itself, so paging needs no extra table.
+    fn direct_events_before(
+        &self,
+        limit: usize,
+        before_received_at: u64,
+        before_id: &Key32,
+    ) -> Result<Vec<EventRow>>;
 
     // ---- contacts and sessions -----------------------------------------
 
@@ -179,6 +298,27 @@ pub trait Storage: Send + Sync {
 
     /// Room events in (writer, seq) order; `limit` caps one pull.
     fn room_events(&self, room_id: &Key32, limit: usize) -> Result<Vec<EventRow>>;
+
+    /// One page of one room log older than the cursor
+    /// `(before_writer, before_seq)`, returned in ascending `(writer, seq)`
+    /// order like [`Storage::room_events`].
+    ///
+    /// The page holds the `limit` rows immediately preceding the cursor in
+    /// `(writer, seq)` order: a row qualifies when its pair sorts strictly
+    /// below the cursor. Continue with the first row of the returned page as
+    /// the new cursor, and stop on an empty page. The initial cursor is
+    /// `([0xff; 32], u64::MAX)`, which sorts after every stored row.
+    ///
+    /// This is the raw per-writer log order; a transcript pages in causal
+    /// order instead (§16 G10), and reuse here is for raw-log walks such as
+    /// unread marking or a local index scan.
+    fn room_events_before(
+        &self,
+        room_id: &Key32,
+        limit: usize,
+        before_writer: &Key32,
+        before_seq: u64,
+    ) -> Result<Vec<EventRow>>;
 
     /// Every event of one room log in (writer, seq) order, uncapped.
     ///
@@ -243,6 +383,18 @@ pub trait Storage: Send + Sync {
 
     /// Point one media row at its plaintext locator after a successful fetch.
     fn set_media_path(&self, object_hash: &Key32, path: &str) -> Result<()>;
+
+    // ---- local message search -------------------------------------------
+
+    /// Index one opened message body. Idempotent per `event_id`: a re-delivery
+    /// or a repeated backfill replaces the row instead of duplicating it.
+    fn put_message_index(&self, row: &MessageIndexRow) -> Result<()>;
+
+    /// Substring search over indexed bodies, newest first. `query` is matched
+    /// literally (`%` and `_` are not wildcards); an empty query returns
+    /// nothing. Backends may use FTS but must keep the substring semantics, so
+    /// "你好" matches "你好世界" and a short ASCII query matches inside a word.
+    fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageHit>>;
 }
 
 /// Secret storage. The core asks for 32-byte seeds and constructs its own

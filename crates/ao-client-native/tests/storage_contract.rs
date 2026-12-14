@@ -1,8 +1,13 @@
 //! Contract tests for the client SQLite store: append-only semantics, gaps,
 //! forks, idempotency, outbox and rooms.
 
-use ao_client_core::host::{Append, EventRow, MediaRow, RoomDeviceRow, RoomRow, Storage};
+use ao_client_core::host::{
+    Append, EventRow, Key32, MediaRow, MessageIndexRow, RoomDeviceRow, RoomRow, SessionKind,
+    Storage,
+};
 use ao_client_native::SqliteClientStorage;
+use std::collections::HashSet;
+
 use rusqlite::{params, Connection};
 
 fn hex(bytes: &[u8]) -> String {
@@ -323,6 +328,7 @@ fn v2_database_gains_the_media_table() {
         conn.pragma_update(None, "user_version", 2).unwrap();
     }
     let s = SqliteClientStorage::open(&path).unwrap();
+    // Migrations run up to the current schema, not just the one under test.
     assert_eq!(s.schema_version().unwrap(), 4);
     s.put_media(&MediaRow {
         object_hash: [0x44; 32],
@@ -409,4 +415,308 @@ fn device_rows_survive_reopen_and_never_step_back() {
     assert_eq!(rows[0].hint, None);
     assert_eq!(rows[0].key_package.as_deref(), Some(&b"kp2"[..]));
     assert!(s.room_device_rows(&[0x3d; 32]).unwrap().is_empty());
+}
+
+/// Cursor sorts after every stored row, so the first page starts at the end.
+const NEWEST: (u64, [u8; 32]) = (u64::MAX, [0xff; 32]);
+const LAST_WRITER_SEQ: ([u8; 32], u64) = ([0xff; 32], u64::MAX);
+
+fn direct_row(seq: u64, received_at: u64) -> EventRow {
+    EventRow {
+        writer: [1; 32],
+        seq,
+        id: {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&seq.to_be_bytes());
+            id
+        },
+        kind: 0,
+        room: None,
+        raw: vec![],
+        received_at,
+        client_time: received_at as i64,
+    }
+}
+
+#[test]
+fn direct_pages_walk_back_to_the_oldest_row() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let total = 500u64;
+    for seq in 0..total {
+        // Two events share a timestamp, so paging has to fall back to the id
+        // tie-break or a page boundary would drop one of the pair.
+        s.put_event(&direct_row(seq, 1_700_000_000 + seq / 2))
+            .unwrap();
+    }
+
+    let mut seen: Vec<u64> = Vec::new();
+    let mut cursor = NEWEST;
+    loop {
+        let page = s.direct_events_before(37, cursor.0, &cursor.1).unwrap();
+        assert!(page.len() <= 37, "a page must respect its limit");
+        if page.is_empty() {
+            break;
+        }
+        seen.extend(page.iter().map(|row| row.seq));
+        let last = page.last().unwrap();
+        cursor = (last.received_at, last.id);
+    }
+
+    // Newest first, strictly descending by (received_at, id): nothing repeats
+    // and nothing is skipped.
+    assert_eq!(seen.len() as u64, total);
+    assert_eq!(seen.first(), Some(&(total - 1)));
+    assert_eq!(seen.last(), Some(&0));
+    assert!(seen.windows(2).all(|pair| pair[0] > pair[1]));
+    let unique: HashSet<u64> = seen.iter().copied().collect();
+    assert_eq!(unique.len() as u64, total);
+}
+
+/// The transcript's first screen and every later page have to walk one order.
+/// `recent_events` seeds the window and `direct_events_before` continues from
+/// its last row, but one `pull` stamps a whole batch with the same
+/// `received_at`, so ties are the normal case. Without the id tie-break the
+/// first screen's boundary row sits inside the tie group and the next page
+/// answers with rows already on screen: `loadEarlier` sees nothing new, turns
+/// `has_more` off and the transcript ends at one page — the 200-row cap this
+/// card removes, moved from `LIMIT` into the cursor.
+#[test]
+fn first_screen_and_older_pages_walk_one_order_across_received_at_ties() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let total = 600u64;
+    // One arrival second for the whole log: exactly what a single pull writes.
+    for seq in 0..total {
+        s.put_event(&direct_row(seq, 1_700_000_000)).unwrap();
+    }
+
+    let page = 200usize;
+    let first = s.recent_events(page).unwrap();
+    assert_eq!(first.len(), page);
+    // Every row shares received_at, so the id tie-break alone has to order the
+    // page strictly.
+    assert!(first.windows(2).all(|pair| pair[0].id > pair[1].id));
+
+    // The shell continues with the last row of the first screen, not with the
+    // abstract newest cursor: that boundary is where the tie-hole lived.
+    let mut seen: Vec<u64> = first.iter().map(|row| row.seq).collect();
+    let mut cursor = (first[page - 1].received_at, first[page - 1].id);
+    loop {
+        let next = s.direct_events_before(page, cursor.0, &cursor.1).unwrap();
+        assert!(next.len() <= page, "a page must respect its limit");
+        if next.is_empty() {
+            break;
+        }
+        seen.extend(next.iter().map(|row| row.seq));
+        let last = next.last().unwrap();
+        cursor = (last.received_at, last.id);
+    }
+
+    // Newest first, strictly descending: nothing repeats, nothing is skipped.
+    assert_eq!(seen.len() as u64, total);
+    assert_eq!(seen.first(), Some(&(total - 1)));
+    assert_eq!(seen.last(), Some(&0));
+    assert!(seen.windows(2).all(|pair| pair[0] > pair[1]));
+    let unique: HashSet<u64> = seen.iter().copied().collect();
+    assert_eq!(unique.len() as u64, total);
+}
+
+#[test]
+fn direct_cursor_handles_empty_and_exactly_one_page() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    assert!(s
+        .direct_events_before(10, NEWEST.0, &NEWEST.1)
+        .unwrap()
+        .is_empty());
+
+    for seq in 0..200u64 {
+        s.put_event(&direct_row(seq, 1_700_000_000 + seq)).unwrap();
+    }
+    let page = s.direct_events_before(200, NEWEST.0, &NEWEST.1).unwrap();
+    assert_eq!(page.len(), 200);
+    let last = page.last().unwrap();
+    assert_eq!(last.seq, 0);
+    // Exactly 200 rows: nothing sits behind the oldest row.
+    assert!(s
+        .direct_events_before(200, last.received_at, &last.id)
+        .unwrap()
+        .is_empty());
+    // A cursor in the middle also ends cleanly: page[100] is the 101st newest
+    // row, so 99 rows sit below it.
+    let middle = &page[100];
+    assert_eq!(
+        s.direct_events_before(200, middle.received_at, &middle.id)
+            .unwrap()
+            .len(),
+        99
+    );
+}
+
+#[test]
+fn room_pages_walk_back_in_log_order() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let room = [0x6b; 32];
+    let total = 500u64;
+    // Two writers, 250 events each: the (writer, seq) order is not the arrival
+    // order, so a page must not assume the two are the same.
+    for seq in 0..total / 2 {
+        let mut a = row(0x21, seq, 0, Some(room));
+        a.id[..8].copy_from_slice(&seq.to_be_bytes());
+        a.received_at = 1_700_000_000 + seq;
+        s.put_event(&a).unwrap();
+        let mut b = row(0x22, seq, 0, Some(room));
+        b.id[..8].copy_from_slice(&(seq + 1).to_be_bytes());
+        b.received_at = 1_700_000_100 + seq;
+        s.put_event(&b).unwrap();
+    }
+
+    let mut pages: Vec<Vec<EventRow>> = Vec::new();
+    let mut cursor = LAST_WRITER_SEQ;
+    loop {
+        let page = s
+            .room_events_before(&room, 37, &cursor.0, cursor.1)
+            .unwrap();
+        assert!(page.len() <= 37);
+        if page.is_empty() {
+            break;
+        }
+        // The page is in log order and ends right before the cursor.
+        assert!(page
+            .windows(2)
+            .all(|pair| (pair[0].writer, pair[0].seq) < (pair[1].writer, pair[1].seq)));
+        let first = page.first().unwrap();
+        cursor = (first.writer, first.seq);
+        pages.push(page);
+    }
+
+    // Assembling the pages backwards must reproduce the whole log: same rows,
+    // same order, no duplicates and no holes.
+    let mut flat: Vec<(Key32, u64)> = Vec::new();
+    for page in pages.iter().rev() {
+        flat.extend(page.iter().map(|row| (row.writer, row.seq)));
+    }
+    let expected: Vec<(Key32, u64)> = s
+        .room_log(&room)
+        .unwrap()
+        .iter()
+        .map(|row| (row.writer, row.seq))
+        .collect();
+    assert_eq!(flat, expected);
+    assert_eq!(flat.len() as u64, total);
+    let unique: HashSet<(Key32, u64)> = flat.iter().copied().collect();
+    assert_eq!(unique.len() as u64, total);
+}
+
+#[test]
+fn room_cursor_handles_empty_and_exactly_one_page() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let room = [0x7b; 32];
+    assert!(s
+        .room_events_before(&room, 10, &LAST_WRITER_SEQ.0, LAST_WRITER_SEQ.1)
+        .unwrap()
+        .is_empty());
+
+    for seq in 0..200u64 {
+        let mut event = row(0x31, seq, 0, Some(room));
+        event.id[..8].copy_from_slice(&seq.to_be_bytes());
+        s.put_event(&event).unwrap();
+    }
+    let page = s
+        .room_events_before(&room, 200, &LAST_WRITER_SEQ.0, LAST_WRITER_SEQ.1)
+        .unwrap();
+    assert_eq!(page.len(), 200);
+    let first = page.first().unwrap();
+    assert_eq!(first.seq, 0);
+    assert!(s
+        .room_events_before(&room, 200, &first.writer, first.seq)
+        .unwrap()
+        .is_empty());
+}
+
+/* ---- local message search ------------------------------------------- */
+
+fn index(s: &SqliteClientStorage, event: u8, text: &str, at: u64) {
+    s.put_message_index(&MessageIndexRow {
+        kind: SessionKind::Room,
+        session_id: [9u8; 32],
+        event_id: [event; 32],
+        text: text.to_string(),
+        sent_at: at,
+    })
+    .unwrap();
+}
+
+#[test]
+fn message_search_matches_substrings_case_and_literals() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    index(&s, 1, "你好世界，今天天气不错", 100);
+    index(&s, 2, "Hello World from Rust", 200);
+    index(&s, 3, "100%_done and quote\"inside", 300);
+
+    // Two Chinese characters are shorter than one trigram: that path is the
+    // LIKE scan. Four characters go through the trigram phrase.
+    let hits = s.search_messages("你好", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].event_id, [1u8; 32]);
+    assert!(
+        hits[0].snippet.contains("你好世界"),
+        "{:?}",
+        hits[0].snippet
+    );
+
+    // A substring in the middle of a Chinese run, not a prefix.
+    assert_eq!(s.search_messages("世界", 10).unwrap().len(), 1);
+    assert_eq!(s.search_messages("天气不错", 10).unwrap().len(), 1);
+
+    // ASCII phrases are case-insensitive on both paths.
+    assert_eq!(s.search_messages("ello wor", 10).unwrap().len(), 1);
+    assert_eq!(s.search_messages("HELLO", 10).unwrap().len(), 1);
+
+    // LIKE metacharacters are literal text in the corpus.
+    let pct: Vec<u8> = s
+        .search_messages("100%_done", 10)
+        .unwrap()
+        .iter()
+        .map(|h| h.event_id[0])
+        .collect();
+    assert_eq!(pct, vec![3]);
+    assert_eq!(s.search_messages("%", 10).unwrap().len(), 1);
+    assert_eq!(s.search_messages("_done", 10).unwrap().len(), 1);
+    assert_eq!(s.search_messages("\"inside", 10).unwrap().len(), 1);
+
+    // Newest first, and an empty or blank query returns nothing at all.
+    let order: Vec<u8> = s
+        .search_messages("o", 10)
+        .unwrap()
+        .iter()
+        .map(|h| h.event_id[0])
+        .collect();
+    assert_eq!(order, vec![3, 2]);
+    assert!(s.search_messages("", 10).unwrap().is_empty());
+    assert!(s.search_messages("   ", 10).unwrap().is_empty());
+    // A query far longer than any message is bounded, not an error.
+    let long = "x".repeat(400);
+    assert!(s.search_messages(&long, 10).unwrap().is_empty());
+}
+
+#[test]
+fn message_index_is_idempotent_per_event() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    index(&s, 1, "你好世界", 100);
+    assert_eq!(s.search_messages("你好", 10).unwrap().len(), 1);
+    // Re-indexing the same event replaces its text instead of adding a row.
+    index(&s, 1, "改名之后的内容", 100);
+    assert!(s.search_messages("你好", 10).unwrap().is_empty());
+    assert_eq!(s.search_messages("改名之后", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn snippet_shows_the_match_with_elision() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let text = format!("{}目标词{}", "前".repeat(40), "后".repeat(40));
+    index(&s, 1, &text, 100);
+    let hits = s.search_messages("目标词", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.starts_with('…'), "{}", hits[0].snippet);
+    assert!(hits[0].snippet.ends_with('…'), "{}", hits[0].snippet);
+    assert!(hits[0].snippet.contains("目标词"));
 }

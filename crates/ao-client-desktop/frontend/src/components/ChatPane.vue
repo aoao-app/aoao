@@ -14,6 +14,7 @@ import {
   exitSelect,
   isMine,
   isSelected,
+  loadEarlier,
   locateMessage,
   noteTyping,
   openDialog,
@@ -41,6 +42,13 @@ const inputEl = ref(null);
 const text = ref("");
 const showJump = ref(false);
 const swap = ref(false);
+// Event id of the message a search hit just revealed; its bubble flashes until
+// the timer clears it.
+const highlighted = ref("");
+let highlightTimer = 0;
+/// Long enough to notice after the scroll stops: the outline holds for the
+/// first 60% of the 1.8 s animation, then fades out.
+const HIGHLIGHT_MS = 1800;
 // True while a file from the OS is over the window: the messages area shows
 // where a drop will land.
 const dragging = ref(false);
@@ -55,7 +63,9 @@ const combined = computed(() => {
   );
   // Order by when the author wrote the message (`sent_at`), not by arrival or
   // per-writer `seq`: two senders interleave correctly only on the sender
-  // clock (see `../order.js`).
+  // clock (see `../order.js`). Room rows carry `sent_at` from the core (the
+  // sender's `client_time`), so a loaded page joins the order the live window
+  // already shows instead of the dict order a per-writer counter would give.
   return sortMessages(
     [...state.messages, ...local].filter(
       (message) => !state.hiddenEvents[message.event_id],
@@ -297,6 +307,33 @@ watch(
   },
 );
 
+/// Reveal one message: scroll it into view and flash it. The store has already
+/// paged the transcript until the row is loaded (`jumpToHit`), so a missing
+/// node here only means a still-unpainted page — one extra frame covers it.
+async function revealMessage(eventId) {
+  const el = listEl.value;
+  if (!el || !eventId) return;
+  let node = el.querySelector(`[data-event-id="${eventId}"]`);
+  if (!node) {
+    await nextTick();
+    node = el.querySelector(`[data-event-id="${eventId}"]`);
+  }
+  if (!node) return;
+  node.scrollIntoView({ block: "center" });
+  highlighted.value = eventId;
+  window.clearTimeout(highlightTimer);
+  highlightTimer = window.setTimeout(() => {
+    if (highlighted.value === eventId) highlighted.value = "";
+  }, HIGHLIGHT_MS);
+}
+
+watch(
+  () => state.locate,
+  (target) => {
+    if (target?.event_id) void revealMessage(target.event_id);
+  },
+);
+
 let unregisterComposer = null;
 onMounted(() => {
   unregisterComposer = registerComposerFocus(() => {
@@ -306,6 +343,7 @@ onMounted(() => {
   void listenDrops();
 });
 onBeforeUnmount(() => {
+  window.clearTimeout(highlightTimer);
   // Leaving the chat stops our own hint instead of letting it linger, and keeps
   // whatever was half-typed as a draft.
   stopTyping();
@@ -364,10 +402,40 @@ function onPaste(event) {
   nextTick(scrollToBottom);
 }
 
+/// How close to the top (pixels) the reader must scroll before one older page
+/// is fetched. One page is a local read, so a shallow trigger keeps scrolling
+/// smooth without prefetching the whole log.
+const EARLIER_TRIGGER = 200;
+
+let earlierInFlight = false;
+
+async function maybeLoadEarlier() {
+  const el = listEl.value;
+  if (!el || earlierInFlight) return;
+  if (!state.messagesHasMore || state.loadingEarlier) return;
+  if (el.scrollTop > EARLIER_TRIGGER) return;
+  earlierInFlight = true;
+  const beforeHeight = el.scrollHeight;
+  const beforeTop = el.scrollTop;
+  try {
+    const added = await loadEarlier();
+    if (added > 0) {
+      await nextTick();
+      // Hold the reader's place: the inserted page grew the content above the
+      // viewport, so scroll by exactly that much instead of jumping to a
+      // message index.
+      el.scrollTop = beforeTop + (el.scrollHeight - beforeHeight);
+    }
+  } finally {
+    earlierInFlight = false;
+  }
+}
+
 function onScroll() {
   const el = listEl.value;
   if (!el) return;
   showJump.value = el.scrollHeight - el.scrollTop - el.clientHeight > 300;
+  void maybeLoadEarlier();
 }
 
 function scrollToBottom() {
@@ -496,6 +564,9 @@ function resize() {
         <p v-if="combined.length === 0" class="chat-empty muted">
           {{ state.loadingMessages ? T.loadingMessages : T.noMessagesHint }}
         </p>
+        <p v-else-if="!state.messagesHasMore" class="history-start muted">
+          {{ T.historyStart }}
+        </p>
         <template v-for="item in feed" :key="item.key">
           <div
             v-if="dividerId && item.type === 'msg' && item.message.event_id === dividerId"
@@ -509,6 +580,7 @@ function resize() {
             :message="item.message"
             :grouped="item.grouped"
             :show-name="item.showName"
+            :highlight="highlighted === item.message.event_id"
           />
           <MessageItem v-else :message="item.message" />
         </template>

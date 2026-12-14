@@ -30,7 +30,8 @@ use ed25519_dalek::SigningKey;
 use crate::export;
 use crate::host::{
     self, decode_list, encode_list, Append, Clock, ContactRow, Endpoint, EventRow, Keystore,
-    MediaRow, Objects, OutboxRow, Random, RoomRow, Storage, Transport,
+    MediaRow, MessageHit, MessageIndexRow, Objects, OutboxRow, Random, RoomRow, SessionKind,
+    Storage, Transport,
 };
 
 pub const KIND_MESSAGE: u64 = 0;
@@ -109,6 +110,17 @@ const PENDING_JOINS_FETCH: u64 = 200;
 /// default 64 MiB). Kept here so a client refuses to build such a manifest
 /// even when it never consults a treaty policy.
 const MEDIA_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+/// Marker for the one-time build of the local message search index. Absent on a
+/// store written before search existed; written only after the direct log and
+/// every room log were replayed, so the build never runs twice.
+const META_SEARCH_BACKFILL: &str = "search.backfill";
+/// How many direct events one backfill page reads. The index build is a local
+/// scan, but a store with a long direct log must not hold every raw row in
+/// memory at once.
+const SEARCH_BACKFILL_PAGE: usize = 500;
+/// Largest page a search command returns. The UI asks for less; the cap keeps
+/// one pasted query from materialising an unbounded list.
+const SEARCH_HITS_MAX: usize = 200;
 /// Receipt batching cap (§5.6): one delivered acknowledgement covers at most
 /// this many events, so a backlog costs a handful of events, not one per
 /// message.
@@ -331,6 +343,15 @@ pub struct RoomMessage {
     pub body: Vec<u8>,
     /// False when the payload could not be opened (no group / bad ciphertext).
     pub opened: bool,
+}
+
+/// One page of a room transcript: the rows plus whether older ones remain.
+#[derive(Clone, Debug)]
+pub struct RoomMessagePage {
+    pub messages: Vec<RoomMessage>,
+    /// At least one earlier row of the log exists; an empty page with
+    /// `has_more` false means the caller has reached the beginning.
+    pub has_more: bool,
 }
 
 /// One device registered in a room by a kind 24 `device_add` (§5.2, §16 G3).
@@ -2308,6 +2329,11 @@ impl Client {
                 &payload,
             )?;
         }
+        // §6 search: our own message never comes back through `room_pull`, so it
+        // enters the local index here, where the plaintext is still at hand.
+        if kind == KIND_MESSAGE {
+            self.index_message(SessionKind::Room, room_id, decoded.id, &payload, now)?;
+        }
         let cert = self.device_cert(now)?;
         let mut accepted = 0usize;
         let mut attempted = 0usize;
@@ -2478,6 +2504,12 @@ impl Client {
                     // wrapped the object key is still cached.
                     if inner_kind == KIND_MESSAGE {
                         self.record_media_payload(Some(room_id), None, &body);
+                        // Only a newly stored event needs an index row; a
+                        // re-delivered one is already there (and the write is
+                        // idempotent anyway).
+                        if applied {
+                            self.index_message(SessionKind::Room, room_id, d.id, &body, now)?;
+                        }
                     }
                 }
             }
@@ -3144,6 +3176,38 @@ impl Client {
         room_id: host::Key32,
         limit: usize,
     ) -> Result<Vec<RoomMessage>> {
+        Ok(self.room_messages_before(room_id, limit, None)?.messages)
+    }
+
+    /// One page of room history in causal order (§16 G10), ending right
+    /// before `before` — the event id of the oldest message the caller already
+    /// holds; `None` asks for the newest page.
+    ///
+    /// A transcript pages by event id, not by `(writer, seq)`: display order
+    /// is the linearized log, so anchoring on an event keeps a newly inserted
+    /// page from reordering the causal prefix the viewer already saw. An id
+    /// this client no longer holds returns an empty page at the beginning
+    /// rather than restarting from the newest end.
+    pub fn room_messages_before(
+        &mut self,
+        room_id: host::Key32,
+        limit: usize,
+        before: Option<host::Key32>,
+    ) -> Result<RoomMessagePage> {
+        let ordered = self.room_messages_ordered(room_id)?;
+        let end = match before {
+            Some(id) => ordered.iter().position(|m| m.event_id == id).unwrap_or(0),
+            None => ordered.len(),
+        };
+        let start = end.saturating_sub(limit);
+        Ok(RoomMessagePage {
+            messages: ordered[start..end].to_vec(),
+            has_more: start > 0,
+        })
+    }
+
+    /// The whole room log in causal display order, payloads opened.
+    fn room_messages_ordered(&mut self, room_id: host::Key32) -> Result<Vec<RoomMessage>> {
         // §16 G10: causal order, not (writer, seq) dictionary order. A reply
         // must follow the message it answers even when its writer prefix sorts
         // lower; concurrent events are broken by the same key on every node.
@@ -3181,9 +3245,6 @@ impl Client {
         // keep them visible after the ordered prefix rather than hiding them.
         for entry in entries.iter().filter(|e| e.decoded.is_none()) {
             out.push(room_message(entry));
-        }
-        if out.len() > limit {
-            out.drain(..out.len() - limit);
         }
         Ok(out)
     }
@@ -3573,6 +3634,146 @@ impl Client {
 
     pub fn room_events(&self, room_id: host::Key32, limit: usize) -> Result<Vec<EventRow>> {
         Ok(self.storage.room_events(&room_id, limit)?)
+    }
+
+    /// One page of the raw room log older than `(before_writer, before_seq)`,
+    /// in ascending `(writer, seq)` order. See [`host::Storage`] for the
+    /// cursor contract; a transcript pages by event id instead.
+    pub fn room_events_before(
+        &self,
+        room_id: host::Key32,
+        limit: usize,
+        before_writer: &host::Key32,
+        before_seq: u64,
+    ) -> Result<Vec<EventRow>> {
+        Ok(self
+            .storage
+            .room_events_before(&room_id, limit, before_writer, before_seq)?)
+    }
+
+    // ---- local message search -------------------------------------------
+
+    /// Search opened message bodies on this device, newest first.
+    ///
+    /// Only plaintext this client could actually open is indexed: room bodies
+    /// arrive sealed and enter the index when they are decrypted (at pull, at
+    /// send, or by the one-time backfill below). The first call after an upgrade
+    /// also builds that index, which is why this method needs `&mut self`.
+    pub fn search_messages(&mut self, query: &str, limit: usize) -> Result<Vec<MessageHit>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_message_index()?;
+        Ok(self
+            .storage
+            .search_messages(query, limit.clamp(1, SEARCH_HITS_MAX))?)
+    }
+
+    /// Build the search index once per store. The trigger is the missing
+    /// `search.backfill` marker, not an empty index: a store upgraded before
+    /// search existed can already hold a freshly indexed message and would
+    /// otherwise skip its whole history.
+    fn ensure_message_index(&mut self) -> Result<()> {
+        if self.storage.meta(META_SEARCH_BACKFILL)?.is_some() {
+            return Ok(());
+        }
+        self.backfill_message_index()?;
+        self.storage.set_meta(META_SEARCH_BACKFILL, &[1])?;
+        Ok(())
+    }
+
+    /// Replay the direct log and every room log through the opener the
+    /// transcript uses, so only bodies whose plaintext exists are indexed.
+    ///
+    /// A sealed row whose group is missing (a room joined after the row landed,
+    /// an epoch this device cannot read) is skipped silently; the marker is
+    /// still written, because the ratchet never goes back and a later replay
+    /// could not open it either. New events are indexed at ingest.
+    fn backfill_message_index(&mut self) -> Result<()> {
+        let mut before_at = u64::MAX;
+        let mut before_id = [0xffu8; 32];
+        loop {
+            let rows =
+                self.storage
+                    .direct_events_before(SEARCH_BACKFILL_PAGE, before_at, &before_id)?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                if row.room.is_some() || row.kind != KIND_MESSAGE {
+                    continue;
+                }
+                let Ok(decoded) = event::decode_and_verify(&row.raw) else {
+                    continue;
+                };
+                // The session is the other side of the conversation: an event we
+                // wrote names no recipient, so its scope is inverted, exactly as
+                // the transcript does (`direct_peer` in the desktop shell).
+                let session = if decoded.author != self.member {
+                    Some(decoded.author)
+                } else {
+                    self.session_peer(decoded.event.scope).ok().flatten()
+                };
+                let Some(session) = session else {
+                    continue;
+                };
+                self.index_message(
+                    SessionKind::Contact,
+                    session,
+                    decoded.id,
+                    &decoded.event.payload,
+                    row.received_at,
+                )?;
+            }
+            let last = rows.last().expect("a non-empty page has a last row");
+            before_at = last.received_at;
+            before_id = last.id;
+        }
+        for room in self.storage.rooms()? {
+            let entries = self.room_log_entries(room.room_id)?;
+            for entry in &entries {
+                let Some((kind, body)) = &entry.inner else {
+                    continue;
+                };
+                if *kind != KIND_MESSAGE {
+                    continue;
+                }
+                self.index_message(
+                    SessionKind::Room,
+                    room.room_id,
+                    entry.row.id,
+                    body,
+                    entry.row.received_at,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Index one opened kind 0 body. A body with no text (a media-only bubble)
+    /// has nothing to search and is skipped.
+    fn index_message(
+        &self,
+        kind: SessionKind,
+        session_id: host::Key32,
+        event_id: host::Key32,
+        body: &[u8],
+        sent_at: u64,
+    ) -> Result<()> {
+        let text = ContentPayload::from_bytes(body).text;
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.storage
+            .put_message_index(&MessageIndexRow {
+                kind,
+                session_id,
+                event_id,
+                text,
+                sent_at,
+            })
+            .map_err(|e| ClientError::Protocol(format!("message index: {e}")))
     }
 
     pub fn rooms(&self) -> Result<Vec<RoomRow>> {
@@ -4233,6 +4434,19 @@ impl Client {
         Ok(self.storage.recent_events(limit)?)
     }
 
+    /// One page of direct events older than `(before_received_at, before_id)`,
+    /// still newest first. See [`host::Storage`] for the cursor contract.
+    pub fn recent_before(
+        &self,
+        limit: usize,
+        before_received_at: u64,
+        before_id: &host::Key32,
+    ) -> Result<Vec<EventRow>> {
+        Ok(self
+            .storage
+            .direct_events_before(limit, before_received_at, before_id)?)
+    }
+
     /// Set the ap_set for a peer without a contact card (CLI bootstrap and
     /// tests). Normal flows go through [`Client::add_contact`].
     pub fn set_session(&mut self, peer: host::Key32, aps: &[Vec<u8>]) -> Result<()> {
@@ -4727,6 +4941,33 @@ impl Client {
             client_time: d.event.client_time as i64,
         };
         let appended = self.storage.put_event(&row)?;
+        // Local search: index a message body where the event lands. A sealed
+        // room body cannot be opened here, so `room_pull` and `room_send` index
+        // those once decrypted; a plaintext room body and every direct message
+        // are readable right now.
+        if appended == Append::Applied && d.event.kind == KIND_MESSAGE {
+            match room {
+                Some(room_id) => {
+                    self.index_message(SessionKind::Room, room_id, d.id, &d.event.payload, now)?
+                }
+                None => {
+                    let session = if d.author != self.member {
+                        Some(d.author)
+                    } else {
+                        self.session_peer(d.event.scope).ok().flatten()
+                    };
+                    if let Some(session) = session {
+                        self.index_message(
+                            SessionKind::Contact,
+                            session,
+                            d.id,
+                            &d.event.payload,
+                            now,
+                        )?;
+                    }
+                }
+            }
+        }
         // §16 G3: a verified announcement updates the room's device table right
         // where the event lands, so reads never replay the log. A sealed body is
         // not readable here; `room_pull` and `room_send` record the same row as

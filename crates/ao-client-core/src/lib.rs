@@ -12,8 +12,8 @@ pub mod notify;
 pub use client::{
     Client, ClientError, Conversation, CoreEvent, Deps, GrantSent, InviteAccepted, JoinAttempt,
     JoinRecord, JoinRequest, JoinState, MediaTarget, MemberRemoval, PullOutcome, ReceiptCover,
-    ReceiptSent, RoomCreated, RoomDevice, RoomMessage, RoomPullOutcome, Rotation, SendOutcome,
-    SendState, SessionNegotiated, SessionState,
+    ReceiptSent, RoomCreated, RoomDevice, RoomMessage, RoomMessagePage, RoomPullOutcome, Rotation,
+    SendOutcome, SendState, SessionNegotiated, SessionState,
 };
 pub use export::{ExportAttachment, ExportBody, ExportDoc, ExportFormat, ExportQuote, ExportRow};
 pub use host::{

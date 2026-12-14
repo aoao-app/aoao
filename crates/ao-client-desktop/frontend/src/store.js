@@ -11,6 +11,13 @@ import { isOpenableUrl } from "./linkify.js";
 import { selectionText } from "./selection.js";
 import { avatarCacheKey, prepareAvatarFile } from "./avatar.js";
 import { MEDIA_LIMIT_BYTES } from "./media.js";
+import {
+  mergeMessages,
+  messageCursor,
+  oldestFirst,
+  pageHasMore,
+  pageRows,
+} from "./history.js";
 
 /*
  * Single source of truth for the desktop surface.
@@ -163,6 +170,11 @@ export const state = reactive({
   selection: { kind: null, id: null },
   messages: [],
   messagesFor: null,
+  // Older history is paged; `hasMore` says another page exists, `cursor`
+  // anchors the next request (the oldest message on screen).
+  messagesHasMore: false,
+  messagesCursor: null,
+  loadingEarlier: false,
   loadingMessages: false,
   optimistic: [],
   // The message the composer is answering (§5.2 key 4): set by the transcript's
@@ -179,6 +191,14 @@ export const state = reactive({
   dialogPayload: {},
   plusOpen: false,
   search: "",
+  // Ctrl+F overlay: the query being typed, the message hits that came back,
+  // and which message the transcript should reveal next (`{event_id, at}`).
+  searchOpen: false,
+  searchQuery: "",
+  searchHits: [],
+  searchBusy: false,
+  searchError: "",
+  locate: null,
   folder: "all",
   memberNames: {},
   roomTitles: {},
@@ -285,10 +305,10 @@ function withTimeout(promise, ms = CALL_TIMEOUT_MS) {
   });
 }
 
-export async function call(cmd, args = {}) {
+export async function call(cmd, args = {}, timeoutMs = CALL_TIMEOUT_MS) {
   const invoke = ipc();
   if (!invoke) throw new Error(T.backendMissing);
-  return withTimeout(invoke(cmd, args));
+  return withTimeout(invoke(cmd, args), timeoutMs);
 }
 
 /* ---- shell pushes ------------------------------------------------------ */
@@ -549,9 +569,9 @@ async function refreshRecent() {
   if (recentInFlight) return;
   recentInFlight = true;
   try {
-    const rows = await call("recent_messages", { limit: 100 });
-    if (Array.isArray(rows)) {
-      state.recent = rows;
+    const page = await call("recent_messages", { limit: 100 });
+    if (Array.isArray(page) || Array.isArray(page?.rows)) {
+      state.recent = pageRows(page);
       recentPrimed = true;
     }
   } catch {
@@ -919,14 +939,14 @@ async function readSnapshot() {
   }
   // Fallback for a backend without the combined command. One pass, still
   // single-flight and timeout-bounded.
-  const [contacts, rooms, outboxLen, outbox, recent] = await Promise.all([
+  const [contacts, rooms, outboxLen, outbox, recentPage] = await Promise.all([
     call("list_contacts"),
     call("list_rooms"),
     call("outbox_len"),
     call("outbox_items"),
     call("recent_messages", { limit: 200 }),
   ]);
-  applyLists({ contacts, rooms, outboxLen, outbox, recent });
+  applyLists({ contacts, rooms, outboxLen, outbox, recent: pageRows(recentPage) });
 }
 
 const CONNECTION_FRESH_SECS = 15;
@@ -1169,7 +1189,10 @@ function unreadCount(kind, id) {
   return n;
 }
 
-export const sessions = computed(() => {
+/// Every conversation as one row, before the sidebar's own text filter. The
+/// sidebar narrows this list; the Ctrl+F overlay searches the full list, so a
+/// leftover filter term there cannot hide a conversation from global search.
+export const sessionRows = computed(() => {
   const rows = [
     ...state.rooms.map((room) => {
       const id = room.room_id;
@@ -1212,7 +1235,12 @@ export const sessions = computed(() => {
     if (b.ts !== a.ts) return b.ts - a.ts;
     return a.name.localeCompare(b.name, "zh");
   });
+  return rows;
+});
+
+export const sessions = computed(() => {
   const q = state.search.trim().toLowerCase();
+  const rows = sessionRows.value;
   return q ? rows.filter((row) => row.search.includes(q)) : rows;
 });
 
@@ -1346,6 +1374,9 @@ export function select(kind, id) {
   state.selection = { kind, id };
   state.messages = [];
   state.messagesFor = null;
+  state.messagesHasMore = false;
+  state.messagesCursor = null;
+  state.loadingEarlier = false;
   // A quote names a row inside one scope; carrying it into another conversation
   // would send a reference the receiver cannot resolve (§5.2).
   state.replyTo = null;
@@ -1363,6 +1394,9 @@ export function closeSelection() {
   state.selection = { kind: null, id: null };
   state.messages = [];
   state.messagesFor = null;
+  state.messagesHasMore = false;
+  state.messagesCursor = null;
+  state.loadingEarlier = false;
   state.replyTo = null;
   state.drawer.open = false;
   state.unreadSince = 0;
@@ -1373,6 +1407,10 @@ function markRead(kind, id) {
   prefs.lastReadAt[sessionKey(kind, id)] = Math.floor(Date.now() / 1000);
   savePrefs();
 }
+
+/// One page of transcript history. The shell caps a page at 200 too; this is
+/// what the surface asks for on entry and on every "load earlier" step.
+const MESSAGE_PAGE = 200;
 
 /* ---- selection mode -------------------------------------------------- */
 
@@ -1541,10 +1579,10 @@ export async function loadMessages() {
   const request = ++messageRequest;
   state.loadingMessages = true;
   try {
-    const [rows, treaty] = await Promise.all([
+    const [page, treaty] = await Promise.all([
       kind === "room"
-        ? call("room_messages", { roomId: id, limit: 200 })
-        : call("recent_messages", { limit: 200 }),
+        ? call("room_messages", { roomId: id, limit: MESSAGE_PAGE })
+        : call("recent_messages", { limit: MESSAGE_PAGE }),
       // Member names arrive with the one-time title hydration; fetch them here
       // only if that pass failed.
       kind === "room" && !state.roomTitles[id]
@@ -1558,15 +1596,23 @@ export async function loadMessages() {
         state.roomTitles[id] = titleFromMembers(treaty.members);
       }
     }
+    const rows = pageRows(page);
     const filtered =
       kind === "contact"
         ? rows.filter((m) => inDirect(m, id)).slice().reverse()
         : rows;
-    state.messages = filtered;
+    if (state.messagesFor === key) {
+      // A refresh: fold the newest page into the history already loaded.
+      state.messages = mergeMessages(state.messages, filtered, kind);
+    } else {
+      state.messages = filtered;
+      state.messagesHasMore = pageHasMore(page);
+      state.messagesCursor = messageCursor(kind, filtered);
+    }
     state.messagesFor = key;
-    const events = new Set(filtered.map((m) => m.event_id));
+    const events = new Set(state.messages.map((m) => m.event_id));
     state.optimistic = state.optimistic.filter((m) => !events.has(m.event_id));
-    const last = filtered[filtered.length - 1];
+    const last = state.messages[state.messages.length - 1];
     if (last) state.lastBySession[key] = last;
     markRead(kind, id);
     // The transcript is on screen now, so this is the moment 「已读」 becomes
@@ -1586,6 +1632,181 @@ export async function loadMessages() {
       messagesLoadingFor = "";
     }
   }
+}
+
+/// Fetch the page before the oldest message on screen. Returns how many new
+/// rows were inserted so the caller can hold the scroll position; an empty
+/// answer means the beginning of the transcript and turns `hasMore` off.
+export async function loadEarlier() {
+  const { kind, id } = state.selection;
+  if (!kind || !id) return 0;
+  const key = sessionKey(kind, id);
+  if (
+    state.loadingEarlier ||
+    !state.messagesHasMore ||
+    !state.messagesCursor ||
+    state.messagesFor !== key
+  ) {
+    return 0;
+  }
+  state.loadingEarlier = true;
+  try {
+    const page =
+      kind === "room"
+        ? await call("room_messages", {
+            roomId: id,
+            limit: MESSAGE_PAGE,
+            before: state.messagesCursor,
+          })
+        : await call("recent_messages", {
+            limit: MESSAGE_PAGE,
+            before: state.messagesCursor,
+          });
+    // A different conversation was opened while this page was in flight; the
+    // answer belongs to a window that no longer exists.
+    if (state.messagesFor !== key) return 0;
+    const rows = pageRows(page);
+    const older =
+      kind === "contact"
+        ? rows.filter((m) => inDirect(m, id)).slice().reverse()
+        : rows;
+    const known = new Set(state.messages.map((m) => m.event_id));
+    const add = older.filter((m) => !known.has(m.event_id));
+    if (add.length > 0) state.messages = [...add, ...state.messages];
+    // The cursor advances even when every row of the page was filtered out of
+    // the transcript, otherwise the next scroll would ask for the same window.
+    // Anchor on the page's oldest raw row: for a direct page that is the last
+    // row, not the first, or the cursor would jump back to the newest row and
+    // the next page would repeat this one.
+    const anchor = messageCursor(kind, older.length ? older : oldestFirst(kind, rows));
+    if (anchor) state.messagesCursor = anchor;
+    state.messagesHasMore = rows.length > 0 && pageHasMore(page);
+    return add.length;
+  } catch (error) {
+    if (!error?.timeout) toast(T.historyLoadFailed, "error");
+    return 0;
+  } finally {
+    state.loadingEarlier = false;
+  }
+}
+
+/* ---- search (Ctrl+F) ------------------------------------------------- */
+
+/// The first search after an upgrade also builds the local index (it decrypts
+/// room history once), so it gets a longer deadline than an ordinary command:
+/// timing out there would read as "search is broken" while it is working.
+const SEARCH_TIMEOUT_MS = 20000;
+const SEARCH_HITS_LIMIT = 50;
+
+let searchToken = 0;
+
+export function openSearch(initial = "") {
+  closeMenu();
+  closeQuick();
+  state.searchOpen = true;
+  if (initial) state.searchQuery = initial;
+  void searchMessages(state.searchQuery);
+}
+
+export function closeSearch() {
+  state.searchOpen = false;
+  state.searchQuery = "";
+  state.searchHits = [];
+  state.searchBusy = false;
+  state.searchError = "";
+}
+
+/// Search message text on this device. An empty query clears the list without
+/// a round trip; a stale answer (the input changed while it was in flight) is
+/// dropped instead of repainting the list under the new text.
+export async function searchMessages(query) {
+  const typed = String(query ?? "");
+  const needle = typed.trim();
+  const token = ++searchToken;
+  state.searchQuery = typed;
+  if (!needle) {
+    state.searchHits = [];
+    state.searchBusy = false;
+    state.searchError = "";
+    return [];
+  }
+  state.searchBusy = true;
+  state.searchError = "";
+  try {
+    const rows = await call(
+      "search_messages",
+      { query: needle, limit: SEARCH_HITS_LIMIT },
+      SEARCH_TIMEOUT_MS,
+    );
+    if (token !== searchToken) return state.searchHits;
+    state.searchHits = Array.isArray(rows) ? rows : [];
+    return state.searchHits;
+  } catch (error) {
+    if (token !== searchToken) return [];
+    state.searchHits = [];
+    state.searchError = error?.timeout ? T.searchTimeout : T.searchFailed;
+    return [];
+  } finally {
+    // A newer query owns the flag now; it clears it when it finishes.
+    if (token === searchToken) state.searchBusy = false;
+  }
+}
+
+/// Wait until the transcript of `key` is loaded (or the budget runs out). The
+/// selection path clears messages before it fetches, so a jump cannot inspect
+/// them right after `select`.
+function waitForMessages(key, budgetMs = 9000) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => {
+      if (state.messagesFor === key && !state.loadingMessages) {
+        resolve(true);
+        return;
+      }
+      if (Date.now() - started > budgetMs) {
+        resolve(false);
+        return;
+      }
+      window.setTimeout(tick, 40);
+    };
+    tick();
+  });
+}
+
+/// Open the session a hit belongs to, page older history until the event is on
+/// screen, then hand the transcript an event id to scroll to and flash.
+///
+/// Paging reuses the cursor the pager already maintains (`loadEarlier`), so a
+/// hit older than the first window still lands exactly where the transcript
+/// would have reached by scrolling up.
+export async function jumpToHit(hit) {
+  if (!hit || !hit.kind || !hit.session_id || !hit.event_id) return false;
+  const key = sessionKey(hit.kind, hit.session_id);
+  if (state.selection.kind !== hit.kind || state.selection.id !== hit.session_id) {
+    select(hit.kind, hit.session_id);
+  }
+  if (!(await waitForMessages(key))) {
+    toast(T.searchJumpFailed, "error");
+    return false;
+  }
+  // A ceiling on the walk: past a few thousand messages the hit is better
+  // reported than page after page of scrolling for it.
+  let guard = 0;
+  while (
+    !state.messages.some((m) => m.event_id === hit.event_id) &&
+    state.messagesHasMore &&
+    guard < 60
+  ) {
+    const added = await loadEarlier();
+    guard += 1;
+    if (added === 0) break;
+  }
+  const found = state.messages.some((m) => m.event_id === hit.event_id);
+  // Even a miss still switches the conversation; the transcript watches this
+  // and is a no-op when the row is not rendered.
+  state.locate = { event_id: hit.event_id, at: Date.now() };
+  if (!found) toast(T.searchJumpFar, "error");
+  return found;
 }
 
 /* ---- drawer / settings ---------------------------------------------- */

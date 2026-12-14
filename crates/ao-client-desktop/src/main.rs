@@ -213,6 +213,49 @@ struct AttachmentView {
     size: u64,
 }
 
+/// Largest page a transcript command will serve. A caller may ask for less
+/// (the session list previews do), never for more: one page is one SQL read.
+const PAGE_MAX: usize = 200;
+
+/// One page of a transcript: the rows plus whether an older page exists.
+#[derive(Serialize)]
+struct MessagePage {
+    rows: Vec<MessageView>,
+    has_more: bool,
+}
+
+/// Cursor for the next older page of the direct log: the oldest message the
+/// window holds. `received_at` and `id` are the storage tie-break pair, so two
+/// events received in the same second still page deterministically.
+#[derive(Deserialize)]
+struct DirectCursor {
+    received_at: u64,
+    event_id: String,
+}
+
+/// Cursor for the next older page of a room transcript: the event id of the
+/// oldest message already shown (display order is causal, not seq order).
+#[derive(Deserialize)]
+struct RoomCursor {
+    event_id: String,
+}
+
+/// One local search result: the session to switch to, the event to reveal, and
+/// a context line around the match.
+#[derive(Serialize)]
+struct SearchHitView {
+    /// `"room"` or `"contact"`, the same discriminator the surface selects on.
+    kind: String,
+    /// Room id (hex) for a room, peer address for a direct conversation.
+    session_id: String,
+    event_id: String,
+    snippet: String,
+    sent_at: u64,
+}
+
+/// Largest page a search command serves; the overlay asks for less.
+const SEARCH_HITS_UI_MAX: usize = 50;
+
 /// Text, media and the two conversation actions of one kind=0 body (§9.1).
 struct MessageContent {
     text: String,
@@ -1589,62 +1632,118 @@ async fn tick_now(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
 async fn recent_messages(
     state: State<'_, AppState>,
     limit: usize,
-) -> Result<Vec<MessageView>, String> {
+    before: Option<DirectCursor>,
+) -> Result<MessagePage, String> {
     submit(state.worker.clone(), move |c| {
         let me = c.member();
-        let rows = c.recent(limit.min(200)).map_err(|e| e.to_string())?;
+        let page = limit.min(PAGE_MAX).max(1);
+        // One extra row tells the caller whether an older page exists without
+        // running the same query twice.
+        let window = page + 1;
+        let rows = match before {
+            Some(cursor) => {
+                let anchor = key32(&cursor.event_id)?;
+                c.recent_before(window, cursor.received_at, &anchor)
+            }
+            None => c.recent(window),
+        }
+        .map_err(|e| e.to_string())?;
+        let has_more = rows.len() > page;
         // Read covers per peer, resolved once per conversation instead of once
         // per message (§5.6 watermarks).
         let mut covers: HashMap<[u8; 32], Vec<ao_client_core::ReceiptCover>> = HashMap::new();
-        Ok(rows
-            .into_iter()
-            .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
-            .filter_map(|row| {
-                let decoded = ao_core::event::decode(&row.raw).ok()?;
-                let peer = if row.room.is_some() {
-                    None
-                } else {
-                    direct_peer(c, &decoded.event, me)
-                };
-                let content = message_content(&decoded.event.payload);
-                // §5.2: a reply's quote is resolved here, against this device's
-                // own log; nothing about the message depends on the answer.
-                let quote = content
-                    .quote
-                    .as_ref()
-                    .map(|q| quote_view(c, row.room, q));
-                let author = direct_author(&decoded.event);
-                let readers = match peer {
-                    Some(peer) => {
-                        let covers = covers
-                            .entry(peer)
-                            .or_insert_with(|| c.read_covers(Conversation::Direct(peer)).unwrap_or_default());
-                        readers_of(covers, &decoded.event.writer, decoded.event.seq, &author)
-                    }
-                    None => Vec::new(),
-                };
-                Some(MessageView {
-                    // The author identity, not the signing device: a transcript
-                    // names people, and `isMine`/avatar lookup key on the member
-                    // address. Falls back to the writer when the embedded
-                    // certificate cannot be read.
-                    writer: ao_core::identity::address(&author),
-                    seq: row.seq,
-                    kind: row.kind,
-                    text: content.text,
-                    attachment: content.attachment,
-                    quote,
-                    forward_from: content.forward_from,
-                    room: row.room.map(|r| hex(&r)),
-                    peer: peer.map(|p| ao_core::identity::address(&p)),
-                    received_at: row.received_at,
-                    sent_at: row.client_time.max(0) as u64,
-                    event_id: hex(&decoded.id),
-                    event_writer: hex(&row.writer),
-                    confirmed: 0,
-                    read_count: readers.len(),
-                    read_by: readers.iter().take(2).map(ao_core::identity::address).collect(),
+        Ok(MessagePage {
+            rows: rows
+                .into_iter()
+                .take(page)
+                .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
+                .filter_map(|row| {
+                    let decoded = ao_core::event::decode(&row.raw).ok()?;
+                    let peer = if row.room.is_some() {
+                        None
+                    } else {
+                        direct_peer(c, &decoded.event, me)
+                    };
+                    let content = message_content(&decoded.event.payload);
+                    // §5.2: a reply's quote is resolved here, against this device's
+                    // own log; nothing about the message depends on the answer.
+                    let quote = content.quote.as_ref().map(|q| quote_view(c, row.room, q));
+                    let author = direct_author(&decoded.event);
+                    let readers = match peer {
+                        Some(peer) => {
+                            let covers = covers.entry(peer).or_insert_with(|| {
+                                c.read_covers(Conversation::Direct(peer))
+                                    .unwrap_or_default()
+                            });
+                            readers_of(covers, &decoded.event.writer, decoded.event.seq, &author)
+                        }
+                        None => Vec::new(),
+                    };
+                    Some(MessageView {
+                        // The author identity, not the signing device: a transcript
+                        // names people, and `isMine`/avatar lookup key on the member
+                        // address. Falls back to the writer when the embedded
+                        // certificate cannot be read.
+                        writer: ao_core::identity::address(&author),
+                        seq: row.seq,
+                        kind: row.kind,
+                        text: content.text,
+                        attachment: content.attachment,
+                        quote,
+                        forward_from: content.forward_from,
+                        room: row.room.map(|r| hex(&r)),
+                        peer: peer.map(|p| ao_core::identity::address(&p)),
+                        received_at: row.received_at,
+                        sent_at: row.client_time.max(0) as u64,
+                        event_id: hex(&decoded.id),
+                        event_writer: hex(&row.writer),
+                        confirmed: 0,
+                        read_count: readers.len(),
+                        read_by: readers
+                            .iter()
+                            .take(2)
+                            .map(ao_core::identity::address)
+                            .collect(),
+                    })
                 })
+                .collect(),
+            has_more,
+        })
+    })
+    .await
+}
+
+/// Search this device's opened message bodies: the text a transcript shows,
+/// across rooms and direct conversations, newest first.
+///
+/// The shell owns the index (§6 local index): room bodies are stored sealed and
+/// only a body this device decrypted is searchable. The first call after an
+/// upgrade also builds the index, so it can take longer than a plain query.
+#[tauri::command]
+async fn search_messages(
+    state: State<'_, AppState>,
+    query: String,
+    limit: usize,
+) -> Result<Vec<SearchHitView>, String> {
+    submit(state.worker.clone(), move |c| {
+        let hits = c
+            .search_messages(&query, limit.min(SEARCH_HITS_UI_MAX).max(1))
+            .map_err(|e| e.to_string())?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| SearchHitView {
+                kind: hit.kind.as_str().to_string(),
+                // A room is addressed by its id, a person by their address: the
+                // surface selects sessions with exactly these strings.
+                session_id: match hit.kind {
+                    ao_client_core::host::SessionKind::Room => hex(&hit.session_id),
+                    ao_client_core::host::SessionKind::Contact => {
+                        ao_core::identity::address(&hit.session_id)
+                    }
+                },
+                event_id: hex(&hit.event_id),
+                snippet: hit.snippet,
+                sent_at: hit.sent_at,
             })
             .collect())
     })
@@ -1993,62 +2092,72 @@ async fn room_messages(
     state: State<'_, AppState>,
     room_id: String,
     limit: usize,
-) -> Result<Vec<MessageView>, String> {
+    before: Option<RoomCursor>,
+) -> Result<MessagePage, String> {
     let room = key32(&room_id)?;
     submit(state.worker.clone(), move |c| {
         // Sealed room events are opened here: the UI shows plaintext bodies.
         let confirmed = confirmed_counts(c, room);
+        let anchor = match before {
+            Some(cursor) => Some(key32(&cursor.event_id)?),
+            None => None,
+        };
+        let page = c
+            .room_messages_before(room, limit.min(PAGE_MAX).max(1), anchor)
+            .map_err(|e| e.to_string())?;
         let reads = c
             .read_covers(Conversation::Room(room))
             .unwrap_or_default();
-        let rows = c
-            .room_messages(room, limit.min(200))
-            .map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            // Only kinds the transcript can render: plain messages plus the
-            // system rows a room log carries (treaty update, join approval,
-            // rejection, device declaration). Receipts (§5.6) are status, not
-            // content, so they never become a bubble.
-            .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
-            .map(|m| {
-                let content = message_content(&m.body);
-                let quote = content
-                    .quote
-                    .as_ref()
-                    .map(|q| quote_view(c, Some(room), q));
-                let author = if m.author == [0u8; 32] {
-                    m.writer
-                } else {
-                    m.author
-                };
-                let readers = readers_of(&reads, &m.writer, m.seq, &author);
-                MessageView {
+        Ok(MessagePage {
+            rows: page
+                .messages
+                .into_iter()
+                // Only kinds the transcript can render: plain messages plus the
+                // system rows a room log carries (treaty update, join approval,
+                // rejection, device declaration). Receipts (§5.6) are status, not
+                // content, so they never become a bubble.
+                .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
+                .map(|m| {
+                    let content = message_content(&m.body);
+                    let quote = content.quote.as_ref().map(|q| quote_view(c, Some(room), q));
                     // Name the author identity, not the signing device: a room
                     // transcript must not show a per-device key as the sender, and
                     // "is this mine" is decided on the identity (§4.3).
-                    writer: ao_core::identity::address(&author),
-                    seq: m.seq,
-                    kind: m.kind,
-                    text: content.text,
-                    attachment: content.attachment,
-                    quote,
-                    forward_from: content.forward_from,
-                    room: Some(hex(&room)),
-                    peer: None,
-                    // Two clocks, two jobs: `received_at` is when this device
-                    // stored the row (session list previews, unread counts), and
-                    // `sent_at` is when the author wrote it (transcript order).
-                    received_at: m.received_at,
-                    sent_at: m.client_time.max(0) as u64,
-                    event_id: hex(&m.event_id),
-                    event_writer: hex(&m.writer),
-                    confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
-                    read_count: readers.len(),
-                    read_by: readers.iter().take(2).map(ao_core::identity::address).collect(),
-                }
-            })
-            .collect())
+                    let author = if m.author == [0u8; 32] {
+                        m.writer
+                    } else {
+                        m.author
+                    };
+                    let readers = readers_of(&reads, &m.writer, m.seq, &author);
+                    MessageView {
+                        writer: ao_core::identity::address(&author),
+                        seq: m.seq,
+                        kind: m.kind,
+                        text: content.text,
+                        attachment: content.attachment,
+                        quote,
+                        forward_from: content.forward_from,
+                        room: Some(hex(&room)),
+                        peer: None,
+                        // Two clocks, two jobs: `received_at` is when this device
+                        // stored the row (session list previews, unread counts), and
+                        // `sent_at` is when the author wrote it (transcript order).
+                        received_at: m.received_at,
+                        sent_at: m.client_time.max(0) as u64,
+                        event_id: hex(&m.event_id),
+                        event_writer: hex(&m.writer),
+                        confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
+                        read_count: readers.len(),
+                        read_by: readers
+                            .iter()
+                            .take(2)
+                            .map(ao_core::identity::address)
+                            .collect(),
+                    }
+                })
+                .collect(),
+            has_more: page.has_more,
+        })
     })
     .await
 }
@@ -3649,6 +3758,7 @@ fn main() {
             pull_now,
             tick_now,
             recent_messages,
+            search_messages,
             list_rooms,
             create_room,
             room_send,

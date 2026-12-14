@@ -17,7 +17,20 @@ import { MEDIA_LIMIT_MB } from "./media.js";
 
 const zh = {
   appName: "aoao",
-  searchPlaceholder: "搜索会话或联系人",
+  searchPlaceholder: "搜索会话，Ctrl+F 搜消息",
+  // Ctrl+F overlay: one query, two groups (conversation names and message
+  // bodies). A hit switches the conversation and reveals the message.
+  searchTitle: "搜索",
+  searchHint: "搜索会话名或消息内容",
+  searchSessions: "会话",
+  searchMessages: "消息",
+  searchEmpty: "没有找到匹配的会话或消息",
+  searchSearching: "正在搜索…",
+  searchFailed: "搜索失败，请稍后再试",
+  searchTimeout: "搜索较慢，正在建立本地索引…",
+  searchIndexing: "首次搜索需要建立索引，可能稍慢",
+  searchJumpFailed: "会话加载较慢，暂时无法定位到这条消息",
+  searchJumpFar: "这条消息较早，暂时无法定位",
   folderAll: "全部",
   folderUnread: "未读",
   folderArchived: "归档",
@@ -30,6 +43,8 @@ const zh = {
   conversations: "会话",
   details: "详情",
   chatDetails: "会话详情",
+  historyStart: "已到最早消息",
+  historyLoadFailed: "更早的消息暂时加载失败",
   members: "成员",
   invites: "邀请",
   notifications: "通知",
@@ -523,7 +538,20 @@ const zh = {
 
 const en = {
   appName: "aoao",
-  searchPlaceholder: "Search chats or contacts",
+  searchPlaceholder: "Search chats, Ctrl+F for messages",
+  // Ctrl+F overlay: one query, two groups (conversation names and message
+  // bodies). A hit switches the conversation and reveals the message.
+  searchTitle: "Search",
+  searchHint: "Search chat names or messages",
+  searchSessions: "Chats",
+  searchMessages: "Messages",
+  searchEmpty: "No matching chats or messages",
+  searchSearching: "Searching…",
+  searchFailed: "Search failed, try again later",
+  searchTimeout: "Search is slow — building the local index…",
+  searchIndexing: "The first search builds an index and may be slow",
+  searchJumpFailed: "The chat is slow to load; that message cannot be shown yet",
+  searchJumpFar: "That message is too old to open right now",
   folderAll: "All",
   folderUnread: "Unread",
   folderArchived: "Archived",
@@ -536,6 +564,8 @@ const en = {
   conversations: "Chats",
   details: "Details",
   chatDetails: "Chat details",
+  historyStart: "Start of history",
+  historyLoadFailed: "Older messages failed to load",
   members: "Members",
   invites: "Invites",
   notifications: "Notifications",

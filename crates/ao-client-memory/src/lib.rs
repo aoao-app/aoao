@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ao_client_core::host::{
-    Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, MediaRow, Objects, OutboxRow,
-    PullPage, PushReply, Random, RoomAck, RoomDeviceRow, RoomRow, Storage, Transport,
-    TransportError, TransportResult,
+    snippet, Append, Clock, ContactRow, Endpoint, Error, EventRow, Keystore, MediaRow, MessageHit,
+    MessageIndexRow, Objects, OutboxRow, PullPage, PushReply, Random, RoomAck, RoomDeviceRow,
+    RoomRow, Storage, Transport, TransportError, TransportResult,
 };
 use ao_core::blob::{BlobUpload, ChunkError, BLOB_CHUNK_BYTES};
 use ao_core::event;
@@ -42,6 +42,8 @@ struct State {
     credentials: HashMap<(String, Key32), (Vec<u8>, u64)>,
     /// object_hash → media row (§9).
     media: HashMap<Key32, MediaRow>,
+    /// event_id → indexed plaintext, the local search corpus.
+    message_index: HashMap<Key32, MessageIndexRow>,
 }
 
 #[derive(Default)]
@@ -135,7 +137,39 @@ impl Storage for MemStorage {
             .filter(|e| e.room.is_none())
             .cloned()
             .collect();
-        out.sort_by_key(|e| std::cmp::Reverse(e.received_at));
+        // Same order as `direct_events_before` (received_at, then id): a pull
+        // stamps a batch with one received_at, and the first screen's last row
+        // has to be a cursor the pager can continue from.
+        out.sort_by(|a, b| {
+            b.received_at
+                .cmp(&a.received_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn direct_events_before(
+        &self,
+        limit: usize,
+        before_received_at: u64,
+        before_id: &Key32,
+    ) -> Result<Vec<EventRow>, Error> {
+        let s = self.lock();
+        let mut out: Vec<EventRow> = s
+            .events
+            .iter()
+            .filter(|e| e.room.is_none())
+            // Strictly below the cursor in the newest-first order the SQLite
+            // backend uses (received_at, then id descending).
+            .filter(|e| (e.received_at, e.id) < (before_received_at, *before_id))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.received_at
+                .cmp(&a.received_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         out.truncate(limit);
         Ok(out)
     }
@@ -178,6 +212,24 @@ impl Storage for MemStorage {
     fn room_events(&self, room_id: &Key32, limit: usize) -> Result<Vec<EventRow>, Error> {
         let mut out = self.room_log(room_id)?;
         out.truncate(limit);
+        Ok(out)
+    }
+
+    fn room_events_before(
+        &self,
+        room_id: &Key32,
+        limit: usize,
+        before_writer: &Key32,
+        before_seq: u64,
+    ) -> Result<Vec<EventRow>, Error> {
+        let mut out: Vec<EventRow> = self
+            .room_log(room_id)?
+            .into_iter()
+            .filter(|e| (e.writer, e.seq) < (*before_writer, before_seq))
+            .collect();
+        // Keep the window that ends right before the cursor, in log order.
+        let start = out.len().saturating_sub(limit);
+        out.drain(..start);
         Ok(out)
     }
 
@@ -345,6 +397,39 @@ impl Storage for MemStorage {
             row.path = Some(path.to_string());
         }
         Ok(())
+    }
+
+    fn put_message_index(&self, row: &MessageIndexRow) -> Result<(), Error> {
+        self.lock().message_index.insert(row.event_id, row.clone());
+        Ok(())
+    }
+
+    fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<MessageHit>, Error> {
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Same rule as the SQLite store: a plain substring, case-insensitive.
+        let needle = query.to_lowercase();
+        let s = self.lock();
+        let mut hits: Vec<MessageHit> = s
+            .message_index
+            .values()
+            .filter(|row| row.text.to_lowercase().contains(&needle))
+            .map(|row| MessageHit {
+                kind: row.kind,
+                session_id: row.session_id,
+                event_id: row.event_id,
+                snippet: snippet(&row.text, query),
+                sent_at: row.sent_at,
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.sent_at
+                .cmp(&a.sent_at)
+                .then_with(|| b.event_id.cmp(&a.event_id))
+        });
+        hits.truncate(limit);
+        Ok(hits)
     }
 }
 

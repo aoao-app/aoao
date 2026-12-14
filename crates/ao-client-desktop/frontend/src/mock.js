@@ -17,6 +17,16 @@ import { T, W_EPOCH, W_IS_OWNER, W_OWNER, W_OWNER_IS_ME, W_OWNER_ROLE } from "./
 const hex = (n) => n.toString(16).padStart(2, "0").repeat(32);
 const now = () => Math.floor(Date.now() / 1000);
 
+/// Context window around a match, shaped like the shell's snippet: the same
+/// elision and window size, so previews show what the real answer looks like.
+const snippetOf = (text, needle) => {
+  const at = text.toLowerCase().indexOf(needle);
+  if (at < 0) return text.slice(0, 40);
+  const begin = Math.max(0, at - 16);
+  const end = Math.min(text.length, at + needle.length + 24);
+  return `${begin > 0 ? "…" : ""}${text.slice(begin, end)}${end < text.length ? "…" : ""}`;
+};
+
 const ME = "ao1qexampleselfaddress0000000000000000";
 const ALICE = "ao1qexamplealiceaddress00000000000000";
 const BOB = "ao1qexamplebobaddress000000000000000";
@@ -308,6 +318,45 @@ const direct = empty
       },
     ];
 
+// `?history=N` seeds N older room messages and N older direct messages, so a
+// preview can page past the first window without a live access point.
+const historyCount = Number(new URL(location.href).searchParams.get("history") || 0);
+if (historyCount > 0 && !empty) {
+  const startAt = now() - 86400;
+  for (let i = 0; i < historyCount; i += 1) {
+    const at = startAt + i;
+    messages[roomOne].push({
+      writer: i % 2 === 0 ? BOB : ALICE,
+      seq: 1000 + i,
+      kind: 0,
+      text: `历史消息 ${i + 1}`,
+      room: roomOne,
+      received_at: at,
+      sent_at: at,
+      event_id: `room-history-${i}`,
+      confirmed: 2,
+    });
+    direct.push({
+      writer: ALICE,
+      seq: 2000 + i,
+      kind: 0,
+      text: `历史私聊 ${i + 1}`,
+      room: null,
+      peer: ALICE,
+      received_at: at,
+      sent_at: at,
+      event_id: `direct-history-${i}`,
+      confirmed: 0,
+    });
+  }
+  // The transcript pager slices these arrays as display order (oldest first),
+  // so seeding older rows at the end has to be sorted back into place.
+  messages[roomOne].sort(
+    (a, b) => a.received_at - b.received_at || (a.seq || 0) - (b.seq || 0),
+  );
+  direct.sort((a, b) => a.received_at - b.received_at || (a.seq || 0) - (b.seq || 0));
+}
+
 const devices = empty
   ? []
   : [
@@ -535,10 +584,53 @@ export function installMock() {
             return contacts.slice();
           case "list_rooms":
             return roomRows();
-          case "recent_messages":
-            return recentRows().slice(0, Number(args.limit) || 200);
-          case "room_messages":
-            return (messages[args.roomId] || []).slice(-Number(args.limit || 200));
+          case "recent_messages": {
+            const limit = Math.min(Number(args.limit) || 200, 200);
+            let rows = recentRows();
+            const before = args.before;
+            if (before) {
+              rows = rows.filter(
+                (m) =>
+                  m.received_at < before.received_at ||
+                  (m.received_at === before.received_at && m.event_id < before.event_id),
+              );
+            }
+            return { rows: rows.slice(0, limit), has_more: rows.length > limit };
+          }
+          case "room_messages": {
+            const limit = Math.min(Number(args.limit) || 200, 200);
+            const all = messages[args.roomId] || [];
+            const before = args.before;
+            const end = before
+              ? Math.max(0, all.findIndex((m) => m.event_id === before.event_id))
+              : all.length;
+            const start = Math.max(0, end - limit);
+            return { rows: all.slice(start, end), has_more: start > 0 };
+          }
+          case "search_messages": {
+            const needle = String(args.query || "").trim().toLowerCase();
+            const limit = Math.min(Number(args.limit) || 50, 50);
+            if (!needle) return [];
+            const hits = [];
+            const file = (kind, session, row) => {
+              const text = String(row.text || "");
+              if (!text || Number(row.kind) !== 0) return;
+              if (!text.toLowerCase().includes(needle)) return;
+              hits.push({
+                kind,
+                session_id: session,
+                event_id: row.event_id,
+                snippet: snippetOf(text, needle),
+                sent_at: Number(row.received_at) || 0,
+              });
+            };
+            for (const [roomId, rows] of Object.entries(messages)) {
+              for (const row of rows) file("room", roomId, row);
+            }
+            for (const row of direct) file("contact", row.peer, row);
+            hits.sort((a, b) => b.sent_at - a.sent_at);
+            return hits.slice(0, limit);
+          }
           case "room_treaty":
             return treaty(args.roomId);
           case "room_devices":

@@ -32,6 +32,8 @@ const props = defineProps({
   message: { type: Object, required: true },
   showName: { type: Boolean, default: false },
   grouped: { type: Boolean, default: false },
+  /// Set while a search hit is being revealed: the bubble flashes its outline.
+  highlight: { type: Boolean, default: false },
 });
 
 const rootEl = ref(null);
@@ -210,7 +212,7 @@ function onPointerLeave() {
     v-else
     ref="rootEl"
     class="msg"
-    :class="{ mine, grouped, failed: status === 'failed', picking, picked }"
+    :class="{ mine, grouped, failed: status === 'failed', picking, picked, 'msg-flash': highlight }"
     :data-event-id="message.event_id"
     @contextmenu="onContextMenu"
     @click="onPick"
