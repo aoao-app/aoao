@@ -101,14 +101,97 @@ jobs:
             crates/ao-client-desktop/build-info.txt
           retention-days: 14
 
+  # 只在 v* tag 上出安装包与 latest.json。独立 job + 独立 workflow 文件：
+  # 上面那个构建 job 与镜像 workflow 都不依赖它，这里失败不会连带它们。
   release:
-    name: 发布到 Release
+    name: 发布安装包
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/ao-client-desktop/frontend/package-lock.json
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/ao-client-desktop -> target
+
+      # 打包（NSIS/MSI）、渲染 updater 产物、按 minisign 签名都归 tauri CLI；
+      # Rust 编译仍走这个 crate 自己的 Cargo 工程（它不在根 workspace 里）。
+      - name: Tauri CLI
+        run: npm install --global @tauri-apps/cli@^2
+
+      # `tauri build` 先跑 tauri.conf.json 的 beforeBuildCommand（frontend 的
+      # `npm run build`），干净 runner 上没有 node_modules 会直接 vite: not found。
+      - name: 前端依赖
+        working-directory: crates/ao-client-desktop/frontend
+        run: npm ci
+
+      - name: 出安装包
+        working-directory: crates/ao-client-desktop
+        shell: bash
+        env:
+          # 桌面壳要用动态 UCRT，理由同上面的构建 job。
+          RUSTFLAGS: -C target-feature=-crt-static
+          # 私钥只来自仓库 secrets，永不入库；公钥由仓库变量注入，仓库里的
+          # tauri.conf.json 保持空值（= 关闭就地安装，只提示下载）。
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER_PUBKEY: ${{ vars.AOAO_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          # 发布版必须签名：latest.json 里的 signature 是客户端校验安装包的唯一
+          # 依据，缺任何一项都会产出一个谁也装不上的更新，所以这里直接失败而不是
+          # 悄悄退化成「只出安装包」。
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ] || [ -z "${UPDATER_PUBKEY}" ]; then
+            echo "::error::v* 发布需要仓库 secret TAURI_SIGNING_PRIVATE_KEY 与变量 AOAO_UPDATER_PUBKEY（latest.json 的签名与客户端校验都依赖它们）" >&2
+            exit 1
+          fi
+          # 应用版本号取自 tag：updater 比的是 semver，装出来的版本必须与
+          # latest.json 里的一致，所以用 --config 覆盖 tauri.conf.json 的 0.0.0。
+          config="{\"version\":\"${version}\",\"bundle\":{\"createUpdaterArtifacts\":true},\"plugins\":{\"updater\":{\"pubkey\":\"${UPDATER_PUBKEY}\"}}}"
+          tauri build --bundles nsis,msi --config "$config"
+
+      - name: 收集产物
+        working-directory: crates/ao-client-desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="target/release/bundle"
+          ls -R "$bundle"
+          mkdir -p out
+          cp "$bundle"/nsis/*-setup.exe out/
+          cp "$bundle"/msi/*.msi out/
+          # updater 产物（安装包的 zip 包装 + minisign 签名）只在签名构建里出现。
+          shopt -s nullglob
+          for archive in "$bundle"/nsis/*.nsis.zip "$bundle"/msi/*.msi.zip; do
+            cp "$archive" "$archive.sig" out/
+          done
+          ls -l out
+
+      - name: 生成 latest.json
+        working-directory: crates/ao-client-desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          # tauri v2 CLI 只出 <archive>.sig，不出这份清单；没有签名产物时脚本
+          # 自己 exit 1，不会发布一个客户端无法校验的更新。
+          node ../../.github/scripts/latest-json.mjs out
+
       - name: 取产物
         uses: actions/download-artifact@v4
         with:
@@ -116,9 +199,32 @@ jobs:
           path: dist
 
       - name: 命名
-        run: mv dist/ao-client-desktop.exe "dist/aoao-client-${GITHUB_REF_NAME}.exe"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # upload-artifact@v4 把多路径的公共祖先（crates/ao-client-desktop）当
+          # artifact 根，所以下下来是 dist/target/release/ao-client-desktop.exe，
+          # 不是放在 dist 顶层。
+          exe="$(find dist -type f -name ao-client-desktop.exe | head -n1)"
+          test -n "$exe"
+          mv "$exe" "dist/aoao-client-${GITHUB_REF_NAME}.exe"
+          test -s "dist/aoao-client-${GITHUB_REF_NAME}.exe"
+
+      - name: 校验发布产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l dist crates/ao-client-desktop/out
+          # 上传前确认三样都在：改名后的 exe、签名过的 NSIS 包装、latest.json。
+          # 少一样就说明前面某步静默漏了文件，发布出去会是一个装不上的更新。
+          test -s "dist/aoao-client-${GITHUB_REF_NAME}.exe"
+          test -s "$(find crates/ao-client-desktop/out -maxdepth 1 -type f -name '*.nsis.zip' | head -n1)"
+          test -s crates/ao-client-desktop/out/latest.json
 
       - name: 上传到 Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/aoao-client-*.exe
+          files: |
+            dist/aoao-client-*.exe
+            crates/ao-client-desktop/out/*
+

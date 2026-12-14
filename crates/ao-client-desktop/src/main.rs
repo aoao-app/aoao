@@ -41,6 +41,11 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_updater::UpdaterExt as _;
+
+// `ManagerExt` is the autostart plugin's accessor (`app.autolaunch()`); aliased
+// so it cannot be confused with `tauri::Manager`.
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
 
 /// Live connection state for the window.
 ///
@@ -3089,6 +3094,226 @@ fn notify_inbound(
     }
 }
 
+/* ---- launch at login and in-app updates ------------------------------- */
+
+/// Where a user whose build carries no signing key goes instead: the GitHub
+/// Releases page that `tauri.conf.json` → `plugins.updater.endpoints` also reads.
+/// One place, so the endpoint and the page cannot drift apart.
+const UPDATE_RELEASE_PAGE: &str = "https://github.com/aoao-app/aoao/releases/latest";
+
+/// Returned by `install_update` when this build carries no signing public key
+/// (`plugins.updater.pubkey` empty). The surface matches on the code, not on
+/// prose, so the message stays translatable.
+const UPDATE_UNSIGNED: &str = "update:signature-not-configured";
+
+/// File under the client data directory holding the local seconds of the last
+/// successful daily check.
+const UPDATE_CHECK_STAMP: &str = "update-check";
+
+/// At most one automatic check per day.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Launch-at-login state as the settings switch sees it.
+#[derive(Serialize)]
+struct AutostartView {
+    /// What the OS reports after the call, not what was requested: a locked-down
+    /// machine can refuse the registration, and the switch must show that.
+    enabled: bool,
+}
+
+/// Read the launch-at-login switch.
+///
+/// The plugin owns the platform difference — a `Run` value under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, an XDG
+/// autostart entry on Linux, a LaunchAgent plist on macOS — so this shell has no
+/// `cfg` branch of its own to break on the other targets.
+#[tauri::command]
+async fn autostart_status(app: tauri::AppHandle) -> Result<AutostartView, String> {
+    let enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
+    Ok(AutostartView { enabled })
+}
+
+/// Version this build runs. The update block shows it before the first check,
+/// so it needs no network and cannot be a stale cached answer.
+#[tauri::command]
+async fn app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+/// Turn launch-at-login on or off. Disabling removes the registry value again,
+/// which is why the switch is reversible rather than one-way.
+#[tauri::command]
+async fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<AutostartView, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable().map_err(|e| e.to_string())?;
+    } else {
+        manager.disable().map_err(|e| e.to_string())?;
+    }
+    let enabled = manager.is_enabled().map_err(|e| e.to_string())?;
+    Ok(AutostartView { enabled })
+}
+
+/// What `check_update` answers.
+#[derive(Serialize, Clone)]
+struct UpdateView {
+    /// Version this build runs, from the Tauri package info (a release build is
+    /// compiled with the release tag's version).
+    current: String,
+    available: bool,
+    version: Option<String>,
+    notes: Option<String>,
+    /// False when the build has no signing public key: the download could not
+    /// be verified, so the surface offers the release page instead of install.
+    can_install: bool,
+    /// True on Windows, where installing hands the update to the NSIS/MSI
+    /// installer and ends this process (`tauri-plugin-updater`'s
+    /// `install_inner`); the installer then relaunches the app because
+    /// `restart_after_install` defaults to true. The surface must say that
+    /// instead of offering a 「重启」 step that never runs. On Linux and macOS
+    /// the bundle is patched in place and the call returns, so the running
+    /// build stays the old one until `restart_app`.
+    install_exits: bool,
+    /// Where a manual download goes; always present, used by the no-key branch.
+    release_page: String,
+}
+
+/// The signing public key this build carries (minisign, as base64 text).
+///
+/// Empty is a supported state, not a misconfiguration: a release built before
+/// someone added the key must still start, still check, and still tell the user
+/// a new version exists — it simply cannot install it in place. The key is not
+/// code: it lives in `tauri.conf.json` so rotating it needs no rebuild of this
+/// file's logic, and no private key material ever enters the repository (the
+/// release workflow signs from `TAURI_SIGNING_PRIVATE_KEY` in repository
+/// secrets).
+fn updater_pubkey(app: &tauri::AppHandle) -> String {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|cfg| cfg.get("pubkey"))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Ask the release endpoint whether a newer build exists. Downloads nothing.
+async fn lookup_update(app: &tauri::AppHandle) -> Result<UpdateView, String> {
+    let current = app.package_info().version.to_string();
+    let can_install = !updater_pubkey(app).is_empty();
+    let update = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match update {
+        Some(update) => UpdateView {
+            current,
+            available: true,
+            version: Some(update.version.clone()),
+            notes: update.body.clone(),
+            can_install,
+            install_exits: cfg!(windows),
+            release_page: UPDATE_RELEASE_PAGE.to_string(),
+        },
+        None => UpdateView {
+            current,
+            available: false,
+            version: None,
+            notes: None,
+            can_install,
+            install_exits: cfg!(windows),
+            release_page: UPDATE_RELEASE_PAGE.to_string(),
+        },
+    })
+}
+
+/// Manual check behind the settings button. A failure is returned so the button
+/// can say so; the automatic check below swallows it instead.
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<UpdateView, String> {
+    lookup_update(&app).await
+}
+
+/// Download, verify and install the announced update.
+///
+/// The signature is verified by the plugin against `plugins.updater.pubkey`
+/// before anything is installed.
+///
+/// What happens afterwards is platform-specific and the surface is told via
+/// `UpdateView::install_exits`: on Windows the plugin launches the installer and
+/// ends this process (`Update::install_inner`), and because
+/// `restart_after_install` defaults to true the installer brings the app back up
+/// when it is done — so this call never returns and nothing here restarts the
+/// app. On Linux and macOS the bundle is replaced in place and the call returns
+/// with the old build still running, which is what the 「重启」 button is for.
+///
+/// `Ok(false)` means the endpoint no longer offers an update (the release was
+/// withdrawn between the check and this call): nothing was installed, so the
+/// surface must not claim one.
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<bool, String> {
+    if updater_pubkey(&app).is_empty() {
+        return Err(UPDATE_UNSIGNED.to_string());
+    }
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    update
+        .download_and_install(|_chunk, _total| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Restart into the freshly installed build. Only the 「重启」 button calls this.
+#[tauri::command]
+async fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    app.restart()
+}
+
+/// One update check per day at most, off the launch path.
+///
+/// Failure is silent by design: no release yet (404), an offline machine or a
+/// proxy that eats GitHub must not interrupt someone who only wanted to read
+/// mail. The reason still reaches the debug log via `eprintln!`, and the stamp is
+/// written only after a lookup that actually reached the endpoint, so a launch
+/// that was offline retries next time instead of waiting a day.
+fn spawn_daily_update_check(app: tauri::AppHandle, data_dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("aoao-update-check".into())
+        .spawn(move || {
+            // The first pass and the window get the network first: an update
+            // check must never slow a launch down.
+            std::thread::sleep(Duration::from_secs(15));
+            let stamp = data_dir.join(UPDATE_CHECK_STAMP);
+            let last = std::fs::read_to_string(&stamp)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let now = unix_now();
+            if now.saturating_sub(last) < UPDATE_CHECK_INTERVAL.as_secs() {
+                return;
+            }
+            match tauri::async_runtime::block_on(lookup_update(&app)) {
+                Ok(view) => {
+                    let _ = std::fs::write(&stamp, now.to_string());
+                    if view.available {
+                        let _ = app.emit("aoao://update-available", view);
+                    }
+                }
+                Err(e) => eprintln!("update check: {e}"),
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("update check thread: {e}");
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         // Single instance first, as the plugin requires: a second launch reaches
@@ -3119,6 +3344,15 @@ fn main() {
         // permission of its own.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Launch at login and in-app updates from GitHub Releases. Both are
+        // driven from Rust commands only, so the window gains no plugin
+        // permission of its own and the capability list stays as narrow as it
+        // was.
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // Closing the window hides it to the notification area instead of
         // ending the process: the maintenance loop stays up, so mail that
         // arrives while the window is closed still toasts and still moves the
@@ -3147,6 +3381,7 @@ fn main() {
             // Connection state lives beside the worker so `runtime_status` can
             // answer without queueing behind a network pass.
             let runtime = Arc::new(Mutex::new(RuntimeStatus::default()));
+            let update_dir = dir.clone();
             app.manage(AppState {
                 worker: worker.clone(),
                 runtime: runtime.clone(),
@@ -3156,6 +3391,10 @@ fn main() {
                 unread: Arc::new(AtomicU64::new(0)),
                 data_dir: dir,
             });
+
+            // Daily update check: its own thread, one lookup per day at most,
+            // silent on failure. Nothing here touches the window's launch path.
+            spawn_daily_update_check(app.handle().clone(), update_dir);
 
             // A click on a toast is the only way back into the conversation it
             // came from. The plugin reports a click only while an action
@@ -3357,7 +3596,15 @@ fn main() {
             ui_ready,
             set_notification_prefs,
             set_unread_total,
-            set_quit_on_close
+            set_quit_on_close,
+            // Launch at login and updates: the switch, the manual check, the
+            // install and the restart that follows it.
+            autostart_status,
+            set_autostart,
+            app_version,
+            check_update,
+            install_update,
+            restart_app
         ])
         .run(tauri::generate_context!())
         .expect("tauri run");

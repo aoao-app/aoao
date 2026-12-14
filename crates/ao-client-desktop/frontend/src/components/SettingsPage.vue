@@ -7,18 +7,24 @@ import {
   appDataDir,
   apDomainChoices,
   attachServiceNode,
+  checkUpdates,
   closeSettings,
   copy,
   exportHistory,
+  installUpdate,
+  loadAppVersion,
+  loadAutostart,
   loadDevices,
   loadHomeAps,
   localOnlyMode,
   myCard,
   openDataDir,
   openDialog,
+  openExternal,
   openMenu,
   prefs,
   prepareAvatar,
+  restartApp,
   roomName,
   saveProfile,
   setDensityPreference,
@@ -27,8 +33,10 @@ import {
   setThemePreference,
   stamp,
   state,
+  startup,
   syncNow,
   toast,
+  toggleAutostart,
   toggleMuteRoom,
   toggleQuitOnClose,
   uploadAvatar,
@@ -137,6 +145,26 @@ const me = computed(() => state.identity || {});
 const lastSyncLabel = computed(() =>
   prefs.lastSyncAt ? stamp(prefs.lastSyncAt / 1000) : T.neverSynced,
 );
+
+// The update block states one line: what the last check found. `installed` wins
+// over everything else because the running build is already the old one.
+const updateLabel = computed(() => {
+  if (startup.installed) return T.updateInstalled;
+  if (startup.checking) return T.updateChecking;
+  if (startup.info?.available) return T.updateAvailable(startup.info.version);
+  if (startup.info) return T.updateLatest;
+  return T.updateCurrent(startup.version || "—");
+});
+// In-place install needs a signing key baked into the build; without one the
+// only honest action is the download page, so the two buttons never coexist.
+const canInstall = computed(
+  () => Boolean(startup.info?.available && startup.info?.can_install && !startup.installed),
+);
+const downloadPage = computed(() => startup.info?.release_page || "");
+// Windows hands the update to the installer and ends this process, so there is
+// no 「安装完成」 moment in this window and no restart button to show; the
+// installer brings the app back up on its own.
+const installExits = computed(() => Boolean(startup.info?.install_exits));
 
 function choose(id) {
   state.settingsSection = id;
@@ -331,7 +359,13 @@ function loadSection(id) {
   if (id === "card") loadCard();
   else if (id === "devices") loadDeviceRows();
   else if (id === "backup") loadBackup();
-  else if (id === "advanced") loadNodes();
+  else if (id === "advanced") {
+    loadNodes();
+    // The startup entry and the build version live in the shell; neither is a
+    // network read, so the section can ask for them as it opens.
+    void loadAutostart();
+    void loadAppVersion();
+  }
 }
 
 watch(() => state.settingsSection, loadSection, { immediate: true });
@@ -681,6 +715,49 @@ watch(
           </div>
           <p v-if="exportPath" class="muted small">{{ T.exportedPath(exportPath) }}</p>
           <p v-if="exportError" class="danger-text small">{{ exportError }}</p>
+
+          <h3 class="subhead">{{ T.startupSection }}</h3>
+          <label v-if="startup.autostartKnown" class="switch-row">
+            <span class="switch-title">{{ T.autostartLabel }}</span>
+            <input
+              type="checkbox"
+              role="switch"
+              :checked="startup.autostart"
+              :aria-label="T.autostartLabel"
+              @change="toggleAutostart()"
+            />
+          </label>
+          <p v-if="startup.autostartKnown" class="muted small">{{ T.autostartHint }}</p>
+          <p v-if="startup.autostartError" class="danger-text small">{{ startup.autostartError }}</p>
+
+          <h3 class="subhead">{{ T.updateSection }}</h3>
+          <p class="muted small">{{ updateLabel }}</p>
+          <div class="inline-form">
+            <button class="ghost" :disabled="startup.checking || startup.installing" @click="checkUpdates()">
+              {{ startup.checking ? T.updateChecking : T.updateCheck }}
+            </button>
+            <button v-if="canInstall" :disabled="startup.installing" @click="installUpdate()">
+              {{ startup.installing ? T.updateInstalling : T.updateInstall }}
+            </button>
+            <button
+              v-else-if="downloadPage"
+              class="ghost"
+              :disabled="startup.installing"
+              @click="openExternal(downloadPage)"
+            >
+              {{ T.updateDownload }}
+            </button>
+            <button v-if="startup.installed && !installExits" @click="restartApp()">
+              {{ T.updateRestart }}
+            </button>
+          </div>
+          <p v-if="installExits && startup.info?.available" class="muted small">
+            {{ T.updateInstallExits }}
+          </p>
+          <p v-if="startup.error" class="danger-text small">{{ startup.error }}</p>
+          <p v-if="startup.info?.available && !startup.info?.can_install" class="muted small">
+            {{ T.updateSignatureMissing }}
+          </p>
         </section>
 
         <section v-else class="settings-card">

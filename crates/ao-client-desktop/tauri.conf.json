@@ -38,5 +38,13 @@
     "active": true,
     "targets": [],
     "icon": ["icons/icon.ico"]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/aoao-app/aoao/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
   }
 }

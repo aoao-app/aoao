@@ -854,6 +854,31 @@ export function installMock() {
             // The preview shell only needs the round-trip; the real shell keeps
             // these in memory.
             return null;
+          case "autostart_status":
+            return { enabled: false };
+          case "set_autostart":
+            return { enabled: Boolean(args.enabled) };
+          case "app_version":
+            return "0.0.0";
+          case "check_update":
+            // Preview data reports a newer release so the block can be reviewed
+            // without publishing one; `can_install: false` is the state a build
+            // without a signing key is actually in.
+            return {
+              current: "0.0.0",
+              available: true,
+              version: "0.0.1-preview",
+              notes: "",
+              can_install: false,
+              // The preview runs in a browser, so the non-exiting branch (Linux /
+              // macOS) is the one being reviewed.
+              install_exits: false,
+              release_page: "https://github.com/aoao-app/aoao/releases/latest",
+            };
+          case "install_update":
+            throw new Error("update:signature-not-configured");
+          case "restart_app":
+            return null;
           case "set_unread_total": {
             // No taskbar badge in a browser tab: mirror the title fallback the
             // real shell uses when the badge is unavailable.

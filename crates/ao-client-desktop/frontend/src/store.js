@@ -317,6 +317,132 @@ export async function pushQuitOnClose() {
   }
 }
 
+/* ---- startup and updates --------------------------------------------- */
+
+/*
+ * Both are shell-owned: the switch writes a system-level registration and the
+ * update check talks to GitHub from the Rust process, so the window only
+ * mirrors what the shell reports. The state therefore lives in memory, not in
+ * localStorage: the operating system is the store of record, and a user who
+ * removed the startup entry from outside must see the switch follow on the next
+ * read instead of a remembered lie.
+ */
+export const startup = reactive({
+  autostart: false,
+  /// False when the shell has no `autostart_status` (an older build): the
+  /// settings page then hides the switch rather than showing an unknown state.
+  autostartKnown: false,
+  autostartError: "",
+  /// This build's version, read once from the shell.
+  version: "",
+  /// Answer of the last successful check, manual or automatic.
+  info: null,
+  checking: false,
+  error: "",
+  installing: false,
+  installed: false,
+});
+
+export async function loadAutostart() {
+  try {
+    const view = await call("autostart_status");
+    startup.autostart = Boolean(view?.enabled);
+  } catch {
+    startup.autostartKnown = false;
+    return;
+  }
+  startup.autostartKnown = true;
+}
+
+/// This build's own version, shown before the first check has run. No network,
+/// so opening the section costs nothing.
+export async function loadAppVersion() {
+  try {
+    startup.version = String(await call("app_version"));
+  } catch {
+    /* older shell: the update block falls back to a dash */
+  }
+}
+
+export async function toggleAutostart() {
+  const next = !startup.autostart;
+  startup.autostartError = "";
+  try {
+    const view = await call("set_autostart", { enabled: next });
+    startup.autostart = Boolean(view?.enabled);
+    startup.autostartKnown = true;
+  } catch {
+    startup.autostartError = T.autostartFailed;
+  }
+  return startup.autostart;
+}
+
+/// The manual check reports its failure: the button was pressed on purpose.
+/// The daily automatic check stays silent instead.
+export async function checkUpdates() {
+  if (startup.checking) return startup.info;
+  startup.checking = true;
+  startup.error = "";
+  try {
+    startup.info = await call("check_update");
+    startup.installed = false;
+  } catch {
+    startup.error = T.updateFailed;
+  } finally {
+    startup.checking = false;
+  }
+  return startup.info;
+}
+
+export async function installUpdate() {
+  if (startup.installing) return;
+  startup.installing = true;
+  startup.error = "";
+  try {
+    // True only when something was actually installed. On Windows the call
+    // never returns after that point (the installer takes over and reopens the
+    // app); `false` means the release disappeared and nothing was applied.
+    const installed = await call("install_update");
+    startup.installed = installed === true;
+    if (installed !== true) startup.info = null;
+  } catch (error) {
+    // The shell refuses to install when the build carries no signing key. Say
+    // that instead of the generic failure, so the download page is the obvious
+    // next step.
+    startup.error = String(error || "").includes("update:signature-not-configured")
+      ? T.updateSignatureMissing
+      : T.updateFailed;
+  } finally {
+    startup.installing = false;
+  }
+}
+
+export async function restartApp() {
+  try {
+    await call("restart_app");
+  } catch {
+    /* the process is on its way out; nothing left to report */
+  }
+}
+
+/// The daily check runs in the shell; its answer arrives as an event so the
+/// settings page and a toast can show it without polling.
+export async function subscribeUpdateEvents() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return;
+  try {
+    await listen("aoao://update-available", (event) => {
+      const info = event?.payload;
+      if (!info?.available) return;
+      startup.info = info;
+      startup.error = "";
+      toast(T.updateReadyToast(info.version));
+    });
+  } catch {
+    /* older shell: no update channel */
+  }
+}
+
 /// The unread total the shell renders. A refresh re-renders the same number
 /// every few seconds, so a pass in flight folds the next request into one more
 /// call instead of queueing them.
@@ -713,11 +839,14 @@ export async function boot() {
   await subscribeCoreEvents();
   await subscribeOpenSession();
   await subscribeTyping();
+  await subscribeUpdateEvents();
   bindTypingBlur();
   // The shell decides on toasts and draws the unread count; both need this
   // window's preferences, which live in localStorage.
   void pushNotificationPrefs();
   void pushQuitOnClose();
+  // The OS owns launch-at-login; read what it currently says.
+  void loadAutostart();
   pushUnreadTotal();
   if (state.previewMode) toast(T.previewDataToast);
   await refresh();

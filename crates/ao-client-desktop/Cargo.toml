@@ -24,6 +24,11 @@ tauri-plugin-notification = "2"
 # so the WebView never gains a filesystem capability of its own.
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+# Launch-at-login (Windows registry Run key, Linux XDG autostart, macOS LaunchAgent)
+# and in-app updates from GitHub Releases. Both are driven from Rust commands, so
+# the window gains no plugin permission of its own.
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2"
 # Clipboard images reach the shell as base64: a pasted image has no path.
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
@@ -45,5 +50,7 @@ webview2-com = "0.39"
 windows-core = "0.62"
 
 [features]
-# Tauri's default feature set pulls an updater we do not ship yet.
+# No features of this crate's own: the shell picks what it needs on the `tauri`
+# dependency above, and launch-at-login and updates come from plugins rather than
+# optional features.
 default = []
