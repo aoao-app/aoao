@@ -27,6 +27,7 @@ use ao_core::wire::{
 };
 use ed25519_dalek::SigningKey;
 
+use crate::export;
 use crate::host::{
     self, decode_list, encode_list, Append, Clock, ContactRow, Endpoint, EventRow, Keystore,
     MediaRow, Objects, OutboxRow, Random, RoomRow, Storage, Transport,
@@ -3104,6 +3105,151 @@ impl Client {
             out.drain(..out.len() - limit);
         }
         Ok(out)
+    }
+
+    /// One room's history as readable rows — what a human-readable export
+    /// writes.
+    ///
+    /// Same entries as [`Client::room_messages`]: the transcript's visible
+    /// kinds, sealed bodies opened through the same path. What changes is the
+    /// addressing — an author is named, never printed as a device key or an
+    /// address — and that a sealed body this device cannot open stays in the
+    /// document as [`export::ExportBody::Unreadable`] instead of vanishing.
+    /// A quietly shorter history would misrepresent the room.
+    pub fn room_export(
+        &mut self,
+        room_id: host::Key32,
+        limit: usize,
+    ) -> Result<Vec<export::ExportRow>> {
+        let rows = self.room_messages(room_id, limit)?;
+        // Quoted rows are resolved from these same opened bodies: a sealed
+        // payload's outer bytes are ciphertext, so decoding them again would
+        // print garbage where the original message should be.
+        let mut opened: HashMap<(host::Key32, u64), (host::Key32, String, bool)> =
+            HashMap::with_capacity(rows.len());
+        for row in &rows {
+            if !row.opened || row.kind != KIND_MESSAGE {
+                continue;
+            }
+            let content = ao_core::media::ContentPayload::from_bytes(&row.body);
+            let author = if row.author == [0u8; 32] {
+                row.writer
+            } else {
+                row.author
+            };
+            opened.insert(
+                (row.writer, row.seq),
+                (author, content.text, content.manifest.is_some()),
+            );
+        }
+        let mut out: Vec<export::ExportRow> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let sent_at = row.client_time.max(0) as u64;
+            let author = if row.author == [0u8; 32] {
+                row.writer
+            } else {
+                row.author
+            };
+            // An un-openable sealed body keeps its place but cannot be
+            // attributed: the certificate lives inside the ciphertext.
+            if !row.opened {
+                out.push(export::ExportRow {
+                    author: export::UNKNOWN_AUTHOR.to_string(),
+                    sent_at,
+                    body: export::ExportBody::Unreadable,
+                });
+                continue;
+            }
+            let author = self.export_author_name(author);
+            let body = match row.kind {
+                KIND_MESSAGE => {
+                    let content = ao_core::media::ContentPayload::from_bytes(&row.body);
+                    export::ExportBody::Message {
+                        text: content.text,
+                        quote: content
+                            .quote
+                            .as_ref()
+                            .map(|quote| self.export_quote(&opened, quote)),
+                        attachment: content.manifest.as_ref().map(|manifest| {
+                            export::ExportAttachment {
+                                mime: manifest.mime.clone(),
+                                size: manifest.size,
+                            }
+                        }),
+                        forwarded_from: content.forward_from,
+                    }
+                }
+                KIND_POLICY => export::ExportBody::Event(export::EVENT_SETTINGS.to_string()),
+                KIND_JOIN_APPROVE => {
+                    export::ExportBody::Event(export::EVENT_JOIN_APPROVED.to_string())
+                }
+                KIND_JOIN_REJECT => {
+                    export::ExportBody::Event(export::EVENT_JOIN_REJECTED.to_string())
+                }
+                KIND_DEVICE_ADD => {
+                    export::ExportBody::Event(export::EVENT_DEVICE_ADDED.to_string())
+                }
+                // Everything else in a room log is protocol bookkeeping — a
+                // receipt, a profile card, a commit — and is not a transcript
+                // entry, exactly as the chat pane decides.
+                _ => continue,
+            };
+            out.push(export::ExportRow {
+                author,
+                sent_at,
+                body,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Display name for one member in a document that names people.
+    ///
+    /// Own profile first, then the profile carried by a stored contact card,
+    /// then a neutral fallback. Never the address and never the device key:
+    /// `writer` is a signing key, and a transcript is for readers.
+    fn export_author_name(&self, identity: host::Key32) -> String {
+        let name = self
+            .member_profile(identity)
+            .ok()
+            .flatten()
+            .map(|profile| profile.display_name.trim().to_string())
+            .unwrap_or_default();
+        if !name.is_empty() {
+            return name;
+        }
+        if identity == self.member {
+            export::ME_FALLBACK.to_string()
+        } else {
+            export::MEMBER_FALLBACK.to_string()
+        }
+    }
+
+    /// The message a reply answers, as far as this device can resolve it
+    /// (§5.2 key 4). A missing row or an undecodable body reports absence; the
+    /// reply itself is never affected.
+    fn export_quote(
+        &self,
+        opened: &HashMap<(host::Key32, u64), (host::Key32, String, bool)>,
+        quote: &EventRef,
+    ) -> export::ExportQuote {
+        let absent = export::ExportQuote {
+            author: String::new(),
+            text: String::new(),
+            has_media: false,
+            available: false,
+        };
+        let Some((author, text, has_media)) = opened.get(&(quote.writer, quote.seq)) else {
+            // Not in this transcript window (or from another channel): the reply
+            // stays readable and its quote block says the original is gone.
+            return absent;
+        };
+        export::ExportQuote {
+            author: self.export_author_name(*author),
+            text: text.clone(),
+            has_media: *has_media,
+            available: true,
+        }
     }
 
     /// The member→devices table of one room (§16 G3), read from storage.

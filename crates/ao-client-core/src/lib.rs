@@ -5,6 +5,7 @@
 //! A host calls in, the core answers; `tick` advances background work.
 
 pub mod client;
+pub mod export;
 pub mod host;
 pub mod notify;
 
@@ -14,6 +15,7 @@ pub use client::{
     ReceiptSent, RoomCreated, RoomDevice, RoomMessage, RoomPullOutcome, Rotation, SendOutcome,
     SendState, SessionNegotiated, SessionState,
 };
+pub use export::{ExportAttachment, ExportBody, ExportDoc, ExportFormat, ExportQuote, ExportRow};
 pub use host::{
     Append, Clock, ContactRow, Endpoint, Error as HostError, EventRow, Keystore, OutboxRow,
     PushReply, Random, RoomAck, RoomRow, Storage, Transport, TransportError, TransportResult,

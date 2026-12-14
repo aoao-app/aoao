@@ -20,6 +20,7 @@ import {
   myCard,
   openDataDir,
   openDialog,
+  openExportsDir,
   openExternal,
   openMenu,
   prefs,
@@ -74,6 +75,13 @@ const fontOptions = computed(() => [
 const densityOptions = computed(() => [
   { id: "compact", label: T.densityCompact },
   { id: "standard", label: T.densityStandard },
+]);
+
+// Readable by default: the JSON dump is for diagnostics, not for reading.
+const exportFormatOptions = computed(() => [
+  { id: "markdown", label: T.exportFormatMarkdown },
+  { id: "txt", label: T.exportFormatText },
+  { id: "json", label: T.exportFormatJson },
 ]);
 
 const profile = reactive({
@@ -138,7 +146,10 @@ const nodesLoaded = ref(false);
 const nodesBusy = ref(false);
 const syncBusy = ref(false);
 const exportRoomId = ref(state.rooms[0]?.room_id || "");
+const exportFormat = ref("markdown");
 const exportPath = ref("");
+const exportUnreadable = ref(0);
+const exportBusy = ref(false);
 const exportError = ref("");
 
 const me = computed(() => state.identity || {});
@@ -331,13 +342,28 @@ async function runSync() {
 }
 
 async function runExport() {
-  if (!exportRoomId.value) return;
+  if (!exportRoomId.value || exportBusy.value) return;
   exportError.value = "";
+  exportBusy.value = true;
   try {
-    exportPath.value = await exportHistory(exportRoomId.value);
-    await copy(exportPath.value, T.exportPathCopied);
+    const view = await exportHistory(exportRoomId.value, exportFormat.value);
+    exportPath.value = view.path;
+    exportUnreadable.value = view.undecrypted;
+    await copy(view.path, T.exportPathCopied);
   } catch (e) {
     exportError.value = String(e);
+  } finally {
+    exportBusy.value = false;
+  }
+}
+
+/// 「打开目录」: the export page prints a path; this takes the user there
+/// instead of asking them to paste it into a file manager.
+async function openExportFolder() {
+  try {
+    await openExportsDir();
+  } catch (e) {
+    toast(T.actionFailed(String(e)), "error");
   }
 }
 
@@ -711,10 +737,25 @@ watch(
                 {{ roomName(room.room_id) }}
               </option>
             </select>
-            <button :disabled="!exportRoomId" @click="runExport">{{ T.exportAction }}</button>
+            <select v-model="exportFormat" :aria-label="T.exportFormat">
+              <option v-for="option in exportFormatOptions" :key="option.id" :value="option.id">
+                {{ option.label }}
+              </option>
+            </select>
+            <button :disabled="!exportRoomId || exportBusy" @click="runExport">
+              {{ T.exportAction }}
+            </button>
           </div>
-          <p v-if="exportPath" class="muted small">{{ T.exportedPath(exportPath) }}</p>
+          <p v-if="exportPath" class="muted small selectable">
+            {{ T.exportedPath(exportPath) }}
+          </p>
+          <p v-if="exportPath && exportUnreadable" class="muted small">
+            {{ T.exportedUndecrypted(exportUnreadable) }}
+          </p>
           <p v-if="exportError" class="danger-text small">{{ exportError }}</p>
+          <button v-if="exportPath" class="ghost" @click="openExportFolder">
+            {{ T.exportOpenDir }}
+          </button>
 
           <h3 class="subhead">{{ T.startupSection }}</h3>
           <label v-if="startup.autostartKnown" class="switch-row">

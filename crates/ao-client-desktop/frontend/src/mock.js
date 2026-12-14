@@ -843,8 +843,17 @@ export function installMock() {
             }
             return BOB;
           }
-          case "export_room":
-            return "/tmp/aoao/exports/room-history.json";
+          case "export_room": {
+            const format = String(args.format || "markdown");
+            const ext = format === "json" ? "json" : format === "txt" ? "txt" : "md";
+            return {
+              path: `/tmp/aoao/exports/room-history.${ext}`,
+              entries: 50,
+              undecrypted: 0,
+            };
+          }
+          case "open_exports_dir":
+            return "/tmp/aoao/exports";
           case "app_data_dir":
             return "/tmp/aoao/app-data";
           case "open_data_dir":

@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ao_client_core::client::Compose;
+use ao_client_core::export::{ExportDoc, ExportFormat};
 use ao_client_core::{Client, Conversation};
 use ao_client_native::worker::{Backoff, Maintenance, Worker};
 use base64::Engine as _;
@@ -2482,53 +2483,129 @@ fn open_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// Write the room's public, signed history to a JSON file under the app data
-/// directory. No key material is included: treaty and event bytes only.
+/// What `export_room` wrote: the path the settings page prints, how many
+/// entries the file holds, and how many of them could not be decrypted.
+#[derive(Serialize)]
+struct ExportView {
+    path: String,
+    entries: usize,
+    /// Sealed history this device cannot open. Always 0 for the raw JSON dump,
+    /// which writes ciphertext as hex rather than pretending to read it.
+    undecrypted: usize,
+}
+
+/// Write a room's history under the app data directory, in the format the
+/// window asked for.
+///
+/// `json` is the machine dump and is unchanged: `writer`/`seq`/`kind`/`raw`
+/// hex, treaty bytes, no key material. `markdown` and `txt` are readable
+/// documents — authors named, sealed bodies opened through the client's own
+/// decrypt path, an un-openable entry kept as 「[无法解密的历史消息]」 — named
+/// after the room and the export day.
 #[tauri::command]
 async fn export_room(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     room_id: String,
-) -> Result<String, String> {
+    format: Option<String>,
+    tz_offset_minutes: Option<i32>,
+) -> Result<ExportView, String> {
     let room = key32(&room_id)?;
-    let (treaty_raw, events, now) = submit(state.worker.clone(), move |c| {
-        let row = c
-            .rooms()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|r| r.room_id == room)
-            .ok_or_else(|| "no such room".to_string())?;
-        let events = c.room_events(room, 4096).map_err(|e| e.to_string())?;
-        Ok((row.treaty_raw, events, c.now()))
-    })
-    .await?;
-    let body = serde_json::json!({
-        "exported_at": now,
-        "room_id": hex(&room),
-        "treaty": hex(&treaty_raw),
-        "events": events
-            .iter()
-            .map(|e| serde_json::json!({
-                "writer": hex(&e.writer),
-                "seq": e.seq,
-                "kind": e.kind,
-                "raw": hex(&e.raw),
-            }))
-            .collect::<Vec<_>>(),
-    });
+    let requested = format.unwrap_or_default();
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("exports");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}-{}.json", hex(&room)[..16].to_string(), now));
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
+
+    if requested.trim().is_empty() || requested.trim().eq_ignore_ascii_case("json") {
+        let (treaty_raw, events, now) = submit(state.worker.clone(), move |c| {
+            let row = c
+                .rooms()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|r| r.room_id == room)
+                .ok_or_else(|| "no such room".to_string())?;
+            let events = c.room_events(room, 4096).map_err(|e| e.to_string())?;
+            Ok((row.treaty_raw, events, c.now()))
+        })
+        .await?;
+        let body = serde_json::json!({
+            "exported_at": now,
+            "room_id": hex(&room),
+            "treaty": hex(&treaty_raw),
+            "events": events
+                .iter()
+                .map(|e| serde_json::json!({
+                    "writer": hex(&e.writer),
+                    "seq": e.seq,
+                    "kind": e.kind,
+                    "raw": hex(&e.raw),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let path = dir.join(format!("{}-{}.json", hex(&room)[..16].to_string(), now));
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(ExportView {
+            path: path.display().to_string(),
+            entries: events.len(),
+            undecrypted: 0,
+        });
+    }
+
+    let export =
+        ExportFormat::parse(&requested).ok_or_else(|| format!("未知的导出格式：{requested}"))?;
+    // The reader's own clock, not this process's idea of UTC: the window knows
+    // the offset, the core has no timezone.
+    let tz_offset_minutes = tz_offset_minutes.unwrap_or(0);
+    let (room_name, rows, now) = submit(state.worker.clone(), move |c| {
+        let row = c
+            .rooms()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|r| r.room_id == room)
+            .ok_or_else(|| "no such room".to_string())?;
+        // §6.1 misc key 2: the room's shared name, empty when unnamed. The
+        // document falls back to its own label for that case.
+        let room_name = ao_core::treaty::Treaty::from_bytes(&row.treaty_raw)
+            .map(|treaty| treaty.room_name().to_owned())
+            .unwrap_or_default();
+        let rows = c.room_export(room, 4096).map_err(|e| e.to_string())?;
+        Ok((room_name, rows, c.now()))
+    })
+    .await?;
+    let doc = ExportDoc {
+        room_name,
+        exported_at: now,
+        tz_offset_minutes,
+        rows,
+    };
+    let path = dir.join(doc.file_name(export));
+    std::fs::write(&path, doc.render(export)).map_err(|e| e.to_string())?;
+    Ok(ExportView {
+        path: path.display().to_string(),
+        entries: doc.rows.len(),
+        undecrypted: doc.undecrypted(),
+    })
+}
+
+/// Reveal the export directory. The settings page prints the path the export
+/// returned; this is the 「打开目录」 action behind it.
+#[tauri::command]
+async fn open_exports_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建导出目录：{e}"))?;
+    open_in_file_manager(&dir).map_err(|e| format!("无法打开文件管理器：{e}"))?;
+    Ok(dir.display().to_string())
 }
 
 /// One `CoreEvent` as the window sees it. The payload is deliberately plain
@@ -3585,6 +3662,7 @@ fn main() {
             app_data_dir,
             open_data_dir,
             export_room,
+            open_exports_dir,
             outbox_len,
             pending_joins,
             approve_join,

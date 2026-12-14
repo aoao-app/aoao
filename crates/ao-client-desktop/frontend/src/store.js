@@ -2401,8 +2401,23 @@ export async function importIdentity(recovery) {
   return identity;
 }
 
-export async function exportHistory(roomId) {
-  return call("export_room", { roomId });
+/// Export one room's history. `format` is `markdown` (readable document, the
+/// default), `txt` (same document without markup) or `json` (the raw wire
+/// dump). The answer is `{ path, entries, undecrypted }`.
+///
+/// The local UTC offset travels with the call: the shell prints the
+/// timestamps, and only the window knows the user's timezone.
+export async function exportHistory(roomId, format = "markdown") {
+  return call("export_room", {
+    roomId,
+    format,
+    tzOffsetMinutes: -new Date().getTimezoneOffset(),
+  });
+}
+
+/// Reveal the export directory the last export wrote into.
+export async function openExportsDir() {
+  return call("open_exports_dir");
 }
 
 export async function appDataDir() {
