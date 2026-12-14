@@ -239,6 +239,12 @@ pub struct RoomMessage {
     pub author: host::Key32,
     pub seq: u64,
     pub event_id: host::Key32,
+    /// `Event.client_time` in seconds: when the author wrote it, for the
+    /// transcript's order (see [`host::EventRow::client_time`]).
+    pub client_time: i64,
+    /// When this device stored the event, in seconds — the local arrival time
+    /// the session list previews and unread counts keep using.
+    pub received_at: u64,
     pub kind: u64,
     pub body: Vec<u8>,
     /// False when the payload could not be opened (no group / bad ciphertext).
@@ -3539,6 +3545,7 @@ impl Client {
             room,
             raw: d.event.to_bytes().map_err(protocol)?,
             received_at: now,
+            client_time: d.event.client_time as i64,
         };
         let appended = self.storage.put_event(&row)?;
         // §16 G3: a verified announcement updates the room's device table right
@@ -3647,6 +3654,8 @@ fn room_message(entry: &RoomLogEntry) -> RoomMessage {
             .unwrap_or([0u8; 32]),
         seq: entry.row.seq,
         event_id: entry.row.id,
+        client_time: entry.row.client_time,
+        received_at: entry.row.received_at,
         kind: entry
             .inner
             .as_ref()

@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod host;
+pub mod notify;
 
 pub use client::{
     Client, ClientError, CoreEvent, Deps, GrantSent, InviteAccepted, JoinAttempt, JoinRecord,

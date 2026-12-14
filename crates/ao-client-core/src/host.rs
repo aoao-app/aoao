@@ -58,6 +58,12 @@ pub struct EventRow {
     pub room: Option<Key32>,
     pub raw: Vec<u8>,
     pub received_at: u64,
+    /// `Event.client_time`: the sender's own clock in seconds (§4.2). Display
+    /// only inside the protocol, never a causal order — but it is the one thing
+    /// a transcript can order two writers by, because `seq` is per writer.
+    /// `i64` because that is the column type; a store upgraded from an older
+    /// schema carries `received_at` as the stand-in.
+    pub client_time: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

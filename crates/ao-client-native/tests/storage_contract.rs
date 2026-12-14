@@ -3,6 +3,7 @@
 
 use ao_client_core::host::{Append, EventRow, MediaRow, RoomDeviceRow, RoomRow, Storage};
 use ao_client_native::SqliteClientStorage;
+use rusqlite::{params, Connection};
 
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -21,13 +22,34 @@ fn row(writer: u8, seq: u64, id: u8, room: Option<[u8; 32]>) -> EventRow {
         room,
         raw: vec![seq as u8],
         received_at: 1_700_000_000,
+        client_time: 1_700_000_100,
     }
 }
 
+/// The `events` table exactly as stores up to v3 wrote it, trigger included:
+/// the upgrade under test has to migrate a populated table, not an empty file.
+fn create_v3_events(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE events(
+             writer      BLOB    NOT NULL,
+             seq         INTEGER NOT NULL,
+             id          BLOB    NOT NULL,
+             kind        INTEGER NOT NULL,
+             scope       BLOB    NOT NULL,
+             raw         BLOB    NOT NULL,
+             received_at INTEGER NOT NULL,
+             PRIMARY KEY(writer, seq, scope)
+         );
+         CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+         BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;",
+    )
+    .unwrap();
+}
+
 #[test]
-fn schema_version_is_three() {
+fn schema_version_is_four() {
     let s = SqliteClientStorage::open_memory().unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
 }
 
 #[test]
@@ -186,16 +208,122 @@ fn media_rows_keep_key_and_path_across_rereads() {
 }
 
 #[test]
+fn client_time_round_trips_for_direct_and_room_events() {
+    let s = SqliteClientStorage::open_memory().unwrap();
+    let room = [0x6bu8; 32];
+    let mut direct = row(0x0a, 0, 0xaa, None);
+    direct.client_time = 100;
+    let mut in_room = row(0x0b, 0, 0xbb, Some(room));
+    in_room.client_time = 200;
+    s.put_event(&direct).unwrap();
+    s.put_event(&in_room).unwrap();
+    // Both read paths carry the sender's clock, not the arrival time.
+    assert_eq!(s.events(&[0x0a; 32], 0, 10).unwrap()[0].client_time, 100);
+    assert_eq!(s.recent_events(10).unwrap()[0].client_time, 100);
+    assert_eq!(s.room_events(&room, 10).unwrap()[0].client_time, 200);
+    assert_eq!(s.room_log(&room).unwrap()[0].client_time, 200);
+}
+
+#[test]
+fn v3_database_backfills_client_time_from_received_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    let room = [0x77u8; 32];
+    let writer = [0x31u8; 32];
+    {
+        // A store written before the sender's clock was kept: one direct row,
+        // one room row, no client_time column.
+        let conn = Connection::open(&path).unwrap();
+        create_v3_events(&conn);
+        conn.execute(
+            "INSERT INTO events(writer, seq, id, kind, scope, raw, received_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                writer.as_slice(),
+                0i64,
+                [0xa1u8; 32].as_slice(),
+                1i64,
+                Vec::<u8>::new(),
+                vec![1u8],
+                1_700_000_000i64
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(writer, seq, id, kind, scope, raw, received_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                writer.as_slice(),
+                1i64,
+                [0xa2u8; 32].as_slice(),
+                1i64,
+                room.as_slice(),
+                vec![2u8],
+                1_700_000_042i64
+            ],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+
+    let s = SqliteClientStorage::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 4);
+    // Nothing recorded a sender clock back then, so the arrival time stands in.
+    let direct = s.events(&writer, 0, 10).unwrap();
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct[0].client_time, 1_700_000_000);
+    assert_eq!(direct[1].client_time, 1_700_000_042);
+    assert_eq!(
+        s.room_events(&room, 10).unwrap()[0].client_time,
+        1_700_000_042
+    );
+    // A new event writes its own client_time, not `received_at`.
+    let mut fresh = row(0x31, 2, 0xa3, None);
+    fresh.client_time = 1_700_000_999;
+    s.put_event(&fresh).unwrap();
+    assert_eq!(
+        s.events(&writer, 2, 1).unwrap()[0].client_time,
+        1_700_000_999
+    );
+    drop(s);
+
+    // Reopening keeps every value: the backfill is durable, not a read-time
+    // default.
+    let s = SqliteClientStorage::open(&path).unwrap();
+    assert_eq!(
+        s.events(&writer, 0, 10).unwrap()[0].client_time,
+        1_700_000_000
+    );
+    assert_eq!(
+        s.events(&writer, 2, 1).unwrap()[0].client_time,
+        1_700_000_999
+    );
+    drop(s);
+
+    // The append-only trigger comes back with the column.
+    let conn = Connection::open(&path).unwrap();
+    let err = conn
+        .execute("UPDATE events SET client_time = client_time + 1", [])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("append-only"),
+        "the upgrade must put the trigger back: {err}"
+    );
+}
+
+#[test]
 fn v2_database_gains_the_media_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade.db");
     {
-        // A database written by the release before media existed.
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        // A database written by the release before media existed: it already
+        // had the events table (that is what a later migration alters).
+        let conn = Connection::open(&path).unwrap();
+        create_v3_events(&conn);
         conn.pragma_update(None, "user_version", 2).unwrap();
     }
     let s = SqliteClientStorage::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
     s.put_media(&MediaRow {
         object_hash: [0x44; 32],
         size: 1,
@@ -256,7 +384,7 @@ fn device_rows_survive_reopen_and_never_step_back() {
 
     // Reopening the file keeps both the row and the backfill marker.
     let s = SqliteClientStorage::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), 4);
     assert_eq!(s.meta(&marker).unwrap().unwrap(), vec![1]);
     let rows = s.room_device_rows(&room).unwrap();
     assert_eq!(rows.len(), 1);

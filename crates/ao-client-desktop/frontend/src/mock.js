@@ -109,6 +109,7 @@ const messages = {
       text: "",
       room: roomOne,
       received_at: now() - 900,
+      sent_at: now() - 900,
       event_id: hex(30),
       confirmed: 1,
     },
@@ -119,6 +120,7 @@ const messages = {
       text: "周末的行程定下来了吗？",
       room: roomOne,
       received_at: now() - 420,
+      sent_at: now() - 420,
       event_id: hex(31),
       confirmed: 2,
     },
@@ -129,6 +131,7 @@ const messages = {
       text: "定了，周六早上出发。",
       room: roomOne,
       received_at: now() - 360,
+      sent_at: now() - 360,
       event_id: hex(32),
       confirmed: 2,
     },
@@ -139,6 +142,7 @@ const messages = {
       text: "我带相机，顺便看看天气。",
       room: roomOne,
       received_at: now() - 300,
+      sent_at: now() - 300,
       event_id: hex(33),
       confirmed: 1,
     },
@@ -156,6 +160,7 @@ const messages = {
       },
       room: roomOne,
       received_at: now() - 120,
+      sent_at: now() - 120,
       event_id: hex(41),
       confirmed: 2,
     },
@@ -173,6 +178,7 @@ const messages = {
       },
       room: roomOne,
       received_at: now() - 90,
+      sent_at: now() - 90,
       event_id: hex(42),
       confirmed: 1,
     },
@@ -183,6 +189,7 @@ const messages = {
       text: "这条还在路上，马上到。",
       room: roomOne,
       received_at: now() - 60,
+      sent_at: now() - 60,
       event_id: hex(99),
       confirmed: 0,
     },
@@ -193,6 +200,7 @@ const messages = {
       text: "",
       room: roomOne,
       received_at: now() - 30,
+      sent_at: now() - 30,
       event_id: hex(34),
       confirmed: 1,
     },
@@ -207,6 +215,7 @@ const messages = {
           text: "邀请链接 24 小时内有效，接受后需要群主批准。",
           room: roomTwo,
           received_at: now() - 1500,
+          sent_at: now() - 1500,
           event_id: hex(41),
           confirmed: 0,
         },
@@ -224,6 +233,7 @@ const direct = empty
         room: null,
         peer: ALICE,
         received_at: now() - 1800,
+        sent_at: now() - 1800,
         event_id: hex(51),
         confirmed: 0,
       },
@@ -235,6 +245,7 @@ const direct = empty
         room: null,
         peer: ALICE,
         received_at: now() - 2100,
+        sent_at: now() - 2100,
         event_id: hex(53),
         confirmed: 0,
       },
@@ -246,6 +257,7 @@ const direct = empty
         room: null,
         peer: BOB,
         received_at: now() - 2400,
+        sent_at: now() - 2400,
         event_id: hex(52),
         confirmed: 0,
       },
@@ -541,6 +553,7 @@ export function installMock() {
               room: null,
               peer: args.to,
               received_at: now(),
+              sent_at: now(),
               event_id: event,
               confirmed: failed ? 0 : 2,
             });
@@ -558,6 +571,7 @@ export function installMock() {
               text: String(args.text || ""),
               room: args.roomId,
               received_at: now(),
+              sent_at: now(),
               event_id: event,
               confirmed: failed ? 0 : 2,
             });
@@ -619,6 +633,7 @@ export function installMock() {
               room: args.kind === "room" ? args.id : null,
               peer: args.kind === "contact" ? args.id : null,
               received_at: now(),
+              sent_at: now(),
               event_id: event,
               confirmed: 2,
             };
@@ -692,6 +707,18 @@ export function installMock() {
             return "/tmp/aoao/app-data";
           case "open_data_dir":
             return "/tmp/aoao/app-data";
+          case "set_notification_prefs":
+          case "set_quit_on_close":
+            // The preview shell only needs the round-trip; the real shell keeps
+            // these in memory.
+            return null;
+          case "set_unread_total": {
+            // No taskbar badge in a browser tab: mirror the title fallback the
+            // real shell uses when the badge is unavailable.
+            const n = Number(args.n) || 0;
+            document.title = n > 0 ? `(${n}) aoao` : "aoao";
+            return null;
+          }
           default:
             throw new Error(`mock: ${cmd} not implemented`);
         }

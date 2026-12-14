@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,6 +90,13 @@ const NO_SOURCE_ERROR: &str = "没有服务节点应答";
 struct AppState {
     worker: Arc<Worker>,
     runtime: Arc<Mutex<RuntimeStatus>>,
+    /// Local notification preferences pushed from the window (`muted_rooms`).
+    /// Kept in memory only: mute lives in the surface's preferences, this is the
+    /// copy the maintenance thread reads when it decides on a toast.
+    notify: Arc<Mutex<ao_client_core::notify::NotificationPrefs>>,
+    /// Unread total last published by the window; the number on the taskbar
+    /// badge and the window title.
+    unread: Arc<AtomicU64>,
     /// Client data directory: `client.db`, `keys/` and the plaintext media
     /// cache (`media/`) live here. Only files under `media/` may be opened or
     /// saved by a command, so the window cannot ask the shell to launch an
@@ -141,7 +148,13 @@ struct MessageView {
     /// files a direct message under this field, not under its writer: messages
     /// we sent are written by us, so a writer-only view loses them (§11.1).
     peer: Option<String>,
+    /// When this machine saw the event (seconds). The session list uses it for
+    /// previews and "new since last read" — a local fact, not the sender's.
     received_at: u64,
+    /// `Event.client_time` (seconds): when the author wrote the message. The
+    /// transcript orders by this, then by event id: `seq` is per writer, so it
+    /// cannot interleave two senders correctly.
+    sent_at: u64,
     /// Event id, so the UI can match a queued outbox row to a message.
     event_id: String,
     /// Access points that stamped this event (§7.1), shown as "已确认 N 次".
@@ -1272,6 +1285,7 @@ async fn recent_messages(
                     room: row.room.map(|r| hex(&r)),
                     peer: peer.map(|p| ao_core::identity::address(&p)),
                     received_at: row.received_at,
+                    sent_at: row.client_time.max(0) as u64,
                     event_id: hex(&decoded.id),
                     confirmed: 0,
                 })
@@ -1500,9 +1514,11 @@ async fn room_messages(
                     attachment,
                     room: Some(hex(&room)),
                     peer: None,
-                    // The transcript shows no per-message time: 0 means "no
-                    // per-message timestamp", and ordering comes from seq alone.
-                    received_at: 0,
+                    // Two clocks, two jobs: `received_at` is when this device
+                    // stored the row (session list previews, unread counts), and
+                    // `sent_at` is when the author wrote it (transcript order).
+                    received_at: m.received_at,
+                    sent_at: m.client_time.max(0) as u64,
                     event_id: hex(&m.event_id),
                     confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
                 }
@@ -2060,10 +2076,27 @@ fn core_event_json(event: &ao_client_core::CoreEvent) -> serde_json::Value {
 /// Label of the one window (`tauri.conf.json` → `app.windows[0].label`).
 const MAIN_WINDOW: &str = "main";
 
+/// Id of the notification-area icon (`TrayIconBuilder::with_id`).
+const TRAY_ID: &str = "aoao-tray";
+
+/// Extra key a toast carries so a click can name the conversation it came from.
+/// The notification plugin hands the payload back on `tap`; without a key the
+/// shell can only raise the window.
+const NOTIFY_SESSION: &str = "aoao.session";
+
 /// Set once the window has been shown by anyone — `ui_ready`, the fallback
 /// timer, the tray, a second launch. The fallback reads it so a slow boot does
 /// not get its window re-shown (and re-focused) under the user five seconds in.
 static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// «退出» was chosen in the notification area. The close hook hides the window
+/// instead of exiting, so an explicit quit has to say so first.
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Settings → «关闭窗口时退出应用». Off by default: closing hides the window to
+/// the notification area and the maintenance loop keeps running, which is what
+/// turns the client into a resident notification centre.
+static QUIT_ON_CLOSE: AtomicBool = AtomicBool::new(false);
 
 /// Show and focus the main window. Safe from any thread: Tauri marshals window
 /// calls onto the UI thread.
@@ -2088,6 +2121,179 @@ fn reveal_main(app: &tauri::AppHandle) {
 #[tauri::command]
 fn ui_ready(app: tauri::AppHandle) {
     reveal_main(&app);
+}
+
+/// Local notification preferences from the window: which rooms are muted.
+///
+/// Mute is a display preference owned by the surface (it is stored in the
+/// window's preferences and needs no protocol write); the maintenance thread
+/// cannot read `localStorage`, so the window pushes a copy here on start and
+/// whenever a switch moves. In memory only — the surface is the store of record.
+///
+/// `quiet_hours` is accepted so the window can send its whole preference object
+/// in one call. The shell does not apply a quiet window yet (the surface offers
+/// none), so the value is ignored rather than half-honoured.
+#[tauri::command]
+async fn set_notification_prefs(
+    state: State<'_, AppState>,
+    muted_rooms: Vec<String>,
+    quiet_hours: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let mut muted = Vec::with_capacity(muted_rooms.len());
+    for id in &muted_rooms {
+        muted.push(key32(id)?);
+    }
+    let _ = quiet_hours;
+    *state.notify.lock().unwrap_or_else(|e| e.into_inner()) =
+        ao_client_core::notify::NotificationPrefs::new(muted);
+    Ok(())
+}
+
+/// The window's unread total (unread messages on this device). The shell only
+/// renders it: the badge, the title fallback and the notification-area tooltip.
+#[tauri::command]
+async fn set_unread_total(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    n: u64,
+) -> Result<(), String> {
+    // A refresh loop re-renders the same number every few seconds; repainting
+    // the title and the badge for it is pure churn.
+    if state.unread.swap(n, Ordering::SeqCst) != n {
+        apply_unread(&app, n);
+    }
+    Ok(())
+}
+/// Settings → «关闭窗口时退出应用». Off by default: a close hides the window to
+/// the notification area and the process keeps receiving.
+#[tauri::command]
+async fn set_quit_on_close(enabled: bool) {
+    QUIT_ON_CLOSE.store(enabled, Ordering::SeqCst);
+}
+
+/// Publish the unread total everywhere the desktop can show it.
+///
+/// Windows gets a taskbar overlay badge on the window; when that is not
+/// available (another platform, an old host) the count moves into the window
+/// title instead, so the number is never invisible. Either way the
+/// notification-area tooltip names it, which is the only cue while the window
+/// is hidden.
+fn apply_unread(app: &tauri::AppHandle, count: u64) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        // Windows carries the count on the taskbar badge; elsewhere, and when
+        // the badge is refused, the title does.
+        #[cfg(windows)]
+        let badged = window
+            .set_overlay_icon((count > 0).then(|| badge_icon(count)))
+            .is_ok();
+        #[cfg(not(windows))]
+        let badged = false;
+        let title = if badged {
+            ao_client_core::notify::SURFACE_NAME.to_string()
+        } else {
+            ao_client_core::notify::unread_title(count)
+        };
+        if let Err(e) = window.set_title(&title) {
+            eprintln!("title: {e}");
+        }
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(ao_client_core::notify::unread_tooltip(count)));
+    }
+}
+
+/// Taskbar overlay badge for the unread count: a blue disc with the number in
+/// white, «99+» beyond ninety-nine.
+///
+/// The digits are drawn rather than shipped as images because the label changes
+/// with every message; a small 3×5 bitmap font is all a 32 px sticker needs.
+#[cfg(windows)]
+fn badge_icon(count: u64) -> tauri::image::Image<'static> {
+    let label = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    let (rgba, size) = badge_pixels(&label);
+    tauri::image::Image::new_owned(rgba, size, size)
+}
+
+/// Pixels of [`badge_icon`]: a `SIZE`×`SIZE` RGBA disc with the label's glyphs
+/// scaled to fit and centred. Corners stay transparent so the badge sits on the
+/// taskbar like a sticker rather than a square tile.
+#[cfg(windows)]
+fn badge_pixels(label: &str) -> (Vec<u8>, u32) {
+    const SIZE: u32 = 32;
+    const BADGE: [u8; 4] = [0x2e, 0xa6, 0xff, 0xff];
+    const INK: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+    const GLYPH_W: u32 = 3;
+    const GLYPH_H: u32 = 5;
+
+    let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let centre = (SIZE as f32 - 1.0) / 2.0;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - centre;
+            let dy = y as f32 - centre;
+            // No anti-aliasing: at 16–32 px the badge is a sticker, not type.
+            if dx * dx + dy * dy <= centre * centre {
+                let i = ((y * SIZE + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&BADGE);
+            }
+        }
+    }
+
+    let glyphs: Vec<[u8; 5]> = label.chars().filter_map(glyph).collect();
+    if glyphs.is_empty() {
+        return (px, SIZE);
+    }
+    // Glyphs sit on a 4 px pitch (3 px ink, 1 px gap); scale up to the disc
+    // leaving a 4 px margin on each side.
+    let pitch = glyphs.len() as u32 * 4 - 1;
+    let scale = ((SIZE - 8) / pitch).clamp(1, 6);
+    let ox = (SIZE - pitch * scale) / 2;
+    let oy = (SIZE - GLYPH_H * scale) / 2;
+    for (n, rows) in glyphs.iter().enumerate() {
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..GLYPH_W {
+                if bits & (0b100 >> col) == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let x = ox + (n as u32 * 4 + col) * scale + sx;
+                        let y = oy + row as u32 * scale + sy;
+                        if x >= SIZE || y >= SIZE {
+                            continue;
+                        }
+                        let i = ((y * SIZE + x) * 4) as usize;
+                        px[i..i + 4].copy_from_slice(&INK);
+                    }
+                }
+            }
+        }
+    }
+    (px, SIZE)
+}
+
+/// 3×5 glyph rows, bit 2 = leftmost column. Only the characters a count uses.
+#[cfg(windows)]
+fn glyph(ch: char) -> Option<[u8; 5]> {
+    let rows = match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        _ => return None,
+    };
+    Some(rows)
 }
 
 /// Switch off the browser tells at the WebView2 host level.
@@ -2175,10 +2381,11 @@ fn harden_webview(window: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn harden_webview(_window: &tauri::WebviewWindow) {}
 
-/// Notification-area icon: 「打开 aoao」 and 「退出」, nothing else.
+/// Notification-area icon: «打开 aoao» and «退出», nothing else.
 ///
-/// Closing the window still closes the app — the tray is a shortcut back, not a
-/// place for the process to hide in.
+/// Closing the window no longer exits the process: the client stays resident so
+/// a message that arrives while the window is closed still toasts and still
+/// moves the unread count, and this icon is the way back.
 fn install_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开 aoao", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -2188,16 +2395,21 @@ fn install_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     // its bundle directory.
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))?;
 
-    TrayIconBuilder::with_id("aoao-tray")
+    TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        .tooltip("aoao")
+        .tooltip(ao_client_core::notify::SURFACE_NAME)
         .menu(&menu)
         // Windows would otherwise open the menu on a left click; here the left
         // click means "show me the app" and the right click opens the menu.
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => reveal_main(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                // The close hook would hide the window; an explicit quit must
+                // reach the exit path, so say so before asking to exit.
+                QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -2214,14 +2426,85 @@ fn install_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// One OS toast for an inbound message — only when the window is not already in
-/// front of the user.
+/// The conversation a toast belongs to, named the way the window names sessions
+/// (`room` by room id, `contact` by the peer's address). A click emits it as
+/// `aoao://open-session`; without one the shell can only raise the window.
+#[derive(Clone, Debug, Serialize)]
+struct SessionTarget {
+    kind: &'static str,
+    id: String,
+}
+
+/// Which conversation each `Received` event belongs to, in the window's session
+/// terms.
 ///
-/// Privacy default: the title is the sender's verified nickname (「群聊消息」 for
-/// a room event, 「新消息」 for a sender that is not a known contact) and the body
+/// A room event names its room, which is exactly the window's session id. A
+/// direct event carries only the signing device key, so the peer comes from the
+/// event itself: the newest direct rows are decoded once per pass and matched by
+/// `(writer, seq)`. A miss is allowed — the click then just reveals the window.
+fn session_targets(
+    c: &mut Client,
+    events: &[ao_client_core::CoreEvent],
+) -> Vec<Option<SessionTarget>> {
+    use ao_client_core::CoreEvent;
+
+    let mut direct: Option<HashMap<([u8; 32], u64), Option<SessionTarget>>> = None;
+    let mut out = Vec::with_capacity(events.len());
+    for event in events {
+        let CoreEvent::Received {
+            writer, seq, room, ..
+        } = event
+        else {
+            out.push(None);
+            continue;
+        };
+        if let Some(id) = room {
+            out.push(Some(SessionTarget {
+                kind: "room",
+                id: hex(id),
+            }));
+            continue;
+        }
+        let map = direct.get_or_insert_with(|| {
+            let me = c.member();
+            let mut map = HashMap::new();
+            for row in c.recent(64).unwrap_or_default() {
+                if row.room.is_some() {
+                    continue;
+                }
+                let peer = ao_core::event::decode(&row.raw)
+                    .ok()
+                    .and_then(|decoded| direct_peer(c, &decoded.event, me));
+                map.insert(
+                    (row.writer, row.seq),
+                    peer.map(|p| SessionTarget {
+                        kind: "contact",
+                        id: ao_core::identity::address(&p),
+                    }),
+                );
+            }
+            map
+        });
+        out.push(map.get(&(*writer, *seq)).cloned().flatten());
+    }
+    out
+}
+
+/// One OS toast for an inbound message — only when the window is not already in
+/// front of the user, the conversation is not muted and the pass is not the
+/// launch catch-up (the rule itself lives in `ao_client_core::notify`).
+///
+/// Privacy default: the title is the sender's verified nickname («群聊消息» for
+/// a room event, «新消息» for a sender that is not a known contact) and the body
 /// is one fixed line. No message text and no sender address: a lock-screen peek
 /// must not leak a conversation.
-fn notify_inbound(app: &tauri::AppHandle, worker: &Worker, event: &ao_client_core::CoreEvent) {
+fn notify_inbound(
+    app: &tauri::AppHandle,
+    worker: &Worker,
+    event: &ao_client_core::CoreEvent,
+    target: Option<SessionTarget>,
+    catch_up: bool,
+) {
     use ao_client_core::CoreEvent;
 
     // `Received` is the only CoreEvent that means "a message arrived": `tick`
@@ -2232,12 +2515,21 @@ fn notify_inbound(app: &tauri::AppHandle, worker: &Worker, event: &ao_client_cor
         return;
     };
 
-    // A focused window means the user is already looking at the conversation.
+    // A focused window means the user is already looking at the conversation; a
+    // muted conversation was switched off on this device; the first completed
+    // pass after launch drains the backlog that arrived while the app was
+    // closed and must not toast it.
     let focused = app
         .get_webview_window(MAIN_WINDOW)
         .and_then(|window| window.is_focused().ok())
         .unwrap_or(false);
-    if focused {
+    let muted = app
+        .state::<AppState>()
+        .notify
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_muted(room.as_ref());
+    if !ao_client_core::notify::decide_notify(focused, muted, catch_up) {
         return;
     }
 
@@ -2259,13 +2551,17 @@ fn notify_inbound(app: &tauri::AppHandle, worker: &Worker, event: &ao_client_cor
             .unwrap_or_else(|| "新消息".to_string())
     };
 
-    if let Err(e) = app
+    let mut builder = app
         .notification()
         .builder()
         .title(title)
-        .body("收到一条新消息，打开 aoao 查看")
-        .show()
-    {
+        .body("收到一条新消息，打开 aoao 查看");
+    // The plugin hands this payload back on a click; that is what lets the click
+    // land in the conversation instead of just raising the window.
+    if let Some(target) = &target {
+        builder = builder.extra(NOTIFY_SESSION, target);
+    }
+    if let Err(e) = builder.show() {
         // A refused toast (do-not-disturb, an old Windows build) must not break
         // the maintenance loop.
         eprintln!("notification: {e}");
@@ -2302,6 +2598,20 @@ fn main() {
         // permission of its own.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Closing the window hides it to the notification area instead of
+        // ending the process: the maintenance loop stays up, so mail that
+        // arrives while the window is closed still toasts and still moves the
+        // unread count. «退出» in the notification area sets `QUIT_REQUESTED`
+        // first, and the settings switch sets `QUIT_ON_CLOSE`.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if QUIT_REQUESTED.load(Ordering::SeqCst) || QUIT_ON_CLOSE.load(Ordering::SeqCst) {
+                    return;
+                }
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             let dir = app
                 .path()
@@ -2319,8 +2629,33 @@ fn main() {
             app.manage(AppState {
                 worker: worker.clone(),
                 runtime: runtime.clone(),
+                notify: Arc::new(Mutex::new(
+                    ao_client_core::notify::NotificationPrefs::default(),
+                )),
+                unread: Arc::new(AtomicU64::new(0)),
                 data_dir: dir,
             });
+
+            // A click on a toast is the only way back into the conversation it
+            // came from. The plugin reports a click only while an action
+            // handler exists, so this is registered once at startup: raise the
+            // window, then name the session the toast carried.
+            let notify_handle = app.handle().clone();
+            if let Err(e) = app.notification().on_action(move |performed| {
+                if performed.action_id() != "tap" {
+                    return;
+                }
+                reveal_main(&notify_handle);
+                let target = performed
+                    .notification()
+                    .and_then(|n| n.extra().get(NOTIFY_SESSION))
+                    .cloned();
+                if let Some(target) = target {
+                    let _ = notify_handle.emit("aoao://open-session", target);
+                }
+            }) {
+                eprintln!("notification actions: {e}");
+            }
 
             // The window was created hidden so WebView2's white first paint
             // never reaches the screen; `ui_ready` (or the fallback below) is
@@ -2366,7 +2701,10 @@ fn main() {
                 let mut catch_up = true;
                 loop {
                     std::thread::sleep(backoff.current());
-                    let pass = maintenance.run_once(&worker, |c| {
+                    // The job outlives this stack frame, so it gets its own copy
+                    // of the catch-up flag rather than a borrow.
+                    let catch_up_pass = catch_up;
+                    let pass = maintenance.run_once(&worker, move |c| {
                         let now = c.now();
                         let member = c.member();
                         let events = c.tick(now).map_err(|e| e.to_string())?;
@@ -2380,15 +2718,21 @@ fn main() {
                             Ok(_) => (false, Some(NO_SOURCE_ERROR.to_string())),
                             Err(e) => (false, Some(e.to_string())),
                         };
-                        Ok((events, pulled_ok, error))
+                        // Which conversation each event belongs to, for the click
+                        // path. A catch-up pass never toasts, so it pays nothing
+                        // for this resolution.
+                        let targets = if catch_up_pass {
+                            vec![None; events.len()]
+                        } else {
+                            session_targets(c, &events)
+                        };
+                        Ok((events, targets, pulled_ok, error))
                     });
                     match pass {
-                        Ok(Some((events, pulled_ok, error))) => {
-                            for event in &events {
+                        Ok(Some((events, targets, pulled_ok, error))) => {
+                            for (event, target) in events.iter().zip(targets) {
                                 let _ = handle.emit("aoao://core-event", core_event_json(event));
-                                if !catch_up {
-                                    notify_inbound(&handle, &worker, event);
-                                }
+                                notify_inbound(&handle, &worker, event, target, catch_up);
                             }
                             runtime_loop
                                 .lock()
@@ -2467,8 +2811,13 @@ fn main() {
             approve_join,
             reject_join,
             snapshot,
-            // Shell: the window is hidden until the frontend says it has painted.
-            ui_ready
+            // Shell: the window is hidden until the frontend says it has painted,
+            // and these three carry the resident-notification state the window
+            // owns (mute, unread, close behaviour).
+            ui_ready,
+            set_notification_prefs,
+            set_unread_total,
+            set_quit_on_close
         ])
         .run(tauri::generate_context!())
         .expect("tauri run");

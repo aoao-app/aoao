@@ -1,4 +1,4 @@
-import { computed, reactive, shallowReactive } from "vue";
+import { computed, reactive, shallowReactive, watch } from "vue";
 import { LEGACY_TERMS, SYSTEM, T, WIRE } from "./terms.js";
 
 /*
@@ -59,6 +59,10 @@ export const prefs = reactive({
   // offline notice, not be thrown back into the first-run server wizard.
   // Keyed by identity so importing another identity still gets the wizard.
   apBoundFor: typeof saved.apBoundFor === "string" ? saved.apBoundFor : "",
+  // Shell behaviour: 「关闭窗口时退出应用」. Off means closing hides the window
+  // to the notification area and the client keeps receiving — the resident
+  // notification-centre default.
+  quitOnClose: saved.quitOnClose === true,
 });
 
 export function savePrefs() {
@@ -192,6 +196,58 @@ export async function call(cmd, args = {}) {
   const invoke = ipc();
   if (!invoke) throw new Error("桌面后端不可用（请用 Tauri 应用打开）");
   return withTimeout(invoke(cmd, args));
+}
+
+/* ---- shell pushes ------------------------------------------------------ */
+
+/*
+ * The shell, not this window, draws the system notification, the unread badge
+ * and the close behaviour; it cannot read `localStorage`. Everything it needs is
+ * pushed over IPC: once on start and again whenever a switch moves. Every call
+ * is fire-and-forget and swallows its error — an older shell without the command
+ * keeps its previous behaviour instead of the surface failing to boot.
+ */
+
+export async function pushNotificationPrefs() {
+  const mutedRooms = Object.keys(prefs.mutedRooms).filter((id) => prefs.mutedRooms[id]);
+  try {
+    await call("set_notification_prefs", { mutedRooms, quietHours: null });
+  } catch {
+    /* older shell: it only ever looked at window focus */
+  }
+}
+
+export async function pushQuitOnClose() {
+  try {
+    await call("set_quit_on_close", { enabled: prefs.quitOnClose });
+  } catch {
+    /* older shell: closing exits, which is what it always did */
+  }
+}
+
+/// The unread total the shell renders. A refresh re-renders the same number
+/// every few seconds, so a pass in flight folds the next request into one more
+/// call instead of queueing them.
+let pushingUnread = false;
+let unreadDirty = false;
+
+export function pushUnreadTotal() {
+  if (!ipc()) return;
+  if (pushingUnread) {
+    unreadDirty = true;
+    return;
+  }
+  const n = Number(unreadTotal.value) || 0;
+  pushingUnread = true;
+  call("set_unread_total", { n })
+    .catch(() => {})
+    .finally(() => {
+      pushingUnread = false;
+      if (unreadDirty) {
+        unreadDirty = false;
+        pushUnreadTotal();
+      }
+    });
 }
 
 /* ---- core events ----------------------------------------------------- */
@@ -345,15 +401,49 @@ async function subscribeCoreEvents() {
   }
 }
 
+let unlistenOpen = null;
+
+/// A click on a notification names the conversation it came from; the shell has
+/// already raised the window by the time this arrives.
+async function subscribeOpenSession() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen || unlistenOpen) return;
+  try {
+    const registration = listen("aoao://open-session", (event) =>
+      openSessionFromShell(event?.payload ?? event),
+    );
+    unlistenOpen = await withTimeout(registration, 3000);
+  } catch {
+    /* older host: a click only raises the window */
+  }
+}
+
+/// Switch to the session a notification click named. Unknown ids are ignored —
+/// the window is already in front, and an error toast for a room this device no
+/// longer has would be noise.
+export function openSessionFromShell(payload) {
+  const kind = String(payload?.kind || "");
+  const id = String(payload?.id || "");
+  if (!kind || !id) return false;
+  if (kind === "room" && !roomsById.value.has(id)) return false;
+  if (kind === "contact" && !state.contacts.some((c) => c.address === id)) return false;
+  if (kind !== "room" && kind !== "contact") return false;
+  select(kind, id);
+  return true;
+}
+
 export function stopCoreEvents() {
-  if (typeof unlistenCore === "function") {
-    try {
-      unlistenCore();
-    } catch {
-      /* noop */
+  for (const off of [unlistenCore, unlistenOpen]) {
+    if (typeof off === "function") {
+      try {
+        off();
+      } catch {
+        /* noop */
+      }
     }
   }
   unlistenCore = null;
+  unlistenOpen = null;
 }
 
 const HIDDEN_LIMIT = 500;
@@ -431,6 +521,12 @@ export async function boot() {
   // hosts do not have this command: it must fail silently and never delay boot.
   void call("ui_ready").catch(() => {});
   await subscribeCoreEvents();
+  await subscribeOpenSession();
+  // The shell decides on toasts and draws the unread count; both need this
+  // window's preferences, which live in localStorage.
+  void pushNotificationPrefs();
+  void pushQuitOnClose();
+  pushUnreadTotal();
   if (state.previewMode) toast("预览数据：示例会话");
   await refresh();
   startLoop();
@@ -753,6 +849,10 @@ export const sessions = computed(() => {
 export const unreadTotal = computed(() =>
   sessions.value.reduce((sum, row) => sum + row.unread, 0),
 );
+
+// Every unread change reaches the shell (taskbar badge, title fallback, tooltip)
+// without the polling loop having to know about it.
+watch(unreadTotal, () => pushUnreadTotal());
 
 export const activeSession = computed(() => {
   const { kind, id } = state.selection;
@@ -1349,7 +1449,17 @@ export async function leaveRoom(roomId) {
 export function toggleMuteRoom(roomId) {
   prefs.mutedRooms[roomId] = !prefs.mutedRooms[roomId];
   savePrefs();
+  // The shell owns the toast decision and reads its own copy of the set.
+  void pushNotificationPrefs();
   return Boolean(prefs.mutedRooms[roomId]);
+}
+
+/// 「关闭窗口时退出应用」: off means the window hides to the notification area.
+export function toggleQuitOnClose() {
+  prefs.quitOnClose = !prefs.quitOnClose;
+  savePrefs();
+  void pushQuitOnClose();
+  return prefs.quitOnClose;
 }
 
 export function toggleArchiveRoom(roomId) {

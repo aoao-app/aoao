@@ -25,6 +25,7 @@ import {
   syncNow,
   toast,
   toggleMuteRoom,
+  toggleQuitOnClose,
 } from "../store.js";
 import { textFieldMenu } from "../interaction.js";
 
@@ -364,6 +365,19 @@ watch(
               @change="setMute(room.room_id)"
             />
           </label>
+
+          <h3 class="subhead">{{ T.notifyWindowSection }}</h3>
+          <label class="switch-row">
+            <span class="switch-title">{{ T.notifyQuitOnClose }}</span>
+            <input
+              type="checkbox"
+              role="switch"
+              :checked="prefs.quitOnClose"
+              :aria-label="T.notifyQuitOnClose"
+              @change="toggleQuitOnClose()"
+            />
+          </label>
+          <p class="muted small">{{ T.notifyQuitHint }}</p>
         </section>
 
         <section v-else-if="state.settingsSection === 'backup'" class="settings-card">

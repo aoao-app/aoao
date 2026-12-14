@@ -13,6 +13,7 @@ import {
   sendText,
   state,
 } from "../store.js";
+import { sortMessages } from "../order.js";
 import { registerComposerFocus, textFieldMenu } from "../interaction.js";
 
 const listEl = ref(null);
@@ -32,9 +33,14 @@ const combined = computed(() => {
   const local = state.optimistic.filter((m) =>
     kind === "room" ? m.room === id : m.peer === id,
   );
-  return [...state.messages, ...local]
-    .filter((message) => !state.hiddenEvents[message.event_id])
-    .sort((a, b) => a.received_at - b.received_at || (a.seq || 0) - (b.seq || 0));
+  // Order by when the author wrote the message (`sent_at`), not by arrival or
+  // per-writer `seq`: two senders interleave correctly only on the sender
+  // clock (see `../order.js`).
+  return sortMessages(
+    [...state.messages, ...local].filter(
+      (message) => !state.hiddenEvents[message.event_id],
+    ),
+  );
 });
 
 const feed = computed(() => {

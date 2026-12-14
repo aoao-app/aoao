@@ -141,6 +141,12 @@ export const T = {
   sectionCard: "我的名片",
   sectionDevices: "设备",
   sectionNotifications: "通知",
+  // Notifications → window behaviour. 「通知区域」 is where a closed window goes
+  // on this platform; the switch is the only place the shell's close behaviour
+  // is explained to a person.
+  notifyWindowSection: "关闭窗口",
+  notifyQuitOnClose: "关闭窗口时退出应用",
+  notifyQuitHint: "关闭时收进通知区域，收到消息仍会提醒。打开后关闭窗口即退出。",
   sectionBackup: "备份与恢复",
   backupOpen: "打开备份目录",
   backupOpening: "打开中…",

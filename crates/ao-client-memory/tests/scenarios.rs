@@ -292,6 +292,10 @@ fn room_create_send_and_pull() {
     let msgs = b.room_messages(room_id, 10).unwrap();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].body, b"hi room");
+    // The transcript orders by the sender's clock, so the room path must carry
+    // `client_time` (= when `a` wrote it) separately from the local arrival.
+    assert_eq!(msgs[0].client_time, (NOW + 1) as i64);
+    assert_eq!(msgs[0].received_at, NOW + 2);
 
     // Room events share the per-writer seq with direct messages.
     assert_eq!(sent.event_id, first_room_event_id(&b, room_id));

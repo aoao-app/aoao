@@ -96,6 +96,18 @@ const MIGRATIONS: &[&str] = &[
         path        TEXT
     );
     "#,
+    // v4: the sender's own clock, so a transcript can order two writers by
+    // when they wrote, not by per-writer seq. Events are append-only, so the
+    // backfill borrows the trigger: it is dropped, every existing row takes its
+    // `received_at` as the best available stand-in, and the trigger is put back
+    // so any later UPDATE still aborts.
+    r#"
+    ALTER TABLE events ADD COLUMN client_time INTEGER NOT NULL DEFAULT 0;
+    DROP TRIGGER events_no_update;
+    UPDATE events SET client_time = received_at;
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+    "#,
 ];
 
 pub struct SqliteClientStorage {
@@ -210,8 +222,8 @@ impl Storage for SqliteClientStorage {
         // Accept out-of-order delivery; duplicates are caught above by
         // (writer, seq) + id, and the hole is filled by a later pull.
         conn.execute(
-            "INSERT INTO events(writer, seq, id, kind, scope, raw, received_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO events(writer, seq, id, kind, scope, raw, received_at, client_time)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 row.writer.as_slice(),
                 row.seq as i64,
@@ -220,6 +232,7 @@ impl Storage for SqliteClientStorage {
                 scope(row.room.as_ref()),
                 row.raw,
                 row.received_at as i64,
+                row.client_time,
             ],
         )
         .map_err(db)?;
@@ -230,7 +243,7 @@ impl Storage for SqliteClientStorage {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT writer, seq, id, kind, scope, raw, received_at
+                "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
                  FROM events WHERE writer = ?1 AND seq >= ?2
                  ORDER BY seq LIMIT ?3",
             )
@@ -263,7 +276,7 @@ impl Storage for SqliteClientStorage {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT writer, seq, id, kind, scope, raw, received_at
+                "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
                  FROM events WHERE scope = X'' ORDER BY received_at DESC LIMIT ?1",
             )
             .map_err(db)?;
@@ -410,7 +423,7 @@ impl Storage for SqliteClientStorage {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT writer, seq, id, kind, scope, raw, received_at
+                "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
                  FROM events WHERE scope = ?1 ORDER BY writer, seq LIMIT ?2",
             )
             .map_err(db)?;
@@ -424,7 +437,7 @@ impl Storage for SqliteClientStorage {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT writer, seq, id, kind, scope, raw, received_at
+                "SELECT writer, seq, id, kind, scope, raw, received_at, client_time
                  FROM events WHERE scope = ?1 ORDER BY writer, seq",
             )
             .map_err(db)?;
@@ -711,6 +724,7 @@ fn event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         },
         raw: r.get(5)?,
         received_at: r.get::<_, i64>(6)? as u64,
+        client_time: r.get::<_, i64>(7)?,
     })
 }
 
