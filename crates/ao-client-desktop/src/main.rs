@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ao_client_core::Client;
+use ao_client_core::{Client, Conversation};
 use ao_client_native::worker::{Backoff, Maintenance, Worker};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,12 @@ struct MessageView {
     event_id: String,
     /// Access points that stamped this event (§7.1), shown as "已确认 N 次".
     confirmed: usize,
+    /// How many other people's read receipts cover this event (§5.6): the
+    /// second tick of a direct message, and 「N 人已读」 in a room.
+    read_count: usize,
+    /// Addresses of those readers, filled only when few enough to name them —
+    /// the surface folds a crowd into the count from `read_count`.
+    read_by: Vec<String>,
 }
 
 /// One media object behind a message, as the transcript needs it: an opaque
@@ -1231,10 +1237,15 @@ async fn pull_now(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
         let member = c.member();
         let now = c.now();
         let out = c.pull(member, now).map_err(|e| e.to_string())?;
+        // §5.6: acknowledging what just arrived is part of the pass, not a UI
+        // action. A receipt that reaches no access point is queued in the
+        // outbox, so it still lands after a reconnect.
+        let receipts = c.send_delivered_receipts(now).unwrap_or(0);
         Ok(serde_json::json!({
             "applied": out.applied,
             "sources": out.sources,
             "acked": out.acked,
+            "receipts": receipts,
         }))
     })
     .await
@@ -1261,6 +1272,9 @@ async fn recent_messages(
     submit(state.worker.clone(), move |c| {
         let me = c.member();
         let rows = c.recent(limit.min(200)).map_err(|e| e.to_string())?;
+        // Read covers per peer, resolved once per conversation instead of once
+        // per message (§5.6 watermarks).
+        let mut covers: HashMap<[u8; 32], Vec<ao_client_core::ReceiptCover>> = HashMap::new();
         Ok(rows
             .into_iter()
             .filter(|row| row.kind == ao_client_core::client::KIND_MESSAGE)
@@ -1272,12 +1286,22 @@ async fn recent_messages(
                     direct_peer(c, &decoded.event, me)
                 };
                 let (text, attachment) = message_content(&decoded.event.payload);
+                let author = direct_author(&decoded.event);
+                let readers = match peer {
+                    Some(peer) => {
+                        let covers = covers
+                            .entry(peer)
+                            .or_insert_with(|| c.read_covers(Conversation::Direct(peer)).unwrap_or_default());
+                        readers_of(covers, &decoded.event.writer, decoded.event.seq, &author)
+                    }
+                    None => Vec::new(),
+                };
                 Some(MessageView {
                     // The author identity, not the signing device: a transcript
                     // names people, and `isMine`/avatar lookup key on the member
                     // address. Falls back to the writer when the embedded
                     // certificate cannot be read.
-                    writer: ao_core::identity::address(&direct_author(&decoded.event)),
+                    writer: ao_core::identity::address(&author),
                     seq: row.seq,
                     kind: row.kind,
                     text,
@@ -1288,11 +1312,40 @@ async fn recent_messages(
                     sent_at: row.client_time.max(0) as u64,
                     event_id: hex(&decoded.id),
                     confirmed: 0,
+                    read_count: readers.len(),
+                    read_by: readers.iter().take(2).map(ao_core::identity::address).collect(),
                 })
             })
             .collect())
     })
     .await
+}
+
+/// Identities whose read receipt covers one event (§5.6).
+///
+/// A receipt is a watermark — 「已读到这里」 — so it covers every earlier event of
+/// that writer; `seq` is device-wide (§5.3), so the comparison uses the event's
+/// own seq. The author never counts as a reader of their own message, and the
+/// reader is an identity, never the signing device.
+fn readers_of(
+    covers: &[ao_client_core::ReceiptCover],
+    writer: &[u8; 32],
+    seq: u64,
+    author: &[u8; 32],
+) -> Vec<[u8; 32]> {
+    let mut out: Vec<[u8; 32]> = covers
+        .iter()
+        .filter(|cover| {
+            cover.reader != *author
+                && cover
+                    .watermark(writer)
+                    .is_some_and(|top| top >= seq)
+        })
+        .map(|cover| cover.reader)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Conversation partner of one direct event.
@@ -1470,12 +1523,45 @@ async fn room_pull(
     submit(state.worker.clone(), move |c| {
         let now = c.now();
         let out = c.room_pull(room, now).map_err(|e| e.to_string())?;
+        // §5.6: the room's delivered receipts go out with the pull that brought
+        // the events, exactly like the direct pass.
+        let receipts = c.send_delivered_receipts(now).unwrap_or(0);
         Ok(serde_json::json!({
             "applied": out.applied,
             "sources": out.sources,
+            "receipts": receipts,
         }))
     })
     .await
+}
+
+/// Mark one conversation read (§5.6). The surface calls this once the
+/// transcript is on screen.
+///
+/// Returns whether a receipt went out: `false` is the normal answer when there
+/// was nothing new — reopening a conversation does not write another event.
+#[tauri::command]
+async fn mark_read(state: State<'_, AppState>, kind: String, id: String) -> Result<bool, String> {
+    let conv = conversation_of(&kind, &id)?;
+    submit(state.worker.clone(), move |c| {
+        let now = c.now();
+        Ok(c.mark_read(conv, now)
+            .map_err(|e| e.to_string())?
+            .is_some())
+    })
+    .await
+}
+
+/// IPC conversation key → the core's [`Conversation`]: a room id or a contact
+/// address, the same two shapes the transcript uses.
+fn conversation_of(kind: &str, id: &str) -> Result<Conversation, String> {
+    match kind {
+        "room" => Ok(Conversation::Room(key32(id)?)),
+        "contact" => Ok(Conversation::Direct(
+            ao_core::identity::parse_address(id).map_err(|e| e.to_string())?,
+        )),
+        other => Err(format!("unknown conversation kind {other}")),
+    }
 }
 
 #[tauri::command]
@@ -1488,6 +1574,9 @@ async fn room_messages(
     submit(state.worker.clone(), move |c| {
         // Sealed room events are opened here: the UI shows plaintext bodies.
         let confirmed = confirmed_counts(c, room);
+        let reads = c
+            .read_covers(Conversation::Room(room))
+            .unwrap_or_default();
         let rows = c
             .room_messages(room, limit.min(200))
             .map_err(|e| e.to_string())?;
@@ -1495,19 +1584,22 @@ async fn room_messages(
             .into_iter()
             // Only kinds the transcript can render: plain messages plus the
             // system rows a room log carries (treaty update, join approval,
-            // rejection, device declaration).
+            // rejection, device declaration). Receipts (§5.6) are status, not
+            // content, so they never become a bubble.
             .filter(|m| matches!(m.kind, 0 | 3 | 8 | 9 | 24))
             .map(|m| {
                 let (text, attachment) = message_content(&m.body);
+                let author = if m.author == [0u8; 32] {
+                    m.writer
+                } else {
+                    m.author
+                };
+                let readers = readers_of(&reads, &m.writer, m.seq, &author);
                 MessageView {
                     // Name the author identity, not the signing device: a room
                     // transcript must not show a per-device key as the sender, and
                     // "is this mine" is decided on the identity (§4.3).
-                    writer: ao_core::identity::address(if m.author == [0u8; 32] {
-                        &m.writer
-                    } else {
-                        &m.author
-                    }),
+                    writer: ao_core::identity::address(&author),
                     seq: m.seq,
                     kind: m.kind,
                     text,
@@ -1521,6 +1613,8 @@ async fn room_messages(
                     sent_at: m.client_time.max(0) as u64,
                     event_id: hex(&m.event_id),
                     confirmed: confirmed.get(&m.event_id).copied().unwrap_or(0),
+                    read_count: readers.len(),
+                    read_by: readers.iter().take(2).map(ao_core::identity::address).collect(),
                 }
             })
             .collect())
@@ -2718,6 +2812,10 @@ fn main() {
                             Ok(_) => (false, Some(NO_SOURCE_ERROR.to_string())),
                             Err(e) => (false, Some(e.to_string())),
                         };
+                        // §5.6: acknowledge what the pass brought in. A receipt
+                        // that reaches no access point waits in the outbox, so a
+                        // reconnect flushes it without extra state here.
+                        let _ = c.send_delivered_receipts(now);
                         // Which conversation each event belongs to, for the click
                         // path. A catch-up pass never toasts, so it pays nothing
                         // for this resolution.
@@ -2795,6 +2893,7 @@ fn main() {
             room_pull,
             room_messages,
             room_treaty,
+            mark_read,
             room_devices,
             announce_device,
             add_device,

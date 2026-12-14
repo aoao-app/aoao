@@ -311,9 +311,11 @@ fn cmd_send(client: &mut Client, args: &[String]) -> Result<(), String> {
 fn cmd_pull(client: &mut Client) -> Result<(), String> {
     let member = client.member();
     let out = client.pull(member, client.now()).map_err(err)?;
+    // §5.6: acknowledging what arrived is part of pulling, not a separate verb.
+    let receipts = client.send_delivered_receipts(client.now()).map_err(err)?;
     println!(
-        "applied={} sources={} acked={}",
-        out.applied, out.sources, out.acked
+        "applied={} sources={} acked={} receipts={}",
+        out.applied, out.sources, out.acked, receipts
     );
     Ok(())
 }
@@ -565,9 +567,12 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
             let room = unhex(args.get(1).ok_or("room pull needs ROOM")?)?;
             let room: [u8; 32] = room.try_into().map_err(|_| "room id must be 32 bytes")?;
             let out = client.room_pull(room, client.now()).map_err(err)?;
+            let receipts = client
+                .send_delivered_receipts(client.now())
+                .map_err(err)?;
             println!(
-                "applied={} sources={} decrypted={} treaty_updates={}",
-                out.applied, out.sources, out.decrypted, out.treaty_updates
+                "applied={} sources={} decrypted={} treaty_updates={} receipts={}",
+                out.applied, out.sources, out.decrypted, out.treaty_updates, receipts
             );
             for ev in client.room_events(room, 50).map_err(err)? {
                 print_event(&ev);

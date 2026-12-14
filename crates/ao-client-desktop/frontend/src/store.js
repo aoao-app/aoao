@@ -986,6 +986,44 @@ function markRead(kind, id) {
   savePrefs();
 }
 
+/*
+ * §5.6 read receipts: tell the core this conversation is on screen. The core
+ * writes one receipt covering what the transcript shows and writes nothing when
+ * there is nothing new, so reopening a conversation costs no event. A failure is
+ * silent: the next open acknowledges the same events again (the core dedupes on
+ * its own watermark), and no one is waiting on an acknowledgement to talk.
+ */
+async function sendReadReceipt(kind, id) {
+  if (state.previewMode || !kind || !id) return;
+  try {
+    await call("mark_read", { kind, id });
+  } catch {
+    /* best effort: the next open retries the same cover set */
+  }
+}
+
+/*
+ * Rooms are refreshed when they are opened. The transcript paints from the
+ * local log first, then this pulls the room in the background so new messages —
+ * and everyone's read state (§5.6) — catch up without holding up the first
+ * paint. Throttled per room: the surface refresh loop runs every few seconds and
+ * a pull from every room's three access points costs several RTTs.
+ */
+const ROOM_PULL_EVERY_MS = 30_000;
+const roomPullAt = {};
+
+async function pullRoom(id) {
+  if (state.previewMode || !id) return;
+  const now = Date.now();
+  if (now - (roomPullAt[id] || 0) < ROOM_PULL_EVERY_MS) return;
+  roomPullAt[id] = now;
+  try {
+    await call("room_pull", { roomId: id });
+  } catch {
+    /* the local copy is already on screen; the next open retries */
+  }
+}
+
 export async function loadMessages() {
   const { kind, id } = state.selection;
   if (!kind || !id) return;
@@ -1023,6 +1061,13 @@ export async function loadMessages() {
     const last = filtered[filtered.length - 1];
     if (last) state.lastBySession[key] = last;
     markRead(kind, id);
+    // The transcript is on screen now, so this is the moment 「已读」 becomes
+    // true (§5.6). It never blocks rendering: the receipt is written in the
+    // background and a failure is invisible.
+    void sendReadReceipt(kind, id);
+    // A room's contents and its members' read state arrive by pulling; the next
+    // refresh re-reads the transcript with whatever landed.
+    if (kind === "room") void pullRoom(id);
   } catch (error) {
     if (state.failStreak === 0) {
       toast(error.timeout ? "消息加载较慢，连接中…" : "消息暂时加载失败", "error");

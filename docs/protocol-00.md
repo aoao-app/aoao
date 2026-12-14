@@ -351,7 +351,7 @@
   1   proposal         MLS Proposal
   2   commit           MLS Commit + 条约修订（绑定，见 6.4）
   3   policy           条约修订（owner 签名）
-  4   receipt          送达/已读回执
+  4   receipt          送达/已读回执（§5.6；房间内按 §8 以 kind 30 封装）
   5   retention_hint   发送方对保留期的期望
   6   invite_grant      邀请 token 的登记
   7   join_request      AP 本地的加入申请记录，不是事件、不进日志（申请人尚非成员，
@@ -433,6 +433,26 @@
 
   一条 receipt 可以覆盖多条事件（「已读到这里」），但 MUST 只引用该 writer
   已存在于本地的引用。multi-device 时 3 字段指明是哪台设备读的。
+
+  实现约束（客户端）：
+
+  - 不为每条入站事件写回执：待确认的 (scope, writer, seq) 先排队，每次最多 50 条
+    合成一条 delivered；同一会话内两条 delivered 至少间隔 2 秒。事件按签名作用域
+    （单聊 session_id、房间 room_id）分别成批，不跨会话合并。
+  - 打开会话（界面已展示该会话）时写一条 read：按 writer 取该会话已展示的最新 seq，
+    只引用本地存在的事件；已被上一条 read 水位覆盖的 writer 不再重复写。
+  - 回执与普通事件走同一通道，接入点不需要新帧：单聊用 PUSH，房间用 ROOM_PUSH，
+    且房间回执按 §8 以 kind 30 封装（内层 kind 4）。接入点只按成员身份与 kind 表
+    校验，不解释 receipt 内容。
+  - 接收方按 (scope, 回执类型, reader 身份) 维护每个 writer 的水位。水位即「已读到
+    这里」：引用 (writer, seq) 抬高该 writer 的水位，不回退。
+  - 验签失败、kind 非法或无法解码的 kind=4 MUST 被忽略，不得中断拉取；接收方也不得
+    把回执当作已送达证明以外的任何权限依据。
+  - 是否欠一条 delivered 由事件的**内容 kind** 决定：房间事件以 kind 30 封装，外层
+    30 不是内容类型，MUST 解开内层 kind 再判定。一条回执（kind=4，无论明文还是封在
+    kind 30 内）MUST NOT 再产生回执——否则两个成员会互相确认对方的确认，房间日志
+    无界增长；这与「不为每条入站事件写回执」同源，只是房间路径必须看内层。
+  - 回执落不了地时与普通事件一样进 outbox 重试，重连后自动补发。
 
 ### 5.5 禁止项
 

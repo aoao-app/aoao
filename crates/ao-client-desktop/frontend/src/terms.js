@@ -79,7 +79,12 @@ export const T = {
   retrying: (n) => `网络不稳定，正在重试 ${n} 条`,
   statusSending: "发送中",
   statusDelivered: "已送达",
+  statusRead: "已读",
   statusFailed: "发送失败",
+  // Read receipts (§5.6), spoken as a fact about people, never as protocol
+  // vocabulary: one or two readers are named, a crowd becomes a count.
+  readByNames: (names) => `${names.join("、")}已读`,
+  readByCount: (n) => `${n} 人已读`,
   retry: "重试发送",
   // Not "删除": the protocol has no per-member delete and the message stays in
   // every other member's log. The menu must say what actually happens.

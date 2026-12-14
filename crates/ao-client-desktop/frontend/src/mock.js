@@ -134,6 +134,8 @@ const messages = {
       sent_at: now() - 360,
       event_id: hex(32),
       confirmed: 2,
+      read_count: 2,
+      read_by: [ALICE, BOB],
     },
     {
       writer: BOB,
@@ -248,6 +250,8 @@ const direct = empty
         sent_at: now() - 2100,
         event_id: hex(53),
         confirmed: 0,
+        read_count: 1,
+        read_by: [ALICE],
       },
       {
         writer: BOB,
@@ -692,7 +696,11 @@ export function installMock() {
             };
           case "pull_now":
           case "room_pull":
-            return { applied: 2, sources: 1, acked: 1 };
+            return { applied: 2, sources: 1, acked: 1, receipts: 1 };
+          case "mark_read":
+            // Preview data already carries the read state it shows; opening a
+            // conversation acknowledges nothing new.
+            return false;
           case "tick_now":
             return { events: 1, queued: 0 };
           case "add_contact": {

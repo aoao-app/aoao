@@ -863,6 +863,17 @@ code,
   color: #9fe0c2;
 }
 
+/* 「N 人已读」 in a room: status, not content — same weight as a tick. */
+.read-state {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.msg.mine .read-state {
+  color: rgba(255, 255, 255, 0.62);
+}
+
 .spinner {
   width: 11px;
   height: 11px;

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use ao_client_core::client::{KIND_DEVICE_ADD, KIND_ROOM_WELCOME};
 use ao_client_core::host::{Clock, Endpoint, Storage, Transport};
 use ao_client_core::{
-    Client, ClientError, CoreEvent, Deps, JoinState, Keystore, SendState, SessionState,
+    Client, ClientError, Conversation, CoreEvent, Deps, JoinState, Keystore, SendState,
+    SessionState,
 };
 use ao_client_memory::{
     set_peer, CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
@@ -2286,4 +2287,301 @@ fn media_in_a_room_roundtrips_and_the_message_carries_a_manifest() {
         .iter()
         .all(|s| s.kind == ao_core::media::SOURCE_DELEGATE));
     assert!(last.body.len() < bytes.len());
+}
+
+// ---- §5.6 receipts -----------------------------------------------------
+
+/// The newest receipt this client wrote, decoded from its own log.
+fn last_receipt(c: &Client) -> Option<ao_core::receipt::Receipt> {
+    for row in c.recent(50).unwrap() {
+        if row.kind == ao_client_core::client::KIND_RECEIPT {
+            let decoded = ao_core::event::decode(&row.raw).ok()?;
+            return ao_core::receipt::Receipt::from_bytes(&decoded.event.payload).ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn three_inbound_messages_become_one_batched_delivered_receipt() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 61);
+    let (mut b, _) = new_client(&rig, 62);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    for n in 0..3u8 {
+        let sent = a
+            .send_text(b.member(), &format!("m{n}"), NOW + u64::from(n))
+            .unwrap();
+        assert_eq!(sent.state, SendState::Delivered);
+    }
+    let now = NOW + 10;
+    rig.clock.set(now);
+    assert_eq!(b.pull(a.member(), now).unwrap().applied, 3);
+
+    // Three inbound messages, one acknowledgement (§5.6 batching).
+    assert_eq!(b.send_delivered_receipts(now).unwrap(), 1);
+    let receipt = last_receipt(&b).expect("b wrote a receipt");
+    assert_eq!(receipt.kind, ao_core::receipt::RECEIPT_DELIVERED);
+    assert_eq!(receipt.targets.len(), 3, "one receipt covers all three");
+    assert_eq!(receipt.device, Some(b.device_id()));
+    // Signed by the writing device, and every ref is a locally stored event of
+    // the sender's device (§5.6 "MUST 只引用该 writer 已存在于本地的引用").
+    assert!(receipt.verify(&b.device_id()).is_ok());
+    let stored: Vec<([u8; 32], u64)> = b
+        .recent(50)
+        .unwrap()
+        .iter()
+        .map(|row| (row.writer, row.seq))
+        .collect();
+    for target in &receipt.targets {
+        assert_eq!(target.writer, device_of(61), "only the peer's events");
+        assert!(
+            stored.contains(&(target.writer, target.seq)),
+            "reference {:?} must exist locally",
+            (target.seq)
+        );
+    }
+
+    // Nothing new to acknowledge: a second flush writes nothing.
+    assert_eq!(b.send_delivered_receipts(now).unwrap(), 0);
+
+    // Throttle: a fresh event inside the two-second window waits for it.
+    a.send_text(b.member(), "m3", now).unwrap();
+    assert_eq!(b.pull(a.member(), now + 1).unwrap().applied, 1);
+    assert_eq!(
+        b.send_delivered_receipts(now + 1).unwrap(),
+        0,
+        "the burst throttle holds the receipt back"
+    );
+    assert_eq!(
+        b.send_delivered_receipts(now + 2).unwrap(),
+        1,
+        "after the window the acknowledgement goes out"
+    );
+    let receipt = last_receipt(&b).expect("second receipt");
+    assert_eq!(receipt.targets.len(), 1);
+}
+
+#[test]
+fn opening_a_direct_conversation_writes_one_read_receipt_the_peer_sees() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 63);
+    let (mut b, _) = new_client(&rig, 64);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+    let a_device = a.device_id();
+    let b_member = b.member();
+
+    a.send_text(b_member, "read me", NOW).unwrap();
+    assert_eq!(b.pull(a.member(), NOW + 1).unwrap().applied, 1);
+
+    let sent = b
+        .mark_read(Conversation::Direct(a.member()), NOW + 2)
+        .unwrap()
+        .expect("a read receipt goes out");
+    assert_eq!(sent.conv, Conversation::Direct(a.member()));
+    assert_eq!(sent.targets, 1);
+    assert_eq!(sent.outcome.state, SendState::Delivered);
+
+    // Reopening the same conversation acknowledges nothing new.
+    assert!(b
+        .mark_read(Conversation::Direct(a.member()), NOW + 3)
+        .unwrap()
+        .is_none());
+
+    // The author pulls the receipt and sees the peer's watermark.
+    assert_eq!(a.pull(b_member, NOW + 4).unwrap().applied, 1);
+    let reads = a.read_covers(Conversation::Direct(b_member)).unwrap();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].reader, b_member);
+    assert_eq!(
+        reads[0].watermark(&a_device),
+        Some(0),
+        "the peer read the first event of this device"
+    );
+    assert_eq!(
+        reads[0].watermark(&[0x5a; 32]),
+        None,
+        "a writer this cover never mentions is not the same as seq 0"
+    );
+    assert!(a
+        .delivered_covers(Conversation::Direct(b_member))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn room_read_receipt_reaches_the_author_as_a_read_count() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 65);
+    let (mut b, _) = new_client(&rig, 66);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+    let a_device = a.device_id();
+    let b_member = b.member();
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb6; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert!(b.has_group(&room_id));
+
+    a.room_send(room_id, 0, b"hi room".to_vec(), NOW + 1)
+        .unwrap();
+    assert_eq!(b.room_pull(room_id, NOW + 2).unwrap().decrypted, 1);
+    let message_seq = b
+        .room_messages(room_id, 10)
+        .unwrap()
+        .last()
+        .expect("the message is in the room log")
+        .seq;
+
+    // Opening the room acknowledges what the transcript shows.
+    let sent = b
+        .mark_read(Conversation::Room(room_id), NOW + 3)
+        .unwrap()
+        .expect("a room read receipt goes out");
+    assert_eq!(sent.outcome.state, SendState::Delivered);
+
+    // The author pulls the sealed receipt; the inner kind is what carries it.
+    assert!(a.room_pull(room_id, NOW + 4).unwrap().applied >= 1);
+    let reads = a.read_covers(Conversation::Room(room_id)).unwrap();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].reader, b_member);
+    // `seq` is device-wide (§5.3), so the watermark is the message's own seq,
+    // not an offset within this room.
+    assert_eq!(reads[0].watermark(&a_device), Some(message_seq));
+
+    // A room receipt is not transcript content: the surface filters it out.
+    let kinds: Vec<u64> = a
+        .room_messages(room_id, 50)
+        .unwrap()
+        .iter()
+        .map(|m| m.kind)
+        .collect();
+    assert!(kinds.contains(&ao_client_core::client::KIND_RECEIPT));
+}
+
+#[test]
+fn room_receipts_never_acknowledge_each_other() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 69);
+    let (mut b, _) = new_client(&rig, 70);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+
+    let treaty = treaty_for(a.member(), b.member(), [0xb9; 32]);
+    let room_id = a.create_room(treaty, &[AP1.to_vec()], NOW).unwrap().room_id;
+    assert_eq!(b.pull(a.member(), NOW).unwrap().applied, 1);
+    assert!(b.has_group(&room_id));
+
+    // b owes acknowledgements for the welcome (direct) and the message (room);
+    // flushing drains both, leaving nothing queued before the receipts of
+    // interest are written.
+    a.room_send(room_id, 0, b"hi room".to_vec(), NOW + 1)
+        .unwrap();
+    assert_eq!(b.room_pull(room_id, NOW + 2).unwrap().decrypted, 1);
+    assert!(b.send_delivered_receipts(NOW + 3).unwrap() >= 1);
+    assert_eq!(
+        b.send_delivered_receipts(NOW + 3).unwrap(),
+        0,
+        "the delivered queue is drained"
+    );
+    assert!(a.room_pull(room_id, NOW + 4).unwrap().applied >= 1);
+    assert_eq!(
+        a.delivered_covers(Conversation::Room(room_id))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Opening the room writes a read receipt, which `a` pulls and records.
+    assert!(b
+        .mark_read(Conversation::Room(room_id), NOW + 5)
+        .unwrap()
+        .is_some());
+    assert!(a.room_pull(room_id, NOW + 6).unwrap().applied >= 1);
+    assert_eq!(a.read_covers(Conversation::Room(room_id)).unwrap().len(), 1);
+
+    // Neither side may acknowledge the other's receipt. A room receipt is
+    // sealed like content, so acknowledging the envelope instead of its inner
+    // kind would make two members confirm each other's confirmations forever.
+    let before = a.room_messages(room_id, 500).unwrap().len();
+    for round in 0..4 {
+        let now = NOW + 10 + round * 6;
+        assert_eq!(
+            a.send_delivered_receipts(now).unwrap(),
+            0,
+            "round {round}: a owes no acknowledgement"
+        );
+        assert_eq!(
+            b.send_delivered_receipts(now + 2).unwrap(),
+            0,
+            "round {round}: b owes no acknowledgement"
+        );
+        a.room_pull(room_id, now + 1).unwrap();
+        b.room_pull(room_id, now + 3).unwrap();
+        assert_eq!(
+            a.room_messages(room_id, 500).unwrap().len(),
+            before,
+            "round {round}: the room log stops growing"
+        );
+    }
+    assert_eq!(a.outbox_len().unwrap(), 0);
+    assert_eq!(b.outbox_len().unwrap(), 0);
+}
+
+#[test]
+fn receipts_queued_while_offline_are_flushed_after_reconnect() {
+    let rig = Rig::new();
+    let (mut a, _) = new_client(&rig, 67);
+    let (mut b, _) = new_client(&rig, 68);
+    a.set_home_aps(&[AP1.to_vec()]).unwrap();
+    b.set_home_aps(&[AP1.to_vec()]).unwrap();
+    introduce(&mut a, &mut b, NOW);
+    let a_device = a.device_id();
+    let b_member = b.member();
+
+    a.send_text(b_member, "while you were away", NOW).unwrap();
+    assert_eq!(b.pull(a.member(), NOW + 1).unwrap().applied, 1);
+
+    // The access point disappears between the pull and the acknowledgement.
+    rig.transport.down(AP1);
+    assert_eq!(b.send_delivered_receipts(NOW + 2).unwrap(), 1);
+    assert_eq!(
+        b.outbox_len().unwrap(),
+        1,
+        "the receipt is queued, not lost"
+    );
+    let queued = b
+        .outbox()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.event_raw)
+        .collect::<Vec<_>>();
+    let decoded = ao_core::event::decode(&queued[0]).unwrap();
+    assert_eq!(decoded.event.kind, ao_client_core::client::KIND_RECEIPT);
+
+    // Reconnect: the ordinary tick retries the queued event.
+    rig.transport.up(AP1);
+    rig.clock.advance(3);
+    let events = b.tick(rig.clock.now()).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::Delivered { .. })),
+        "the retried receipt is reported as delivered"
+    );
+    assert_eq!(b.outbox_len().unwrap(), 0);
+
+    assert_eq!(a.pull(b_member, rig.clock.now()).unwrap().applied, 1);
+    let delivered = a.delivered_covers(Conversation::Direct(b_member)).unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].reader, b_member);
+    assert_eq!(delivered[0].watermark(&a_device), Some(0));
 }

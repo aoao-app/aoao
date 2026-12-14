@@ -9,10 +9,10 @@ pub mod host;
 pub mod notify;
 
 pub use client::{
-    Client, ClientError, CoreEvent, Deps, GrantSent, InviteAccepted, JoinAttempt, JoinRecord,
-    JoinRequest, JoinState, MediaTarget, MemberRemoval, PullOutcome, RoomCreated, RoomDevice,
-    RoomMessage, RoomPullOutcome, Rotation, SendOutcome, SendState, SessionNegotiated,
-    SessionState,
+    Client, ClientError, Conversation, CoreEvent, Deps, GrantSent, InviteAccepted, JoinAttempt,
+    JoinRecord, JoinRequest, JoinState, MediaTarget, MemberRemoval, PullOutcome, ReceiptCover,
+    ReceiptSent, RoomCreated, RoomDevice, RoomMessage, RoomPullOutcome, Rotation, SendOutcome,
+    SendState, SessionNegotiated, SessionState,
 };
 pub use host::{
     Append, Clock, ContactRow, Endpoint, Error as HostError, EventRow, Keystore, OutboxRow,

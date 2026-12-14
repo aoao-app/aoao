@@ -12,6 +12,7 @@ import {
   systemText,
 } from "../store.js";
 import { T } from "../terms.js";
+import { readState } from "../receipt.js";
 import Attachment from "./Attachment.vue";
 
 const props = defineProps({
@@ -26,11 +27,17 @@ const mine = computed(() => isMine(props.message));
 const status = computed(() => messageState(props.message));
 const system = computed(() => Number(props.message.kind) !== 0);
 const author = computed(() => displayNameOf(props.message.writer));
+// §5.6: `delivered` is what the access point confirmed, `read` is what a person
+// did. The rule for ticks and 「已读」 labels lives in `../receipt.js`.
+const receipt = computed(() => readState(props.message, displayNameOf));
+const read = computed(() => status.value === "delivered" && receipt.value.read);
+const readLabel = computed(() => (status.value === "delivered" ? receipt.value.label : ""));
+const tickText = computed(() => receipt.value.ticks);
 
 const statusText = computed(() => {
   if (status.value === "sending") return T.statusSending;
   if (status.value === "failed") return T.statusFailed;
-  return T.statusDelivered;
+  return read.value && !props.message.room ? T.statusRead : T.statusDelivered;
 });
 
 function menuEntries() {
@@ -82,7 +89,7 @@ function onFailClick(event) {
       <div class="msg-meta">
         <template v-if="mine && status">
           <span v-if="status === 'sending'" class="spinner" role="img" :aria-label="statusText"></span>
-          <span v-else-if="status === 'delivered'" class="tick" role="img" :aria-label="statusText">✓</span>
+          <span v-else-if="status === 'delivered'" class="tick" role="img" :aria-label="statusText">{{ tickText }}</span>
           <template v-else>
             <span class="msg-fail-text">{{ statusText }}</span>
             <button
@@ -95,6 +102,7 @@ function onFailClick(event) {
             </button>
           </template>
         </template>
+        <span v-if="readLabel" class="read-state">{{ readLabel }}</span>
       </div>
     </div>
   </div>

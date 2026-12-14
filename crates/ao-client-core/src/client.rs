@@ -14,6 +14,7 @@ use ao_core::identity::{self, DeviceCert};
 use ao_core::join::{JoinApprove, KIND_JOIN_APPROVE, KIND_JOIN_REJECT};
 use ao_core::media::{self, ContentPayload, Manifest, Source, MEDIA_KEY_LABEL};
 use ao_core::profile::{Avatar, Profile};
+use ao_core::receipt::{Receipt, RECEIPT_DELIVERED, RECEIPT_READ};
 use ao_core::room::{DeviceAdd, RoomWelcome};
 use ao_core::session::{
     session_id, ContactCard, SessionAnswer, SessionOffer, ANSWER_CONFLICT, ANSWER_OK, ANSWER_STALE,
@@ -52,6 +53,10 @@ pub const KIND_COMMIT: u64 = 31;
 /// Device declaration in the room log (§5.2 kind 24, §16 G3): the payload is a
 /// [`DeviceAdd`] binding `device_pub` to the writer's identity.
 pub const KIND_DEVICE_ADD: u64 = 24;
+/// Delivered/read receipt (§5.6). Durable, so it is an ordinary event in the
+/// log of the conversation it acknowledges: the access point stores it like any
+/// other member event and does not need a frame of its own.
+pub const KIND_RECEIPT: u64 = 4;
 
 const IDENTITY_SEED: &str = "identity";
 const DEVICE_SEED: &str = "device";
@@ -102,6 +107,29 @@ const PENDING_JOINS_FETCH: u64 = 200;
 /// default 64 MiB). Kept here so a client refuses to build such a manifest
 /// even when it never consults a treaty policy.
 const MEDIA_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+/// Receipt batching cap (§5.6): one delivered acknowledgement covers at most
+/// this many events, so a backlog costs a handful of events, not one per
+/// message.
+const RECEIPT_BATCH_MAX: usize = 50;
+/// Minimum spacing between two delivered receipts of one conversation. A burst
+/// of inbound events becomes one acknowledgement instead of one per message.
+const RECEIPT_THROTTLE_SECS: u64 = 2;
+/// How many of a conversation's displayed events a read receipt may claim.
+/// Matches the transcript window, so 「已读到这里」 cannot cover events the user
+/// never saw.
+const RECEIPT_WINDOW: usize = 200;
+/// Kinds never acknowledged: another receipt (an ack of an ack), and the access
+/// point's own infrastructure rows (§7.1 finalize, §7.3 checkpoint, §6.7
+/// rotation), which say nothing about what a person received.
+const RECEIPT_SKIP_KINDS: [u64; 4] = [KIND_RECEIPT, KIND_FINALIZE, 12, 17];
+/// Events waiting for a delivered receipt: `scope || writer || seq`.
+const META_RECEIPT_PENDING: &str = "receipt.pending";
+/// Acknowledgements this device wrote, per conversation and receipt type.
+const META_RECEIPT_OUT: &str = "receipt.out.";
+/// Acknowledgements other devices wrote, per conversation and receipt type.
+const META_RECEIPT_IN: &str = "receipt.in.";
+/// When this device last wrote a receipt of one type in one conversation.
+const META_RECEIPT_SENT_AT: &str = "receipt.sent.";
 
 #[derive(Clone)]
 pub struct Deps {
@@ -289,6 +317,50 @@ pub struct RoomPullOutcome {
     pub primary: Option<Vec<u8>>,
     /// Finalize stamps per event id collected during this pull.
     pub finalized: Vec<(host::Key32, Vec<host::Key32>)>,
+}
+
+/// Which conversation an acknowledgement belongs to (§5.6): a direct session
+/// with `peer`, or a room. The signed event scope is derived from it, never
+/// passed in — a receipt cannot be replayed into another log (§5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conversation {
+    Direct(host::Key32),
+    Room(host::Key32),
+}
+
+/// One reader's acknowledgement of one conversation, as a watermark per writer:
+/// everything of `writer` up to `seq` was covered by a receipt of that type.
+/// §5.6 defines a receipt as 「已读到这里」, so a watermark is the honest shape —
+/// it also collapses a hundred batch receipts into one number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptCover {
+    pub reader: host::Key32,
+    pub writers: Vec<(host::Key32, u64)>,
+}
+
+impl ReceiptCover {
+    /// Highest seq this reader acknowledged for `writer`, `None` when this
+    /// cover never mentions that writer. 0 is a real watermark (the writer's
+    /// seq 0 was covered), so it cannot double as 「never seen」.
+    pub fn watermark(&self, writer: &host::Key32) -> Option<u64> {
+        self.writers
+            .iter()
+            .find(|(w, _)| w == writer)
+            .map(|(_, seq)| *seq)
+    }
+}
+
+/// One receipt this client wrote, with the push result. `outcome.state` is
+/// [`SendState::Queued`] when no access point took it: the event is then in the
+/// outbox and `tick` retries it, so an offline acknowledgement still lands
+/// after reconnecting.
+#[derive(Clone, Debug)]
+pub struct ReceiptSent {
+    pub conv: Conversation,
+    pub event_id: host::Key32,
+    /// Events this receipt acknowledges.
+    pub targets: usize,
+    pub outcome: SendOutcome,
 }
 
 /// Outcome of one home-AP rotation step (§10.6).
@@ -1820,6 +1892,21 @@ impl Client {
                         if let Ok(card) = ContactCard::from_bytes(&body) {
                             let _ = self.add_contact(&card, now);
                         }
+                    }
+                    // §5.6: a room receipt travels sealed like any other room
+                    // content, so it is only readable once the inner body opens.
+                    if inner_kind == KIND_RECEIPT {
+                        self.record_receipt(&d.event, &d.author, &body)?;
+                    }
+                    // §5.6 batching: the inner kind decides whether a sealed
+                    // event owes a delivered receipt. `absorb` cannot see it;
+                    // `acknowledged_kind` keeps a receipt out, so room receipts
+                    // never acknowledge each other (§5.6 skip list).
+                    if d.event.kind == KIND_SEALED
+                        && d.author != self.member
+                        && acknowledged_kind(inner_kind)
+                    {
+                        self.note_pending(d.event.scope, d.event.writer, d.event.seq)?;
                     }
                     // §9: a sealed media message's manifest is readable now;
                     // its media row is written while the epoch exporter that
@@ -3395,6 +3482,327 @@ impl Client {
         self.clock.now()
     }
 
+    // ---- receipts (§5.6) -------------------------------------------------
+
+    /// Send one batched delivered receipt for every conversation with newly
+    /// arrived events this device has not acknowledged yet.
+    ///
+    /// A host calls this after a pull (`pull` and `room_pull` only store what
+    /// arrives; they never acknowledge on their own, so a test can drive both
+    /// phases apart). Rules §5.6 fixes:
+    ///
+    /// * at most [`RECEIPT_BATCH_MAX`] events per receipt, so a backlog costs a
+    ///   few events rather than one per message;
+    /// * at most one receipt per conversation every
+    ///   [`RECEIPT_THROTTLE_SECS`] seconds — a burst becomes one ack;
+    /// * only events this device actually holds are referenced, and only events
+    ///   authored by somebody else (§5.6 "MUST 只引用该 writer 已存在于本地的引用");
+    /// * a receipt that reaches no access point is queued like any other event,
+    ///   so reconnecting flushes it without any extra state.
+    ///
+    /// Returns the number of receipts written.
+    pub fn send_delivered_receipts(&mut self, now: u64) -> Result<usize> {
+        let pending = self.pending_receipts()?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        // Group by scope, keeping arrival order so the batch mirrors what came in.
+        let mut scopes: Vec<(host::Key32, Vec<(host::Key32, u64)>)> = Vec::new();
+        for (scope, writer, seq) in &pending {
+            match scopes.iter_mut().find(|(s, _)| s == scope) {
+                Some((_, refs)) => refs.push((*writer, *seq)),
+                None => scopes.push((*scope, vec![(*writer, *seq)])),
+            }
+        }
+        let mut handled: HashSet<(host::Key32, host::Key32, u64)> = HashSet::new();
+        let mut sent = 0usize;
+        for (scope, refs) in scopes {
+            let Some(conv) = self.conversation_of(scope)? else {
+                // Nothing to route to (a peer whose contact is gone, a room this
+                // device left): an acknowledgement is impossible, so stop
+                // carrying these entries forever.
+                handled.extend(refs.into_iter().map(|(w, s)| (scope, w, s)));
+                continue;
+            };
+            let sent_at_key = receipt_key(META_RECEIPT_SENT_AT, RECEIPT_DELIVERED, &scope);
+            if self.throttled(&sent_at_key, now)? {
+                continue;
+            }
+            let mut first = true;
+            for chunk in refs.chunks(RECEIPT_BATCH_MAX) {
+                let payload = match self.receipt_payload(RECEIPT_DELIVERED, chunk, now) {
+                    Ok(payload) => payload,
+                    // Encoding cannot fail for a validated receipt; a failure
+                    // here must not wedge the queue.
+                    Err(_) => {
+                        handled.extend(chunk.iter().map(|(w, s)| (scope, *w, *s)));
+                        continue;
+                    }
+                };
+                let sending = match conv {
+                    Conversation::Direct(peer) => self.send(peer, KIND_RECEIPT, payload, now),
+                    Conversation::Room(room_id) => {
+                        self.room_send(room_id, KIND_RECEIPT, payload, now)
+                    }
+                };
+                // A room this device no longer belongs to, or an archived one,
+                // refuses the event forever. Either way the entries leave the
+                // queue below instead of being retried on every pass; a queued
+                // receipt is already in the outbox, so it still lands later.
+                if sending.is_ok() {
+                    if first {
+                        self.storage.set_meta(&sent_at_key, &now.to_be_bytes())?;
+                        first = false;
+                    }
+                    sent += 1;
+                }
+                handled.extend(chunk.iter().map(|(w, s)| (scope, *w, *s)));
+            }
+        }
+        if !handled.is_empty() {
+            let left: Vec<(host::Key32, host::Key32, u64)> = self
+                .pending_receipts()?
+                .into_iter()
+                .filter(|entry| !handled.contains(entry))
+                .collect();
+            self.storage
+                .set_meta(META_RECEIPT_PENDING, &encode_pending(&left))?;
+        }
+        Ok(sent)
+    }
+
+    /// Acknowledge the newest displayed events of one conversation as read
+    /// (§5.6). The UI calls this when a conversation is opened.
+    ///
+    /// Only events already covered by nothing (the previous read receipt's
+    /// watermark) are referenced, so reopening a conversation writes nothing.
+    /// The reference set is what the transcript shows — the same window
+    /// `room_messages`/`recent` return — which keeps 「已读到这里」 from claiming
+    /// events the user never saw, and every reference is a locally stored event.
+    ///
+    /// `Ok(None)` means there was nothing new to acknowledge.
+    pub fn mark_read(&mut self, conv: Conversation, now: u64) -> Result<Option<ReceiptSent>> {
+        let scope = self.scope_of(conv);
+        let mut latest = self.displayed_watermarks(conv)?;
+        let covered = self
+            .covers(META_RECEIPT_OUT, RECEIPT_READ, scope)?
+            .into_iter()
+            .find(|c| c.reader == self.device_id)
+            .map(|c| c.writers)
+            .unwrap_or_default();
+        latest.retain(
+            |(writer, seq)| match covered.iter().find(|(w, _)| w == writer) {
+                Some((_, done)) => seq > done,
+                None => true,
+            },
+        );
+        if latest.is_empty() {
+            return Ok(None);
+        }
+        let payload = self.receipt_payload(RECEIPT_READ, &latest, now)?;
+        let outcome = match conv {
+            Conversation::Direct(peer) => self.send(peer, KIND_RECEIPT, payload, now)?,
+            Conversation::Room(room_id) => self.room_send(room_id, KIND_RECEIPT, payload, now)?,
+        };
+        self.raise_cover(
+            META_RECEIPT_OUT,
+            RECEIPT_READ,
+            scope,
+            self.device_id,
+            &latest,
+        )?;
+        Ok(Some(ReceiptSent {
+            conv,
+            event_id: outcome.event_id,
+            targets: latest.len(),
+            outcome,
+        }))
+    }
+
+    /// Read receipts this conversation's participants have written, keyed by the
+    /// identity that read: a display query, no state change.
+    pub fn read_covers(&self, conv: Conversation) -> Result<Vec<ReceiptCover>> {
+        self.covers(META_RECEIPT_IN, RECEIPT_READ, self.scope_of(conv))
+    }
+
+    /// Delivered receipts of this conversation, same shape as [`Self::read_covers`].
+    pub fn delivered_covers(&self, conv: Conversation) -> Result<Vec<ReceiptCover>> {
+        self.covers(META_RECEIPT_IN, RECEIPT_DELIVERED, self.scope_of(conv))
+    }
+
+    /// Signed receipt payload for a set of (writer, seq) references.
+    fn receipt_payload(&self, kind: u64, refs: &[(host::Key32, u64)], now: u64) -> Result<Vec<u8>> {
+        let mut receipt = Receipt {
+            kind,
+            targets: refs
+                .iter()
+                .map(|(writer, seq)| EventRef {
+                    writer: *writer,
+                    seq: *seq,
+                })
+                .collect(),
+            at: now,
+            // §5.6 field 3: which device produced the receipt (multi-device).
+            device: Some(self.device_id),
+            sig: [0; 64],
+        };
+        receipt.sign(&self.device).map_err(protocol)?;
+        receipt.to_bytes().map_err(protocol)
+    }
+
+    /// Store a verified receipt that arrived from someone else (§5.6).
+    ///
+    /// A receipt whose signature, kind or target list does not check out is
+    /// ignored: an acknowledgement is display state, so a broken one must never
+    /// fail a pull. `payload` is the event payload for a plaintext receipt and
+    /// the opened inner body for a sealed room one.
+    fn record_receipt(&self, event: &Event, author: &host::Key32, payload: &[u8]) -> Result<()> {
+        let Ok(receipt) = Receipt::from_bytes(payload) else {
+            return Ok(());
+        };
+        // The receipt is signed by the device that wrote the enclosing event.
+        if receipt.verify(&event.writer).is_err() {
+            return Ok(());
+        }
+        // Our own receipt pulled back from another access point: the cover it
+        // describes is already written where it was sent.
+        if author == &self.member {
+            return Ok(());
+        }
+        let refs: Vec<(host::Key32, u64)> =
+            receipt.targets.iter().map(|t| (t.writer, t.seq)).collect();
+        self.raise_cover(META_RECEIPT_IN, receipt.kind, event.scope, *author, &refs)
+    }
+
+    /// Queue one event for a delivered acknowledgement (§5.6 batching).
+    fn note_pending(&self, scope: host::Key32, writer: host::Key32, seq: u64) -> Result<()> {
+        let mut entries = self.pending_receipts()?;
+        if entries.contains(&(scope, writer, seq)) {
+            return Ok(());
+        }
+        entries.push((scope, writer, seq));
+        self.storage
+            .set_meta(META_RECEIPT_PENDING, &encode_pending(&entries))?;
+        Ok(())
+    }
+
+    fn pending_receipts(&self) -> Result<Vec<(host::Key32, host::Key32, u64)>> {
+        Ok(self
+            .storage
+            .meta(META_RECEIPT_PENDING)?
+            .map(|raw| decode_pending(&raw))
+            .unwrap_or_default())
+    }
+
+    /// Conversation an event scope belongs to: a room this client knows, else a
+    /// direct session with a known contact.
+    fn conversation_of(&self, scope: host::Key32) -> Result<Option<Conversation>> {
+        if self.storage.room(&scope)?.is_some() {
+            return Ok(Some(Conversation::Room(scope)));
+        }
+        Ok(self.session_peer(scope)?.map(Conversation::Direct))
+    }
+
+    fn scope_of(&self, conv: Conversation) -> host::Key32 {
+        match conv {
+            Conversation::Direct(peer) => session_id(&self.member, &peer),
+            Conversation::Room(room_id) => room_id,
+        }
+    }
+
+    /// Newest displayed event seq per author-written device in one conversation
+    /// (§5.6 read receipts): others' events only, and none of the kinds that are
+    /// not content (`RECEIPT_SKIP_KINDS`).
+    fn displayed_watermarks(&mut self, conv: Conversation) -> Result<Vec<(host::Key32, u64)>> {
+        let mut latest: HashMap<host::Key32, u64> = HashMap::new();
+        match conv {
+            Conversation::Direct(peer) => {
+                let scope = session_id(&self.member, &peer);
+                for row in self.recent(RECEIPT_WINDOW)? {
+                    if row.room.is_some() {
+                        continue;
+                    }
+                    let Ok(decoded) = event::decode(&row.raw) else {
+                        continue;
+                    };
+                    if decoded.event.scope != scope || decoded.author == self.member {
+                        continue;
+                    }
+                    if acknowledged_kind(decoded.event.kind) {
+                        bump_watermark(&mut latest, row.writer, row.seq);
+                    }
+                }
+            }
+            Conversation::Room(room_id) => {
+                for message in self.room_messages(room_id, RECEIPT_WINDOW)? {
+                    if message.author == self.member || !acknowledged_kind(message.kind) {
+                        continue;
+                    }
+                    bump_watermark(&mut latest, message.writer, message.seq);
+                }
+            }
+        }
+        let mut out: Vec<(host::Key32, u64)> = latest.into_iter().collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Acknowledgements stored for one conversation and one receipt type.
+    fn covers(&self, prefix: &str, kind: u64, scope: host::Key32) -> Result<Vec<ReceiptCover>> {
+        Ok(self
+            .storage
+            .meta(&receipt_key(prefix, kind, &scope))?
+            .map(|raw| decode_covers(&raw))
+            .unwrap_or_default())
+    }
+
+    /// Raise one reader's watermark over a set of references, storing the
+    /// conversation's whole cover set.
+    fn raise_cover(
+        &self,
+        prefix: &str,
+        kind: u64,
+        scope: host::Key32,
+        reader: host::Key32,
+        refs: &[(host::Key32, u64)],
+    ) -> Result<()> {
+        let mut covers = self.covers(prefix, kind, scope)?;
+        match covers.iter_mut().find(|c| c.reader == reader) {
+            Some(cover) => {
+                for (writer, seq) in refs {
+                    match cover.writers.iter_mut().find(|(w, _)| w == writer) {
+                        Some((_, done)) => *done = (*done).max(*seq),
+                        None => cover.writers.push((*writer, *seq)),
+                    }
+                }
+            }
+            None => covers.push(ReceiptCover {
+                reader,
+                writers: refs.to_vec(),
+            }),
+        }
+        covers.sort_by_key(|c| c.reader);
+        for cover in &mut covers {
+            cover.writers.sort();
+        }
+        self.storage
+            .set_meta(&receipt_key(prefix, kind, &scope), &encode_covers(&covers))?;
+        Ok(())
+    }
+
+    /// True while the last receipt of this key is too fresh to write another.
+    fn throttled(&self, key: &str, now: u64) -> Result<bool> {
+        let Some(raw) = self.storage.meta(key)? else {
+            return Ok(false);
+        };
+        let last = raw
+            .as_slice()
+            .try_into()
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        Ok(now < last.saturating_add(RECEIPT_THROTTLE_SECS))
+    }
+
     // ---- internals -------------------------------------------------------
 
     fn targets_for(&self, peer: &host::Key32) -> Result<Vec<Vec<u8>>> {
@@ -3563,6 +3971,24 @@ impl Client {
                     &d.event.payload,
                 )?;
             }
+        }
+        // §5.6: an inbound receipt is display state, so it is folded into the
+        // conversation's cover set right where the event lands.
+        if d.event.kind == KIND_RECEIPT {
+            self.record_receipt(&d.event, &d.author, &d.event.payload)?;
+        }
+        // §5.6 batching: remember what still owes a delivered receipt. The queue
+        // lives in storage so a restart or an outage does not lose the intent to
+        // acknowledge; `send_delivered_receipts` drains it. A sealed room event
+        // hides its inner kind here, so `room_pull` queues it once it has opened
+        // the body — acknowledging the envelope as if it were content would let
+        // a room receipt acknowledge another room receipt without end.
+        if appended == Append::Applied
+            && d.author != self.member
+            && d.event.kind != KIND_SEALED
+            && acknowledged_kind(d.event.kind)
+        {
+            self.note_pending(d.event.scope, d.event.writer, d.event.seq)?;
         }
         Ok(appended)
     }
@@ -3854,6 +4280,87 @@ fn entry_endpoints(inv: &ao_core::invite::Invite, extra: &[Vec<u8>]) -> Result<V
         ));
     }
     Ok(out)
+}
+
+/// Kinds an acknowledgement may cover (§5.6): anything a person can receive,
+/// minus receipts themselves and access-point infrastructure rows.
+fn acknowledged_kind(kind: u64) -> bool {
+    !RECEIPT_SKIP_KINDS.contains(&kind)
+}
+
+fn bump_watermark(map: &mut HashMap<host::Key32, u64>, writer: host::Key32, seq: u64) {
+    let entry = map.entry(writer).or_insert(seq);
+    *entry = (*entry).max(seq);
+}
+
+/// Per-conversation receipt key: `<prefix><kind>.<scope hex>`.
+fn receipt_key(prefix: &str, kind: u64, scope: &host::Key32) -> String {
+    format!("{prefix}{kind}.{}", hex(scope))
+}
+
+/// Pending acknowledgements: `scope || writer || seq(BE)`, in arrival order,
+/// through the shared list codec.
+fn encode_pending(entries: &[(host::Key32, host::Key32, u64)]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|(scope, writer, seq)| {
+            let mut item = Vec::with_capacity(72);
+            item.extend_from_slice(scope);
+            item.extend_from_slice(writer);
+            item.extend_from_slice(&seq.to_be_bytes());
+            item
+        })
+        .collect();
+    encode_list(&items)
+}
+
+fn decode_pending(bytes: &[u8]) -> Vec<(host::Key32, host::Key32, u64)> {
+    decode_list(bytes)
+        .into_iter()
+        .filter_map(|item| {
+            if item.len() != 72 {
+                return None;
+            }
+            let mut scope = [0u8; 32];
+            scope.copy_from_slice(&item[..32]);
+            let mut writer = [0u8; 32];
+            writer.copy_from_slice(&item[32..64]);
+            let seq = u64::from_be_bytes(item[64..].try_into().ok()?);
+            Some((scope, writer, seq))
+        })
+        .collect()
+}
+
+/// One conversation's cover set: `reader || encode_cursors(writer → seq)` per
+/// item through the shared list codec.
+fn encode_covers(covers: &[ReceiptCover]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = covers
+        .iter()
+        .map(|cover| {
+            let mut item = Vec::with_capacity(36 + cover.writers.len() * 44);
+            item.extend_from_slice(&cover.reader);
+            item.extend_from_slice(&encode_cursors(&cover.writers));
+            item
+        })
+        .collect();
+    encode_list(&items)
+}
+
+fn decode_covers(bytes: &[u8]) -> Vec<ReceiptCover> {
+    decode_list(bytes)
+        .into_iter()
+        .filter_map(|item| {
+            if item.len() < 36 {
+                return None;
+            }
+            let mut reader = [0u8; 32];
+            reader.copy_from_slice(&item[..32]);
+            Some(ReceiptCover {
+                reader,
+                writers: decode_cursors(&item[32..]),
+            })
+        })
+        .collect()
 }
 
 /// Cursor pairs in the shared list codec: each item is `writer || next_seq`.
