@@ -237,10 +237,7 @@ mod tests {
         assert_eq!(label(&dial), format!("{hex}@203.0.113.7:7000"));
 
         // Text forms are passed through untouched.
-        assert_eq!(
-            label(b"https://home-lab.aoao.app"),
-            "https://home-lab.aoao.app"
-        );
+        assert_eq!(label(b"https://ap.example.com"), "https://ap.example.com");
         assert_eq!(label(b"10.42.0.5:7000"), "10.42.0.5:7000");
 
         // A longer blob that is not a dial form never leaks raw bytes either.
