@@ -8,8 +8,8 @@ import { T } from "../terms.js";
  * A server field that is both a typed input and a picker: known domains
  * (current bindings, recent ones, the built-in demo entry) can be chosen from a
  * list, while any other domain can still be typed in place. No UI library and
- * no native datalist: the list renders in flow, so a scroll container never
- * clips it and the popup is keyboard reachable.
+ * no native datalist: the list is drawn as a popup anchored to the field, so
+ * opening it never resizes anything around it, and it stays keyboard reachable.
  */
 
 const props = defineProps({
@@ -28,6 +28,7 @@ const root = ref(null);
 const input = ref(null);
 const open = ref(false);
 const active = ref(-1);
+const dropUp = ref(false);
 
 const choices = computed(() =>
   props.options.map((value) => String(value || "").trim()).filter(Boolean),
@@ -43,6 +44,26 @@ const visible = computed(() => {
 
 const showList = computed(() => open.value && visible.value.length > 0);
 
+/*
+ * The list overlays the content below the field, so it has to be flipped above
+ * the field when the room underneath is too small — otherwise the scroll
+ * container it lives in would cut it off at the bottom edge. The lower bound is
+ * that container (`.settings-content`) when there is one, the window otherwise
+ * (the first-run wizard has no scroll container). Measured before the list
+ * renders, on the upper bound of its height, so it never flips after paint.
+ */
+const OPTION_HEIGHT = 35;
+const LIST_MAX_HEIGHT = 190;
+
+function placeList() {
+  const field = input.value;
+  if (!field) return;
+  const pane = field.closest(".settings-content");
+  const bottom = pane ? pane.getBoundingClientRect().bottom : window.innerHeight;
+  const listHeight = Math.min(choices.value.length * OPTION_HEIGHT + 8, LIST_MAX_HEIGHT) + 8;
+  dropUp.value = bottom - field.getBoundingClientRect().bottom < listHeight;
+}
+
 function setValue(value) {
   emit("update:modelValue", String(value || ""));
 }
@@ -50,11 +71,13 @@ function setValue(value) {
 function onInput(event) {
   setValue(event.target.value);
   active.value = -1;
+  placeList();
   open.value = true;
 }
 
 function toggle() {
   if (props.disabled) return;
+  if (!open.value) placeList();
   open.value = !open.value;
   active.value = -1;
   if (open.value) input.value?.focus();
@@ -87,6 +110,7 @@ function onKeydown(event) {
     if (!choices.value.length) return;
     event.preventDefault();
     if (!open.value) {
+      placeList();
       open.value = true;
       active.value = -1;
     }
@@ -104,7 +128,9 @@ function onKeydown(event) {
 }
 
 function onFocus() {
-  if (!props.disabled && !query.value && choices.value.length) open.value = true;
+  if (props.disabled || query.value || !choices.value.length) return;
+  placeList();
+  open.value = true;
 }
 
 /// Same field menu as every other text input: cut/copy/paste/select all.
@@ -126,7 +152,7 @@ defineExpose({ focus: () => input.value?.focus() });
 </script>
 
 <template>
-  <div ref="root" class="ap-picker" :class="{ open: showList }">
+  <div ref="root" class="ap-picker" :class="{ open: showList, 'drop-up': showList && dropUp }">
     <div class="ap-picker-control">
       <input
         ref="input"

@@ -1899,7 +1899,14 @@ html[data-theme="light"] .switch-row input[role="switch"]::before {
   flex: none;
 }
 
+/*
+ * The field is both a typed input and a picker. The list is an overlay, not a
+ * row in the form: it must never take part in layout, or opening it would push
+ * every sibling down (up to the 190px cap) and, in the first-run wizard, move
+ * the whole centred card. The root only has to be the positioning context.
+ */
 .ap-picker {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -1937,7 +1944,18 @@ html[data-theme="light"] .switch-row input[role="switch"]::before {
   color: var(--text);
 }
 
+/*
+ * Anchored under the field (or above it, see `drop-up`), overlaying whatever
+ * follows instead of displacing it. z-index 40 is the anchored-popup layer the
+ * session-list menu already uses (see `.menu`), still below the drawer,
+ * dialogs, the quick switcher and the context menu.
+ */
 .ap-picker-list {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 40;
   list-style: none;
   margin: 0;
   padding: 4px;
@@ -1947,6 +1965,13 @@ html[data-theme="light"] .switch-row input[role="switch"]::before {
   border-radius: 9px;
   background: var(--panel-2);
   box-shadow: var(--shadow);
+}
+
+/* No room below the field: the list opens upward instead of being cut off by
+ * the scroll container it lives in. */
+.ap-picker.drop-up .ap-picker-list {
+  top: auto;
+  bottom: calc(100% + 6px);
 }
 
 .ap-picker-option {
