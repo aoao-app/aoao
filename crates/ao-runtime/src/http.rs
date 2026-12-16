@@ -392,10 +392,7 @@ impl HttpWire {
                 }
                 // Surface the access point's code: "unexpected reply" hides
                 // whether it was a bad proof, an unknown frame, or a quota.
-                return Err(io::Error::other(format!(
-                    "access point rejected: 0x{:02x}",
-                    err.code
-                )));
+                return Err(crate::transport::rejection(err.code));
             }
         }
         Ok(frame)

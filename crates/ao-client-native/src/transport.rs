@@ -37,16 +37,21 @@ impl NativeTransport {
         })
     }
 
-    /// QUIC dial bytes: 32-byte id, or `id@ip:port,...` when the hint carried
-    /// direct addresses. `None` when the hint has no identity to dial.
+    /// QUIC dial bytes: `id@ip:port,...` for a hint that carried direct
+    /// addresses, `None` for one that did not.
+    ///
+    /// Relaying is not part of the architecture (§1.4), so a bare endpoint id
+    /// names no path this client could dial: offering it as a carrier only adds
+    /// a guaranteed "No addressing information available" failure to every
+    /// error message.
     fn iroh_bytes(ep: &Endpoint) -> Option<Vec<u8>> {
         let id = ep.ap_id?;
-        let mut out = id.to_vec();
-        let addrs: Vec<&str> = ep.addrs.iter().map(String::as_str).collect();
-        if !addrs.is_empty() {
-            out.push(b'@');
-            out.extend_from_slice(addrs.join(",").as_bytes());
+        if ep.addrs.is_empty() {
+            return None;
         }
+        let mut out = id.to_vec();
+        out.push(b'@');
+        out.extend_from_slice(ep.addrs.join(",").as_bytes());
         Some(out)
     }
 
@@ -68,10 +73,16 @@ impl NativeTransport {
     ) -> TransportResult<T> {
         let carriers = Self::carriers(ep);
         if carriers.is_empty() {
-            return Err(TransportError::Unreachable);
+            // The hint names no path at all: no direct address (relaying is out
+            // of the architecture) and no HTTP entry. Say so, instead of a bare
+            // "unreachable" that reads like a network fault to wait out.
+            return Err(TransportError::Fatal(
+                "the access point advertised no address to dial".into(),
+            ));
         }
         let mut errors: Vec<String> = Vec::new();
         let mut fatal: Option<TransportError> = None;
+        let mut rejected: Option<u64> = None;
         for carrier in carriers {
             // Pin the expected AP identity for HTTP carriers before the first
             // request, so CHALLENGE is verified instead of trusted (§16 G12).
@@ -87,15 +98,26 @@ impl NativeTransport {
                     // trying; a malformed reply from one carrier is still worth
                     // reporting if every carrier fails.
                     errors.push(format!("{}: {e}", ao_core::hint::label(&carrier)));
-                    let classified = classify(e);
-                    if matches!(classified, TransportError::Fatal(_)) && fatal.is_none() {
-                        fatal = Some(classified);
+                    match classify(e) {
+                        TransportError::Fatal(what) if fatal.is_none() => {
+                            fatal = Some(TransportError::Fatal(what));
+                        }
+                        TransportError::Rejected(code) if rejected.is_none() => {
+                            rejected = Some(code);
+                        }
+                        _ => {}
                     }
                 }
             }
         }
         if let Some(fatal) = fatal {
             return Err(fatal);
+        }
+        // An access point that refused the frame answered: reporting the code
+        // beats "no carrier answered", which points the reader at the network
+        // while the access point said exactly what was wrong.
+        if let Some(code) = rejected {
+            return Err(TransportError::Rejected(code));
         }
         // Name every carrier that failed: "unreachable" alone cannot tell a
         // dead QUIC path from a TLS or proxy problem on the HTTP one.
@@ -107,6 +129,14 @@ impl NativeTransport {
 }
 
 fn classify(e: io::Error) -> TransportError {
+    // A §13 refusal is an answer, not a transport failure: keep its code so the
+    // caller can name it instead of filing it under "no carrier answered".
+    if let Some(rejected) = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ao_runtime::Rejected>())
+    {
+        return TransportError::Rejected(rejected.0);
+    }
     match e.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
             TransportError::Fatal(e.to_string())
@@ -223,5 +253,118 @@ impl Transport for NativeTransport {
 
     fn fetch_url(&self, url: &str) -> TransportResult<Vec<u8>> {
         self.wire.fetch_url(url, BLOB_TIMEOUT).map_err(classify)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ao_core::ErrorCode;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// One access point's hint, as `Endpoint::from_hint` builds it.
+    fn endpoint(addrs: &[&str], http: &[&str]) -> Endpoint {
+        let id = key(9).verifying_key().to_bytes();
+        Endpoint {
+            ap_id: Some(id),
+            bytes: id.to_vec(),
+            addrs: addrs.iter().map(|a| a.to_string()).collect(),
+            http: http.iter().map(|u| u.to_string()).collect(),
+        }
+    }
+
+    fn transport() -> NativeTransport {
+        NativeTransport::new(&key(3)).expect("a client endpoint binds")
+    }
+
+    #[test]
+    fn an_address_less_hint_offers_only_its_http_entry() {
+        // §1.4 has no relay, so a hint that carries no direct address has no
+        // QUIC path: dialling the bare id can only produce "No addressing
+        // information available" and bury the carrier that can answer.
+        let carriers = NativeTransport::carriers(&endpoint(&[], &["https://ap.example.com"]));
+        assert_eq!(carriers, vec![b"https://ap.example.com".to_vec()]);
+    }
+
+    #[test]
+    fn a_hint_with_direct_addresses_offers_quic_before_http() {
+        let carriers = NativeTransport::carriers(&endpoint(
+            &["203.0.113.9:7000", "198.51.100.4:7000"],
+            &["https://ap.example.com"],
+        ));
+        let mut quic = key(9).verifying_key().to_bytes().to_vec();
+        quic.push(b'@');
+        quic.extend_from_slice(b"203.0.113.9:7000,198.51.100.4:7000");
+        assert_eq!(carriers, vec![quic, b"https://ap.example.com".to_vec()]);
+    }
+
+    #[test]
+    fn a_hint_with_no_path_at_all_says_so() {
+        let err = transport()
+            .with_carriers(&endpoint(&[], &[]), |_| Ok("unused"))
+            .expect_err("nothing to dial");
+        assert_eq!(
+            err,
+            TransportError::Fatal("the access point advertised no address to dial".into())
+        );
+    }
+
+    #[test]
+    fn a_carrier_that_never_answers_is_named_by_carrier() {
+        let err = transport()
+            .with_carriers(
+                &endpoint(&[], &["https://ap.example.com", "http://10.0.0.5:8080"]),
+                |_| -> io::Result<String> { Err(io::Error::other("connection refused")) },
+            )
+            .expect_err("no carrier answered");
+        let text = err.to_string();
+        assert!(text.contains("no carrier answered"), "{text}");
+        assert!(
+            text.contains("https://ap.example.com: connection refused"),
+            "the first carrier must be named: {text}"
+        );
+        assert!(
+            text.contains("http://10.0.0.5:8080: connection refused"),
+            "the second carrier must be named: {text}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_reported_as_a_rejection_not_as_unreachable() {
+        // The access point answered §13: that is an answer, and its code is the
+        // only thing that tells "unsupported frame" from "bad proof".
+        let err = transport()
+            .with_carriers(
+                &endpoint(&[], &["https://ap.example.com"]),
+                |_| -> io::Result<String> {
+                    Err(ao_runtime::rejection(
+                        ErrorCode::UnsupportedKind.as_u8() as u64
+                    ))
+                },
+            )
+            .expect_err("the access point refused");
+        assert_eq!(err, TransportError::Rejected(0x13));
+        assert_eq!(err.to_string(), "rejected 0x13");
+    }
+
+    #[test]
+    fn the_first_carrier_that_answers_wins() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = transport()
+            .with_carriers(&endpoint(&[], &["https://ap.example.com"]), |bytes| {
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(bytes).into_owned());
+                Ok("answered")
+            })
+            .expect("the carrier answers");
+        assert_eq!(out, "answered");
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            vec!["https://ap.example.com".to_string()]
+        );
     }
 }

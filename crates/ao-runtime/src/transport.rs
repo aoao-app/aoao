@@ -446,7 +446,7 @@ pub fn parse_pull_reply(reply: &Frame) -> io::Result<PullPage> {
 /// frame and is reported with its code.
 pub fn parse_typing_ack(reply: &Frame) -> io::Result<()> {
     if let Some(code) = error_code_of(reply) {
-        return Err(io::Error::other(format!("rejected 0x{code:02x}")));
+        return Err(rejection(code));
     }
     TypingAck::from_frame(reply)
         .map(|_| ())
@@ -574,10 +574,34 @@ pub fn error_code_of(reply: &Frame) -> Option<u64> {
     wire::ErrorReply::from_frame(reply).ok().map(|e| e.code)
 }
 
+/// The access point answered §13 with an error code.
+///
+/// A refusal is a definite answer, not a transport failure: it carries a code
+/// the caller can name, and it travels as this type so the carrier policy can
+/// report `TransportError::Rejected` instead of folding the answer into the
+/// "no carrier answered" bucket — which sends the reader chasing the network
+/// while the access point was in fact saying exactly what was wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rejected(pub u64);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "access point rejected: 0x{:02x}", self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// The `io::Error` every wire returns for a §13 refusal, so one type (not a
+/// message string) carries the code from the frame layer to the carrier policy.
+pub fn rejection(code: u64) -> io::Error {
+    io::Error::other(Rejected(code))
+}
+
 /// Blob put acknowledgement (§9.3, frame 34): the object address back, no body.
 pub fn parse_blob_put_reply(reply: &Frame) -> io::Result<()> {
     if let Some(code) = error_code_of(reply) {
-        return Err(io::Error::other(format!("rejected 0x{code:02x}")));
+        return Err(rejection(code));
     }
     if reply.kind != wire::BLOB_REPLY {
         return Err(io::Error::new(
@@ -594,7 +618,7 @@ pub fn parse_blob_put_reply(reply: &Frame) -> io::Result<()> {
 /// at, the object's total size and whether it ended the object.
 pub fn parse_blob_reply(reply: &Frame) -> io::Result<BlobReply> {
     if let Some(code) = error_code_of(reply) {
-        return Err(io::Error::other(format!("rejected 0x{code:02x}")));
+        return Err(rejection(code));
     }
     if reply.kind != wire::BLOB_REPLY {
         return Err(io::Error::new(
@@ -614,4 +638,68 @@ fn connect(ep: &[u8], cert: &DeviceCert) -> io::Result<TcpStream> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write_frame(&mut stream, &hello_bytes(cert)?)?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::ErrorReply;
+
+    fn error_frame(code: u64) -> Frame {
+        ErrorReply {
+            code,
+            redirect: None,
+        }
+        .to_frame()
+        .expect("error frame")
+    }
+
+    fn blob_reply_frame() -> Frame {
+        BlobReply {
+            object_hash: [7; 32],
+            body: vec![1, 2, 3],
+            offset: 0,
+            total: 3,
+            last: true,
+        }
+        .to_frame()
+        .expect("blob reply frame")
+    }
+
+    fn rejection_code(err: &io::Error) -> Option<u64> {
+        err.get_ref()?
+            .downcast_ref::<Rejected>()
+            .map(|rejected| rejected.0)
+    }
+
+    /// The code is what separates "unsupported frame" (0x13) from "bad proof"
+    /// (0x19), so it has to survive the trip to the caller.
+    #[test]
+    fn a_refusal_carries_the_access_point_code() {
+        let err = parse_blob_put_reply(&error_frame(0x13)).expect_err("refused");
+        assert_eq!(rejection_code(&err), Some(0x13));
+        assert_eq!(err.to_string(), "access point rejected: 0x13");
+
+        let err = parse_typing_ack(&error_frame(0x0e)).expect_err("refused");
+        assert_eq!(rejection_code(&err), Some(0x0e));
+    }
+
+    /// The success path still parses: a stored chunk is not mistaken for a
+    /// refusal.
+    #[test]
+    fn a_stored_chunk_is_not_a_refusal() {
+        assert!(parse_blob_put_reply(&blob_reply_frame()).is_ok());
+        let reply = parse_blob_reply(&blob_reply_frame()).expect("chunk parses");
+        assert_eq!((reply.offset, reply.total, reply.body.len()), (0, 3, 3));
+        assert!(parse_typing_ack(&TypingAck.to_frame().expect("typing ack")).is_ok());
+    }
+
+    /// A reply of the wrong kind is a framing error, not a refusal.
+    #[test]
+    fn a_wrong_kind_is_not_a_refusal() {
+        let err = parse_blob_put_reply(&TypingAck.to_frame().expect("typing ack"))
+            .expect_err("wrong kind");
+        assert_eq!(rejection_code(&err), None);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

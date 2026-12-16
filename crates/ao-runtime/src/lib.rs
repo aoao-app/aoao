@@ -20,4 +20,4 @@ pub use client::Client;
 pub use http::{spawn_http, HttpWire, RoutingWire};
 pub use iroh::{IrohAp, IrohWire};
 pub use room_store::RoomStore;
-pub use transport::Wire;
+pub use transport::{rejection, Rejected, Wire};
