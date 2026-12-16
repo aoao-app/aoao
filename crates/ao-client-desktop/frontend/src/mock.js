@@ -71,14 +71,14 @@ let mockHomeAps = firstrun
       {
         hint: hex(71),
         ap_id: hex(91),
-        host: "home-lab.aoao.app",
-        urls: ["https://home-lab.aoao.app"],
+        host: "ap.example.com",
+        urls: ["https://ap.example.com"],
       },
       {
         hint: hex(72),
         ap_id: hex(92),
-        host: "relay.aoao.app",
-        urls: ["https://relay.aoao.app"],
+        host: "ap2.example.com",
+        urls: ["https://ap2.example.com"],
       },
     ];
 

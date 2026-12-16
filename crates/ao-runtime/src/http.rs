@@ -922,13 +922,13 @@ pub fn url_matches_host(url: &str, target: &DomainTarget) -> bool {
 
 /// Normalise what a user typed into a [`DomainTarget`].
 ///
-/// Accepts `home-lab.aoao.app`, `https://home-lab.aoao.app`,
-/// `home-lab.aoao.app:8443`, `http://localhost:8080` and `127.0.0.1:8080`.
+/// Accepts `ap.example.com`, `https://ap.example.com`,
+/// `ap.example.com:8443`, `http://localhost:8080` and `127.0.0.1:8080`.
 /// Bare names default to https, loopback addresses to http; paths, queries and
 /// trailing slashes are dropped. Anything that is not an ASCII host is refused
 /// with the message the onboarding form shows.
 pub fn normalise_domain(input: &str) -> Result<DomainTarget, String> {
-    const HINT: &str = "请填写英文域名，例如 home-lab.aoao.app";
+    const HINT: &str = "请填写英文域名，例如 ap.example.com";
     let raw = input.trim();
     if raw.is_empty() || !raw.is_ascii() || raw.contains(char::is_whitespace) {
         return Err(HINT.into());
@@ -996,24 +996,21 @@ mod tests {
 
     #[test]
     fn normalise_domain_accepts_the_five_documented_forms() {
-        let bare = target("home-lab.aoao.app");
+        let bare = target("ap.example.com");
         assert_eq!(bare.scheme, "https", "a bare public name is https");
-        assert_eq!(bare.host, "home-lab.aoao.app");
-        assert_eq!(
-            bare.url,
-            "https://home-lab.aoao.app/.well-known/aoao/ap-hint"
-        );
+        assert_eq!(bare.host, "ap.example.com");
+        assert_eq!(bare.url, "https://ap.example.com/.well-known/aoao/ap-hint");
 
-        let scheme = target("https://home-lab.aoao.app");
+        let scheme = target("https://ap.example.com");
         assert_eq!(scheme.scheme, "https");
-        assert_eq!(scheme.host, "home-lab.aoao.app");
+        assert_eq!(scheme.host, "ap.example.com");
 
-        let port = target("home-lab.aoao.app:8443");
+        let port = target("ap.example.com:8443");
         assert_eq!(port.scheme, "https");
-        assert_eq!(port.host, "home-lab.aoao.app:8443");
+        assert_eq!(port.host, "ap.example.com:8443");
         assert_eq!(
             port.url,
-            "https://home-lab.aoao.app:8443/.well-known/aoao/ap-hint"
+            "https://ap.example.com:8443/.well-known/aoao/ap-hint"
         );
 
         let local = target("http://localhost:8080");
