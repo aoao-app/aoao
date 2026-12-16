@@ -9,6 +9,8 @@ use ao_client_core::{Client, Deps};
 use ao_client_memory::{
     CounterRandom, FixedClock, MemKeystore, MemObjects, MemStorage, MemTransport,
 };
+use ao_core::hint::EndpointHint;
+use ed25519_dalek::SigningKey;
 
 const NOW: u64 = 1_700_000_000;
 const AP1: &[u8] = b"ap1";
@@ -149,6 +151,48 @@ fn an_avatar_without_an_access_point_is_refused_and_leaves_the_profile_alone() {
     let big = pngish(2, ao_core::profile::MAX_AVATAR_BYTES as usize + 1);
     let err = a.set_avatar(&big, "image/png", NOW).unwrap_err();
     assert!(err.to_string().contains("max"), "unexpected error: {err}");
+}
+
+#[test]
+fn an_upload_that_reaches_nobody_names_the_access_point_in_text() {
+    let rig = Rig::new();
+    let (mut a, _, _) = new_client(&rig, 41);
+
+    // A decoded hint: the access point id travels as 32 raw bytes. Naming it in
+    // the failure must not go through a text decode of those bytes — a public
+    // key is not UTF-8, so the message would come out as mojibake.
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut hint = EndpointHint {
+        version: 0,
+        id: key.verifying_key().to_bytes(),
+        addrs: Vec::new(),
+        http: Vec::new(),
+        issued_at: 0,
+        expires_at: NOW + 3_600,
+        retention: None,
+        sig: [0; 64],
+    };
+    hint.sign(&key).unwrap();
+    a.set_home_aps(&[hint.to_bytes().unwrap()]).unwrap();
+    rig.transport.down(&hint.id);
+
+    let err = a
+        .set_avatar(&pngish(3, 1_024), "image/png", NOW)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("reached no access point"),
+        "unexpected error: {err}"
+    );
+    let hex: String = hint.id.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    assert!(
+        err.contains(&hex),
+        "the failing access point must be named: {err}"
+    );
+    assert!(
+        !err.contains(char::REPLACEMENT_CHARACTER),
+        "the message must not print id bytes as text: {err:?}"
+    );
 }
 
 #[test]

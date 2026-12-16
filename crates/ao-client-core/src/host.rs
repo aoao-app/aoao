@@ -445,8 +445,19 @@ impl Endpoint {
         }
     }
 
+    /// A name a human can read for this access point, for error messages.
+    ///
+    /// The entry URL is what a user recognises (the domain they typed); the
+    /// dial address is next best. Falling back to the raw bytes would print the
+    /// 32-byte endpoint id as text, which is mojibake by construction.
     pub fn label(&self) -> String {
-        String::from_utf8_lossy(&self.bytes).into_owned()
+        if let Some(url) = self.http.first() {
+            return url.clone();
+        }
+        if let Some(addr) = self.addrs.first() {
+            return addr.clone();
+        }
+        ao_core::hint::label(&self.bytes)
     }
 }
 

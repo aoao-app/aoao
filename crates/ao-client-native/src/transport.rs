@@ -86,7 +86,7 @@ impl NativeTransport {
                     // while its HTTP entry works. Record the error and keep
                     // trying; a malformed reply from one carrier is still worth
                     // reporting if every carrier fails.
-                    errors.push(format!("{}: {e}", String::from_utf8_lossy(&carrier)));
+                    errors.push(format!("{}: {e}", ao_core::hint::label(&carrier)));
                     let classified = classify(e);
                     if matches!(classified, TransportError::Fatal(_)) && fatal.is_none() {
                         fatal = Some(classified);

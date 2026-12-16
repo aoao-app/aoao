@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use ao_core::credentials::{Attachment, Redirect};
 use ao_core::event::{self, Event};
+use ao_core::hint;
 use ao_core::identity::DeviceCert;
 use ao_core::log::Store;
 use ao_core::session::ContactCard;
@@ -259,7 +260,7 @@ impl Client {
         let mut retry: Vec<Vec<u8>> = Vec::new();
 
         for ep in endpoints {
-            let label = String::from_utf8_lossy(ep).into_owned();
+            let label = hint::label(ep);
             let push = Push {
                 recipient: to,
                 events: vec![raw.clone()],
@@ -327,7 +328,7 @@ impl Client {
         };
         let cert = self.device_cert(now)?;
         for ep in endpoints {
-            let label = String::from_utf8_lossy(ep).into_owned();
+            let label = hint::label(ep);
             let push = Push {
                 recipient: to,
                 events: vec![raw.to_vec()],
@@ -429,7 +430,7 @@ impl Client {
             ..Default::default()
         };
         for ep in endpoints {
-            let label = String::from_utf8_lossy(ep).into_owned();
+            let label = hint::label(ep);
             let push = RoomPush {
                 room_id,
                 treaty: Some(treaty.to_vec()),
@@ -475,7 +476,7 @@ impl Client {
             ..Default::default()
         };
         for ep in endpoints {
-            let label = String::from_utf8_lossy(ep).into_owned();
+            let label = hint::label(ep);
             let push = RoomPush {
                 room_id,
                 treaty: None,
@@ -515,9 +516,7 @@ impl Client {
                     report.expires_at = Some(reply.expires_at);
                     return Ok(report);
                 }
-                Err(e) => report
-                    .errors
-                    .push(format!("{}: {e}", String::from_utf8_lossy(ep))),
+                Err(e) => report.errors.push(format!("{}: {e}", hint::label(ep))),
             }
         }
         Ok(report)

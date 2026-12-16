@@ -115,6 +115,31 @@ impl EndpointHint {
     }
 }
 
+/// A name a human can read for endpoint bytes: a hint, the `id@addrs` dial
+/// form, an HTTP URL or a bare `ip:port`.
+///
+/// The id is a public key, not text: decoding those 32 bytes as text produces
+/// mojibake (and a key whose bytes happen to be valid UTF-8 would silently read
+/// as garbage). Binary forms are therefore named by the first 8 bytes of the id
+/// in hex, and the `@addrs` tail — which really is text — is kept as it is.
+pub fn label(bytes: &[u8]) -> String {
+    if bytes.len() == 32 || (bytes.len() > 32 && bytes[32] == b'@') {
+        let mut out = String::with_capacity(24);
+        for byte in bytes.iter().take(8) {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        if bytes.len() > 33 {
+            out.push('@');
+            out.push_str(&String::from_utf8_lossy(&bytes[33..]));
+        }
+        return out;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => text.to_string(),
+        _ => bytes.iter().take(8).map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
 fn fixed32(v: &Value) -> Result<[u8; 32], Error> {
     let b = v.as_bytes().ok_or(Error::BadField("bytes"))?;
     if b.len() != 32 {
@@ -195,5 +220,32 @@ mod tests {
         let mut tampered = hint.clone();
         tampered.addrs = vec!["203.0.113.9:7000".into()];
         assert_eq!(tampered.verify(50), Err(Error::BadSignature));
+    }
+
+    #[test]
+    fn label_names_ids_in_hex_and_keeps_text_forms() {
+        let id = key(7).verifying_key().to_bytes();
+        let hex: String = id.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        // A 32-byte id is a key, never text.
+        assert_eq!(label(&id), hex);
+        assert!(label(&id).chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Dial form: the addresses after the id are text and stay readable.
+        let mut dial = id.to_vec();
+        dial.push(b'@');
+        dial.extend_from_slice(b"203.0.113.7:7000");
+        assert_eq!(label(&dial), format!("{hex}@203.0.113.7:7000"));
+
+        // Text forms are passed through untouched.
+        assert_eq!(
+            label(b"https://home-lab.aoao.app"),
+            "https://home-lab.aoao.app"
+        );
+        assert_eq!(label(b"10.42.0.5:7000"), "10.42.0.5:7000");
+
+        // A longer blob that is not a dial form never leaks raw bytes either.
+        let mut blob = id.to_vec();
+        blob.extend_from_slice(&[0x00, 0xff, 0xfe]);
+        assert_eq!(label(&blob), hex);
     }
 }
