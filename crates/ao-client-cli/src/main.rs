@@ -483,24 +483,7 @@ fn cmd_room(client: &mut Client, args: &[String]) -> Result<(), String> {
             let room: [u8; 32] = room.try_into().map_err(|_| "room id must be 32 bytes")?;
             let limit = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(50);
             for m in client.room_messages(room, limit).map_err(err)? {
-                let text = if m.kind == ao_client_core::client::KIND_MESSAGE {
-                    let content = ao_core::media::ContentPayload::from_bytes(&m.body);
-                    if content.manifest.is_some() {
-                        "[media]".to_string()
-                    } else {
-                        content.text
-                    }
-                } else {
-                    String::from_utf8_lossy(&m.body).into_owned()
-                };
-                println!(
-                    "{} seq={} kind={} opened={} body={}",
-                    hex(&m.writer),
-                    m.seq,
-                    m.kind,
-                    m.opened,
-                    text
-                );
+                println!("{}", room_message_line(&m));
             }
             Ok(())
         }
@@ -606,15 +589,50 @@ fn report_send(out: &ao_client_core::SendOutcome) {
 }
 
 fn print_event(ev: &ao_client_core::host::EventRow) {
-    let text = String::from_utf8_lossy(&ev.raw);
-    println!(
+    println!("{}", event_line(ev));
+}
+
+/// One line of `room pull`: the number of bytes the event really has.
+///
+/// `ev.raw` is the framed event (CBOR), not text. Measuring it by decoding it
+/// as text replaced every invalid byte with U+FFFD — three bytes each — so the
+/// line printed the length of a string the event never contained.
+fn event_line(ev: &ao_client_core::host::EventRow) -> String {
+    format!(
         "{} seq={} kind={} room={} bytes={}",
         identity::address(&ev.writer),
         ev.seq,
         ev.kind,
         ev.room.map(|r| hex(&r)).unwrap_or_else(|| "-".into()),
-        text.len()
-    );
+        ev.raw.len()
+    )
+}
+
+/// One line of `room messages`.
+///
+/// Only a kind=0 body is a message payload that can be decoded as text. Every
+/// other kind carries CBOR or ciphertext (policy, commit, receipt, a body this
+/// device could not open), and printing those bytes as text is mojibake by
+/// construction: they print as a size summary instead.
+fn room_message_line(m: &ao_client_core::client::RoomMessage) -> String {
+    let text = if m.kind == ao_client_core::client::KIND_MESSAGE {
+        let content = ao_core::media::ContentPayload::from_bytes(&m.body);
+        if content.manifest.is_some() {
+            "[media]".to_string()
+        } else {
+            content.text
+        }
+    } else {
+        format!("[kind={} {} bytes]", m.kind, m.body.len())
+    };
+    format!(
+        "{} seq={} kind={} opened={} body={}",
+        hex(&m.writer),
+        m.seq,
+        m.kind,
+        m.opened,
+        text
+    )
 }
 
 fn ap_id_of(hint: &[u8]) -> [u8; 32] {
@@ -864,4 +882,95 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
         out.push((hi * 16 + lo) as u8);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ao_client_core::client::RoomMessage;
+    use ao_client_core::host::EventRow;
+
+    fn event(raw: Vec<u8>) -> EventRow {
+        EventRow {
+            writer: [0x11; 32],
+            seq: 3,
+            id: [0x22; 32],
+            kind: 0,
+            room: None,
+            raw,
+            received_at: 0,
+            client_time: 0,
+        }
+    }
+
+    fn room_message(kind: u64, body: Vec<u8>) -> RoomMessage {
+        RoomMessage {
+            writer: [0x33; 32],
+            author: [0x33; 32],
+            seq: 7,
+            event_id: [0x44; 32],
+            client_time: 0,
+            received_at: 0,
+            kind,
+            body,
+            opened: true,
+        }
+    }
+
+    /// `bytes=` is the event's own length. The old line measured the length of
+    /// a lossy decode of the event instead, in which every invalid byte became
+    /// a three-byte U+FFFD and the printed count was of a string the event
+    /// never contained.
+    #[test]
+    fn event_bytes_are_the_events_own_length() {
+        let raw = vec![0xff, 0xfe, 0xfd, 0xfc];
+        assert!(std::str::from_utf8(&raw).is_err());
+        // What the old line counted: four replacement characters, three bytes each.
+        assert_eq!(String::from_utf8_lossy(&raw).len(), 12);
+
+        let line = event_line(&event(raw));
+        assert!(line.contains("bytes=4"), "{line}");
+        assert!(!line.contains(char::REPLACEMENT_CHARACTER), "{line}");
+    }
+
+    /// A non-message kind prints a size summary, never its bytes as text: room
+    /// events are CBOR or ciphertext, so a lossy decode is mojibake by
+    /// construction.
+    #[test]
+    fn non_message_kinds_print_a_size_summary() {
+        // A room commit: CBOR of an MLS commit, not a message line.
+        let line = room_message_line(&room_message(31, vec![0xa3, 0x00, 0xff, 0xfe, 0x80]));
+        assert_eq!(
+            line,
+            format!(
+                "{} seq=7 kind=31 opened=true body=[kind=31 5 bytes]",
+                hex(&[0x33; 32])
+            )
+        );
+        assert!(!line.contains(char::REPLACEMENT_CHARACTER), "{line}");
+
+        // A sealed body this device could not open: the outer kind is all the
+        // CLI knows, so the summary is all it may print.
+        let sealed = room_message_line(&room_message(30, vec![0x00, 0x80, 0xff]));
+        assert!(sealed.ends_with("body=[kind=30 3 bytes]"), "{sealed}");
+    }
+
+    /// A kind=0 body that is not text contributes no text either.
+    #[test]
+    fn a_binary_message_body_prints_no_text() {
+        let line = room_message_line(&room_message(0, vec![0xff, 0xfe, 0xfd]));
+        assert!(line.contains("kind=0"), "{line}");
+        assert!(line.ends_with("body="), "{line}");
+        assert!(!line.contains(char::REPLACEMENT_CHARACTER), "{line}");
+    }
+
+    /// A real message line is still printed as itself.
+    #[test]
+    fn a_text_message_body_still_prints_its_text() {
+        let body = ao_core::media::ContentPayload::text("房间里的你好世界")
+            .to_bytes()
+            .unwrap();
+        let line = room_message_line(&room_message(0, body));
+        assert!(line.ends_with("body=房间里的你好世界"), "{line}");
+    }
 }

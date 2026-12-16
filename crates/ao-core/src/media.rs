@@ -364,12 +364,35 @@ impl ContentPayload {
             }
         }
         Self {
-            text: String::from_utf8_lossy(bytes).into_owned(),
+            text: legacy_text(bytes),
             manifest: None,
             key_blob: None,
             quote: None,
             forward_from: None,
         }
+    }
+}
+
+/// The text of a legacy (pre-media) body: the payload bytes themselves.
+///
+/// A body that is not a content map is only text if it reads as text. Arbitrary
+/// bytes — a foreign writer's binary kind=0 payload, a truncated object — are
+/// left as an empty text rather than lossily decoded: U+FFFD is not a message,
+/// and every display path renders this field as-is (the desktop message bubble
+/// included, via `ContentPayload::from_bytes(body).text`).
+///
+/// Whitespace controls count as text: a legacy line may legitimately be
+/// multi-line, and dropping it would lose a real message. Any other control
+/// character is the signature of a binary payload.
+fn legacy_text(bytes: &[u8]) -> String {
+    fn is_text(text: &str) -> bool {
+        !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) if is_text(text) => text.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -641,6 +664,35 @@ mod tests {
         assert!(p.quote.is_none());
         assert!(p.forward_from.is_none());
         assert_eq!(content_text(bytes), "原始文本 hello");
+        // A legacy line may be multi-line: whitespace is not binary.
+        let multi = "第一行\n第二行\t\n";
+        assert_eq!(ContentPayload::from_bytes(multi.as_bytes()).text, multi);
+    }
+
+    /// A body that is not text must not become text: the lossy string used to
+    /// reach the message bubble of every client, U+FFFD and all.
+    #[test]
+    fn a_body_that_is_not_text_decodes_to_no_text() {
+        for bytes in [
+            // Invalid UTF-8: the old decode produced one U+FFFD per bad byte.
+            vec![0xff, 0xfe, 0xfd, 0xfc],
+            // Ciphertext-shaped: high bytes and NULs.
+            vec![0xa3, 0x00, 0x80, 0x01, 0xff],
+            // Valid UTF-8, but control characters: not a message line.
+            vec![0x00, 0x01, 0x02],
+            b"hi\x07there".to_vec(),
+        ] {
+            let lossy = String::from_utf8_lossy(&bytes);
+            let p = ContentPayload::from_bytes(&bytes);
+            assert!(
+                p.text.is_empty(),
+                "binary body decoded as text: {:?} (lossy would be {lossy:?})",
+                p.text
+            );
+            assert!(!p.text.contains(char::REPLACEMENT_CHARACTER));
+            assert!(p.manifest.is_none());
+            assert!(p.quote.is_none());
+        }
     }
 
     #[test]
