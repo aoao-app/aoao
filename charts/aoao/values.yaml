@@ -18,8 +18,15 @@ ap:
   replicas: 1
   image:
     repository: ghcr.io/aoao-app/aoao
+    # tag 默认 main（跟踪态）。pullPolicy 留空表示「按 tag 推导」（templates/common.yaml）：
+    #   sha-* 与 x.y.z 语义化版本 → IfNotPresent；main / latest / staging-* / 分支名 → Always。
+    # 依据：移动标签配缓存复用会让 pod 长期跑旧副本（客户端比 AP 新、AP 不认新帧）。
+    #   跟踪态：不传值            → main + Always
+    #   发布态：--set ap.image.tag=1.2.3 → 自动 IfNotPresent
+    #   发布态零参数：tag 留空则回退 Chart.appVersion（发布只 bump appVersion + 推版本标签）
+    # 显式给 pullPolicy 时以显式值为准（逃生门）。
     tag: main
-    pullPolicy: IfNotPresent
+    pullPolicy: ""
   storage:
     size: 1Gi
     storageClass: ""
